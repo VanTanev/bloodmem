@@ -1,0 +1,864 @@
+namespace bloodmem;
+
+pub const BERT_HIDDEN: u64 = 384
+pub const BERT_INTERMEDIATE: u64 = 1536
+pub const BERT_LAYERS: u64 = 6
+pub const BERT_HEADS: u64 = 12
+pub const BERT_HEAD_DIM: u64 = 32
+pub const BERT_VOCAB: u64 = 30522
+pub const BERT_MAX_POS: u64 = 512
+pub const BERT_DIMS: u64 = 384
+pub const BERT_LN_EPS: f32 = 1.0e-12
+pub const BERT_ATTN_SCALE: f32 = 0.1767766922712326
+pub const BERT_INV_SQRT2: f32 = 0.7071067811865475
+
+/// Error loading or executing the pure-Blood `mdbr-leaf-ir` BERT encoder.
+@derive(std.Eq, std.Show)
+pub struct BertError {
+    pub detail: str,
+}
+
+priv struct OnnxTensor {
+    pub data_type: u64,
+    pub dims: Vec<u64>,
+    pub float_data: Vec<f32>,
+    pub int_data: Vec<i64>,
+    pub raw_data: Vec<u8>,
+    pub ext_offset: u64,
+    pub ext_length: u64,
+    pub is_external: bool,
+}
+
+/// Pre-transposed int8 linear projection `[out_dim, in_dim]` with per-column scale,
+/// precomputed weight column sums for fast `MatMulInteger`, and fp32 bias.
+priv struct LinearQ8 {
+    pub in_dim: u64,
+    pub out_dim: u64,
+    pub weights_t: Vec<i8>,
+    pub col_sum: Vec<i32>,
+    pub scale: Vec<f32>,
+    pub bias: Vec<f32>,
+}
+
+priv struct LayerNormParams {
+    pub weight: Vec<f32>,
+    pub bias: Vec<f32>,
+}
+
+priv struct BertLayer {
+    pub q_proj: LinearQ8,
+    pub k_proj: LinearQ8,
+    pub v_proj: LinearQ8,
+    pub o_proj: LinearQ8,
+    pub attn_ln: LayerNormParams,
+    pub fc1: LinearQ8,
+    pub fc2: LinearQ8,
+    pub mlp_ln: LayerNormParams,
+}
+
+/// Pure-Blood quantized 6-layer 384-dim BERT encoder for `MongoDB/mdbr-leaf-ir`.
+pub struct BertEncoder {
+    pub tag: str,
+    priv tokenizer: WordPiece,
+    priv word_emb: Vec<u8>,
+    priv word_scale: f32,
+    priv word_zp: i32,
+    priv pos_emb: Vec<u8>,
+    priv pos_scale: f32,
+    priv pos_zp: i32,
+    priv tt_emb_0: Vec<f32>,
+    priv emb_ln: LayerNormParams,
+    priv layers: Vec<BertLayer>,
+    priv dense_proj: LinearQ8,
+}
+
+// -------------------------------------------------- minimal ONNX protobuf reader
+
+priv fn read_varint(buf: [u8], mut pos: u64, end: u64) -> u64 fails { BertError } {
+    let val: u64 = 0
+    let shift: u64 = 0
+    while pos < end {
+        let b = buf[pos]
+        pos += 1
+        val = val | ((b & 0x7Fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return val
+        }
+        shift += 7
+        if shift >= 64 {
+            fail BertError { detail: "protobuf varint overflow" }
+        }
+    }
+    fail BertError { detail: "truncated protobuf varint" }
+}
+
+priv fn read_f32_le(buf: [u8], pos: u64) -> f32 {
+    let b0 = buf[pos].to_u32()
+    let b1 = buf[pos + 1].to_u32() << 8u32
+    let b2 = buf[pos + 2].to_u32() << 16u32
+    let b3 = buf[pos + 3].to_u32() << 24u32
+    std.f32.from_bits(b0 | b1 | b2 | b3)
+}
+
+priv fn parse_kv_entry(buf: [u8], start: u64, end: u64) -> (str, str) fails { BertError } {
+    let pos = start
+    let key = ""
+    let val = ""
+    while pos < end {
+        let tag = read_varint(buf, mut pos, end)?
+        let field = tag >> 3
+        let wt = tag & 7
+        if wt == 2 {
+            let ln = read_varint(buf, mut pos, end)?
+            if ln > end - pos {
+                fail BertError { detail: "truncated kv entry" }
+            }
+            let s = std.text.from_utf8_slice(buf[pos..pos + ln]) catch {
+                std.Malformed { .. } => fail BertError { detail: "non-UTF8 kv entry in ONNX" }
+            }
+            if field == 1 {
+                key = s
+            } else if field == 2 {
+                val = s
+            }
+            pos += ln
+        } else if wt == 0 {
+            let _ = read_varint(buf, mut pos, end)?
+        } else if wt == 1 {
+            if 8 > end - pos {
+                fail BertError { detail: "truncated fixed64 in kv entry" }
+            }
+            pos += 8
+        } else if wt == 5 {
+            if 4 > end - pos {
+                fail BertError { detail: "truncated fixed32 in kv entry" }
+            }
+            pos += 4
+        } else {
+            fail BertError { detail: "unsupported protobuf wire type $wt" }
+        }
+    }
+    (key, val)
+}
+
+priv fn parse_tensor_proto(buf: [u8], start: u64, end: u64) -> (str, OnnxTensor) fails { BertError } {
+    let pos = start
+    let name = ""
+    let data_type: u64 = 0
+    let dims: Vec<u64> = []
+    let float_data: Vec<f32> = []
+    let int_data: Vec<i64> = []
+    let raw_data: Vec<u8> = []
+    let ext_offset: u64 = 0
+    let ext_length: u64 = 0
+    let is_external = false
+
+    while pos < end {
+        let tag = read_varint(buf, mut pos, end)?
+        let field = tag >> 3
+        let wt = tag & 7
+        if wt == 0 {
+            let v = read_varint(buf, mut pos, end)?
+            if field == 1 {
+                dims.push(v)
+            } else if field == 2 {
+                data_type = v
+            } else if field == 5 {
+                int_data.push(v.to_i64())
+            }
+        } else if wt == 5 {
+            if 4 > end - pos {
+                fail BertError { detail: "truncated fixed32 in tensor" }
+            }
+            let f = read_f32_le(buf, pos)
+            if field == 4 {
+                float_data.push(f)
+            }
+            pos += 4
+        } else if wt == 1 {
+            if 8 > end - pos {
+                fail BertError { detail: "truncated fixed64 in tensor" }
+            }
+            pos += 8
+        } else if wt == 2 {
+            let ln = read_varint(buf, mut pos, end)?
+            if ln > end - pos {
+                fail BertError { detail: "truncated bytes in tensor" }
+            }
+            let sub_end = pos + ln
+            if field == 1 {
+                let p = pos
+                while p < sub_end {
+                    dims.push(read_varint(buf, mut p, sub_end)?)
+                }
+            } else if field == 4 {
+                let p = pos
+                while p + 4 <= sub_end {
+                    float_data.push(read_f32_le(buf, p))
+                    p += 4
+                }
+            } else if field == 5 {
+                let p = pos
+                while p < sub_end {
+                    int_data.push(read_varint(buf, mut p, sub_end)?.to_i64())
+                }
+            } else if field == 8 {
+                name = std.text.from_utf8_slice(buf[pos..sub_end]) catch {
+                    std.Malformed { .. } => fail BertError { detail: "non-UTF8 tensor name in ONNX" }
+                }
+            } else if field == 9 {
+                let out: Vec<u8> = Vec.with_capacity(ln)
+                for b in buf[pos..sub_end] {
+                    out.push(b)
+                }
+                raw_data = out
+            } else if field == 13 {
+                let (k, v) = parse_kv_entry(buf, pos, sub_end)?
+                if k == "location" {
+                    is_external = true
+                } else if k == "offset" {
+                    ext_offset = std.num.parse_u64(v) catch {
+                        std.Malformed { .. } => fail BertError { detail: "bad external offset: $v" },
+                        std.Overflow { .. } => fail BertError { detail: "overflow external offset: $v" },
+                    }
+                } else if k == "length" {
+                    ext_length = std.num.parse_u64(v) catch {
+                        std.Malformed { .. } => fail BertError { detail: "bad external length: $v" },
+                        std.Overflow { .. } => fail BertError { detail: "overflow external length: $v" },
+                    }
+                }
+            }
+            pos = sub_end
+        } else {
+            fail BertError { detail: "unsupported wire type $wt in tensor" }
+        }
+    }
+    (name, OnnxTensor {
+        data_type: data_type,
+        dims: dims,
+        float_data: float_data,
+        int_data: int_data,
+        raw_data: raw_data,
+        ext_offset: ext_offset,
+        ext_length: ext_length,
+        is_external: is_external,
+    })
+}
+
+priv fn parse_onnx_initializers(proto: [u8]) -> Map<str, OnnxTensor> fails { BertError } {
+    let pos: u64 = 0
+    let end = proto.len()
+    let graph_start: u64 = 0
+    let graph_end: u64 = 0
+    let found_graph = false
+    while pos < end {
+        let tag = read_varint(proto, mut pos, end)?
+        let field = tag >> 3
+        let wt = tag & 7
+        if wt == 0 {
+            let _ = read_varint(proto, mut pos, end)?
+        } else if wt == 1 {
+            if 8 > end - pos {
+                fail BertError { detail: "truncated fixed64 in ModelProto" }
+            }
+            pos += 8
+        } else if wt == 5 {
+            if 4 > end - pos {
+                fail BertError { detail: "truncated fixed32 in ModelProto" }
+            }
+            pos += 4
+        } else if wt == 2 {
+            let ln = read_varint(proto, mut pos, end)?
+            if ln > end - pos {
+                fail BertError { detail: "truncated ModelProto" }
+            }
+            if field == 7 {
+                graph_start = pos
+                graph_end = pos + ln
+                found_graph = true
+            }
+            pos += ln
+        } else {
+            fail BertError { detail: "unsupported wire type $wt in ModelProto" }
+        }
+    }
+    if !found_graph {
+        fail BertError { detail: "ONNX ModelProto missing graph" }
+    }
+    let out: Map<str, OnnxTensor> = Map.new()
+    let gp = graph_start
+    while gp < graph_end {
+        let tag = read_varint(proto, mut gp, graph_end)?
+        let field = tag >> 3
+        let wt = tag & 7
+        if wt == 0 {
+            let _ = read_varint(proto, mut gp, graph_end)?
+        } else if wt == 1 {
+            if 8 > graph_end - gp {
+                fail BertError { detail: "truncated fixed64 in GraphProto" }
+            }
+            gp += 8
+        } else if wt == 5 {
+            if 4 > graph_end - gp {
+                fail BertError { detail: "truncated fixed32 in GraphProto" }
+            }
+            gp += 4
+        } else if wt == 2 {
+            let ln = read_varint(proto, mut gp, graph_end)?
+            if ln > graph_end - gp {
+                fail BertError { detail: "truncated GraphProto" }
+            }
+            if field == 5 {
+                let (name, tensor) = parse_tensor_proto(proto, gp, gp + ln)?
+                if !name.is_empty() {
+                    out.insert(move name, move tensor)
+                }
+            }
+            gp += ln
+        } else {
+            fail BertError { detail: "unsupported wire type $wt in GraphProto" }
+        }
+    }
+    out
+}
+
+priv fn check_tensor_meta(t: OnnxTensor, name: str, want_dtype: u64, want_dims: [u64]) fails { BertError } {
+    if t.data_type != want_dtype {
+        fail BertError { detail: "unexpected ONNX dtype for $name (got ${t.data_type}, want $want_dtype)" }
+    }
+    if t.dims.len() != want_dims.len() {
+        fail BertError { detail: "unexpected ONNX rank for $name (got ${t.dims.len()}, want ${want_dims.len()})" }
+    }
+    for i in 0..want_dims.len() {
+        if t.dims[i] != want_dims[i] {
+            fail BertError { detail: "unexpected ONNX dim[$i] for $name (got ${t.dims[i]}, want ${want_dims[i]})" }
+        }
+    }
+}
+
+priv fn tensor_bytes(
+    inits: Map<str, OnnxTensor>,
+    ext: [u8],
+    name: str,
+    want_dtype: u64,
+    want_dims: [u64],
+    expected_len: u64,
+) -> Vec<u8> fails { BertError } {
+    let .Some(t) = inits.get_view(name) else {
+        fail BertError { detail: "missing ONNX initializer: $name" }
+    }
+    check_tensor_meta(t, name, want_dtype, want_dims)?
+    if t.is_external {
+        if t.ext_length != expected_len || t.ext_offset > ext.len() || t.ext_length > ext.len() - t.ext_offset {
+            fail BertError { detail: "bad external bounds for $name (got ${t.ext_length}, want $expected_len)" }
+        }
+        let out: Vec<u8> = Vec.with_capacity(expected_len)
+        for b in ext[t.ext_offset..t.ext_offset + t.ext_length] {
+            out.push(b)
+        }
+        return out
+    }
+    if t.raw_data.len() != expected_len {
+        fail BertError { detail: "bad raw_data len for $name (got ${t.raw_data.len()}, want $expected_len)" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(expected_len)
+    for b in t.raw_data {
+        out.push(b)
+    }
+    out
+}
+
+priv fn tensor_f32_vec(
+    inits: Map<str, OnnxTensor>,
+    ext: [u8],
+    name: str,
+    want_dims: [u64],
+    expected_elems: u64,
+) -> Vec<f32> fails { BertError } {
+    let .Some(t) = inits.get_view(name) else {
+        fail BertError { detail: "missing ONNX float initializer: $name" }
+    }
+    check_tensor_meta(t, name, 1, want_dims)?
+    if t.float_data.len() == expected_elems {
+        let out: Vec<f32> = Vec.with_capacity(expected_elems)
+        for v in t.float_data {
+            out.push(v)
+        }
+        return out
+    }
+    let raw = tensor_bytes(inits, ext, name, 1, want_dims, expected_elems * 4)?
+    let raw_v = raw.view_of()
+    let out: Vec<f32> = Vec.with_capacity(expected_elems)
+    for i in 0..expected_elems {
+        out.push(read_f32_le(raw_v, i * 4))
+    }
+    out
+}
+
+priv fn tensor_scalar_f32(inits: Map<str, OnnxTensor>, ext: [u8], name: str) -> f32 fails { BertError } {
+    let empty_dims: Vec<u64> = []
+    let v = tensor_f32_vec(inits, ext, name, empty_dims.view_of(), 1)?
+    v[0]
+}
+
+priv fn tensor_scalar_u8(inits: Map<str, OnnxTensor>, name: str) -> i32 fails { BertError } {
+    let .Some(t) = inits.get_view(name) else {
+        fail BertError { detail: "missing ONNX scalar u8 initializer: $name" }
+    }
+    let empty_dims: Vec<u64> = []
+    check_tensor_meta(t, name, 2, empty_dims.view_of())?
+    if t.int_data.len() >= 1 {
+        return t.int_data[0].to_i32()
+    }
+    if t.raw_data.len() >= 1 {
+        return t.raw_data[0].to_i32()
+    }
+    fail BertError { detail: "empty scalar u8 initializer: $name" }
+}
+
+priv fn load_layernorm(inits: Map<str, OnnxTensor>, ext: [u8], prefix: str) -> LayerNormParams fails { BertError } {
+    let d1: [u64; 1] = [BERT_HIDDEN]
+    let w = tensor_f32_vec(inits, ext, "${prefix}.weight", d1, BERT_HIDDEN)?
+    let b = tensor_f32_vec(inits, ext, "${prefix}.bias", d1, BERT_HIDDEN)?
+    LayerNormParams { weight: w, bias: b }
+}
+
+priv fn load_linear_q8(
+    inits: Map<str, OnnxTensor>,
+    ext: [u8],
+    w_name: str,
+    s_name: str,
+    b_name: str,
+    in_dim: u64,
+    full_out_dim: u64,
+    keep_out_dim: u64,
+) -> LinearQ8 fails { BertError } {
+    let w_dims: [u64; 2] = [in_dim, full_out_dim]
+    let o_dims: [u64; 1] = [full_out_dim]
+    let raw_w = tensor_bytes(inits, ext, w_name, 3, w_dims, in_dim * full_out_dim)?
+    let raw_s = tensor_f32_vec(inits, ext, s_name, o_dims, full_out_dim)?
+    let raw_b = tensor_f32_vec(inits, ext, b_name, o_dims, full_out_dim)?
+    // Transpose [in_dim, full_out_dim] -> [keep_out_dim, in_dim] and precompute col_sum
+    let wt: Vec<i8> = Vec.with_capacity(keep_out_dim * in_dim)
+    let csum: Vec<i32> = Vec.with_capacity(keep_out_dim)
+    let sc: Vec<f32> = Vec.with_capacity(keep_out_dim)
+    let bi: Vec<f32> = Vec.with_capacity(keep_out_dim)
+    for j in 0..keep_out_dim {
+        let sum: i32 = 0
+        for k in 0..in_dim {
+            let w_val = raw_w[k * full_out_dim + j].to_i8()
+            wt.push(w_val)
+            sum += w_val.to_i32()
+        }
+        csum.push(sum)
+        sc.push(raw_s[j])
+        bi.push(raw_b[j])
+    }
+    LinearQ8 {
+        in_dim: in_dim,
+        out_dim: keep_out_dim,
+        weights_t: wt,
+        col_sum: csum,
+        scale: sc,
+        bias: bi,
+    }
+}
+
+/// Loads `mdbr-leaf-ir` from `model_dir` (expecting `tokenizer.json`,
+/// `onnx/model_quantized.onnx`, and `onnx/model_quantized.onnx_data`).
+pub fn BertEncoder.from_dir(model_dir: str) -> BertEncoder needs { std.sys.Fs } fails { BertError } {
+    let tok_path = std.path.join(model_dir, "tokenizer.json")
+    let onnx_path = std.path.join(std.path.join(model_dir, "onnx"), "model_quantized.onnx")
+    let data_path = std.path.join(std.path.join(model_dir, "onnx"), "model_quantized.onnx_data")
+
+    let tokenizer = WordPiece.from_file(tok_path) catch {
+        TokenizerError { detail } => fail BertError { detail: detail }
+    }
+    let proto_bytes = std.sys.Fs.read(onnx_path) catch {
+        std.sys.IoError { kind, .. } => fail BertError { detail: "cannot read model_quantized.onnx: ${kind.message()}" }
+    }
+    let data_bytes = std.sys.Fs.read(data_path) catch {
+        std.sys.IoError { kind, .. } => fail BertError { detail: "cannot read model_quantized.onnx_data: ${kind.message()}" }
+    }
+    let tag = "mdbr-leaf-ir-blood-v1:${data_bytes.len()}"
+    let inits = parse_onnx_initializers(proto_bytes.view_of())?
+    let ext = data_bytes.view_of()
+
+    let word_dims: [u64; 2] = [BERT_VOCAB, BERT_HIDDEN]
+    let pos_dims: [u64; 2] = [BERT_MAX_POS, BERT_HIDDEN]
+    let tt_dims: [u64; 2] = [2, BERT_HIDDEN]
+    let word_emb = tensor_bytes(inits, ext, ".model.embeddings.word_embeddings.weight_quantized", 2, word_dims, BERT_VOCAB * BERT_HIDDEN)?
+    let word_scale = tensor_scalar_f32(inits, ext, ".model.embeddings.word_embeddings.weight_scale")?
+    let word_zp = tensor_scalar_u8(inits, ".model.embeddings.word_embeddings.weight_zero_point")?
+
+    let pos_emb = tensor_bytes(inits, ext, ".model.embeddings.position_embeddings.weight_quantized", 2, pos_dims, BERT_MAX_POS * BERT_HIDDEN)?
+    let pos_scale = tensor_scalar_f32(inits, ext, ".model.embeddings.position_embeddings.weight_scale")?
+    let pos_zp = tensor_scalar_u8(inits, ".model.embeddings.position_embeddings.weight_zero_point")?
+
+    let tt_raw = tensor_bytes(inits, ext, ".model.embeddings.token_type_embeddings.weight_quantized", 2, tt_dims, 2 * BERT_HIDDEN)?
+    let tt_scale = tensor_scalar_f32(inits, ext, ".model.embeddings.token_type_embeddings.weight_scale")?
+    let tt_zp = tensor_scalar_u8(inits, ".model.embeddings.token_type_embeddings.weight_zero_point")?
+    let tt_emb_0: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
+    for d in 0..BERT_HIDDEN {
+        tt_emb_0.push((tt_raw[d].to_i32() - tt_zp).to_f32() * tt_scale)
+    }
+
+    let emb_ln = load_layernorm(inits, ext, "model.layers.-1.embeddings_norm_layernorm")?
+
+    let layers: Vec<BertLayer> = Vec.with_capacity(BERT_LAYERS)
+    for l in 0..BERT_LAYERS {
+        let q = load_linear_q8(
+            inits, ext,
+            "model.layers.$l.attn.q_proj.MatMul.weight_quantized",
+            "model.layers.$l.attn.q_proj.MatMul.weight_scale",
+            "model.layers.$l.attn.q_proj.Add.bias",
+            BERT_HIDDEN, BERT_HIDDEN, BERT_HIDDEN,
+        )?
+        let k = load_linear_q8(
+            inits, ext,
+            "model.layers.$l.attn.k_proj.MatMul.weight_quantized",
+            "model.layers.$l.attn.k_proj.MatMul.weight_scale",
+            "model.layers.$l.attn.k_proj.Add.bias",
+            BERT_HIDDEN, BERT_HIDDEN, BERT_HIDDEN,
+        )?
+        let v = load_linear_q8(
+            inits, ext,
+            "model.layers.$l.attn.v_proj.MatMul.weight_quantized",
+            "model.layers.$l.attn.v_proj.MatMul.weight_scale",
+            "model.layers.$l.attn.v_proj.Add.bias",
+            BERT_HIDDEN, BERT_HIDDEN, BERT_HIDDEN,
+        )?
+        let o = load_linear_q8(
+            inits, ext,
+            "model.layers.$l.attn.o_proj.MatMul.weight_quantized",
+            "model.layers.$l.attn.o_proj.MatMul.weight_scale",
+            "model.layers.$l.attn.o_proj.Add.bias",
+            BERT_HIDDEN, BERT_HIDDEN, BERT_HIDDEN,
+        )?
+        let attn_ln = load_layernorm(inits, ext, "model.layers.$l.attention_output_norm_layernorm")?
+        let fc1 = load_linear_q8(
+            inits, ext,
+            "model.layers.$l.mlp.fc1.MatMul.weight_quantized",
+            "model.layers.$l.mlp.fc1.MatMul.weight_scale",
+            "model.layers.$l.mlp.fc1.Add.bias",
+            BERT_HIDDEN, BERT_INTERMEDIATE, BERT_INTERMEDIATE,
+        )?
+        let fc2 = load_linear_q8(
+            inits, ext,
+            "model.layers.$l.mlp.fc2.MatMul.weight_quantized",
+            "model.layers.$l.mlp.fc2.MatMul.weight_scale",
+            "model.layers.$l.mlp.fc2.Add.bias",
+            BERT_INTERMEDIATE, BERT_HIDDEN, BERT_HIDDEN,
+        )?
+        let mlp_ln = load_layernorm(inits, ext, "model.layers.$l.mlp_output_norm_layernorm")?
+        layers.push(BertLayer {
+            q_proj: q,
+            k_proj: k,
+            v_proj: v,
+            o_proj: o,
+            attn_ln: attn_ln,
+            fc1: fc1,
+            fc2: fc2,
+            mlp_ln: mlp_ln,
+        })
+    }
+
+    // OptMem uses only the first 384 Matryoshka dims of the 768-d sentence_embedding head.
+    let dense_proj = load_linear_q8(
+        inits, ext,
+        "/model/st/dense_1.weight_quantized",
+        "/model/st/dense_1.weight_scale",
+        "/model/st/dense_1.bias",
+        BERT_HIDDEN, 768, BERT_DIMS,
+    )?
+
+    BertEncoder {
+        tag: tag,
+        tokenizer: tokenizer,
+        word_emb: word_emb,
+        word_scale: word_scale,
+        word_zp: word_zp,
+        pos_emb: pos_emb,
+        pos_scale: pos_scale,
+        pos_zp: pos_zp,
+        tt_emb_0: tt_emb_0,
+        emb_ln: emb_ln,
+        layers: layers,
+        dense_proj: dense_proj,
+    }
+}
+
+// -------------------------------------------------- tensor math kernels
+
+priv fn dyn_quantize_u8(x: [f32], mut out_q: Vec<u8>) -> (f32, i32) {
+    out_q.clear()
+    let x_min: f32 = 0.0
+    let x_max: f32 = 0.0
+    for v in x {
+        if v < x_min {
+            x_min = v
+        }
+        if v > x_max {
+            x_max = v
+        }
+    }
+    let scale = (x_max - x_min) / 255.0
+    if scale == 0.0 {
+        scale = 1.0
+    }
+    let inv_scale = 1.0 / scale
+    let zp_f = std.f32.round_ties_even(std.f32.clamp(-x_min * inv_scale, 0.0, 255.0))
+    let zp = zp_f.to_i32()
+    for v in x {
+        let q = std.f32.round_ties_even(std.f32.clamp(v * inv_scale + zp_f, 0.0, 255.0))
+        out_q.push(q.to_u8())
+    }
+    (scale, zp)
+}
+
+priv fn matmul_q8(
+    xq: [u8],
+    x_scale: f32,
+    x_zp: i32,
+    seq_len: u64,
+    lin: LinearQ8,
+    mut out: Vec<f32>,
+) {
+    let k_dim = lin.in_dim
+    let n_dim = lin.out_dim
+    let wt = lin.weights_t.view_of()
+    let csum = lin.col_sum.view_of()
+    let w_scale = lin.scale.view_of()
+    let bias = lin.bias.view_of()
+    out.clear()
+    for _ in 0..(seq_len * n_dim) {
+        out.push(0.0)
+    }
+    // Process 4 tokens per weight row so weights stay warm in L1/L2 cache.
+    let t: u64 = 0
+    while t + 4 <= seq_len {
+        let x0 = t * k_dim
+        let x1 = (t + 1) * k_dim
+        let x2 = (t + 2) * k_dim
+        let x3 = (t + 3) * k_dim
+        let o0 = t * n_dim
+        let o1 = (t + 1) * n_dim
+        let o2 = (t + 2) * n_dim
+        let o3 = (t + 3) * n_dim
+        for j in 0..n_dim {
+            let w_off = j * k_dim
+            let a0 = std.simd.i32x8.splat(0)
+            let a1 = std.simd.i32x8.splat(0)
+            let a2 = std.simd.i32x8.splat(0)
+            let a3 = std.simd.i32x8.splat(0)
+            let k: u64 = 0
+            while k + 16 <= k_dim {
+                let wv = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(wt, w_off + k))
+                let xv0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x0 + k))
+                let xv1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x1 + k))
+                let xv2 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x2 + k))
+                let xv3 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x3 + k))
+                a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(xv0, wv))
+                a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(xv1, wv))
+                a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(xv2, wv))
+                a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(xv3, wv))
+                k += 16
+            }
+            let zp_c = x_zp * csum[j]
+            let sc = x_scale * w_scale[j]
+            let bj = bias[j]
+            out[o0 + j] = (std.simd.i32x8.reduce_add(a0) - zp_c).to_f32() * sc + bj
+            out[o1 + j] = (std.simd.i32x8.reduce_add(a1) - zp_c).to_f32() * sc + bj
+            out[o2 + j] = (std.simd.i32x8.reduce_add(a2) - zp_c).to_f32() * sc + bj
+            out[o3 + j] = (std.simd.i32x8.reduce_add(a3) - zp_c).to_f32() * sc + bj
+        }
+        t += 4
+    }
+    while t < seq_len {
+        let x_off = t * k_dim
+        let o_off = t * n_dim
+        for j in 0..n_dim {
+            let w_off = j * k_dim
+            let acc0 = std.simd.i32x8.splat(0)
+            let acc1 = std.simd.i32x8.splat(0)
+            let k: u64 = 0
+            while k + 32 <= k_dim {
+                let xv0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x_off + k))
+                let wv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(wt, w_off + k))
+                acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(xv0, wv0))
+                let xv1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x_off + k + 16))
+                let wv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(wt, w_off + k + 16))
+                acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(xv1, wv1))
+                k += 32
+            }
+            let sum_vec = std.simd.i32x8.wrapping_add(acc0, acc1)
+            let total = std.simd.i32x8.reduce_add(sum_vec) - x_zp * csum[j]
+            out[o_off + j] = total.to_f32() * (x_scale * w_scale[j]) + bias[j]
+        }
+        t += 1
+    }
+}
+
+priv fn layer_norm_inplace(mut x: Vec<f32>, seq_len: u64, ln: LayerNormParams) {
+    let w = ln.weight.view_of()
+    let b = ln.bias.view_of()
+    let inv_h = 1.0 / BERT_HIDDEN.to_f32()
+    for t in 0..seq_len {
+        let off = t * BERT_HIDDEN
+        let sum: f32 = 0.0
+        for d in 0..BERT_HIDDEN {
+            sum += x[off + d]
+        }
+        let mean = sum * inv_h
+        let var_sum: f32 = 0.0
+        for d in 0..BERT_HIDDEN {
+            let diff = x[off + d] - mean
+            var_sum += diff * diff
+        }
+        let inv_std = 1.0 / std.f32.sqrt(var_sum * inv_h + BERT_LN_EPS)
+        for d in 0..BERT_HIDDEN {
+            x[off + d] = (x[off + d] - mean) * inv_std * w[d] + b[d]
+        }
+    }
+}
+
+priv fn multi_head_attention(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    mut scores: Vec<f32>,
+    mut out: Vec<f32>,
+) {
+    out.clear()
+    for _ in 0..(seq_len * BERT_HIDDEN) {
+        out.push(0.0)
+    }
+    scores.clear()
+    for _ in 0..seq_len {
+        scores.push(0.0)
+    }
+    for h in 0..BERT_HEADS {
+        let h_off = h * BERT_HEAD_DIM
+        for i in 0..seq_len {
+            let q_off = i * BERT_HIDDEN + h_off
+            let max_s: f32 = -1.0e30
+            for j in 0..seq_len {
+                let k_off = j * BERT_HIDDEN + h_off
+                let dot: f32 = 0.0
+                for d in 0..BERT_HEAD_DIM {
+                    dot += q[q_off + d] * k[k_off + d]
+                }
+                let s = dot * BERT_ATTN_SCALE
+                scores[j] = s
+                if s > max_s {
+                    max_s = s
+                }
+            }
+            let exp_sum: f32 = 0.0
+            for j in 0..seq_len {
+                let e = std.f32.exp(scores[j] - max_s)
+                scores[j] = e
+                exp_sum += e
+            }
+            let inv_sum = 1.0 / exp_sum
+            let o_off = i * BERT_HIDDEN + h_off
+            for j in 0..seq_len {
+                let p = scores[j] * inv_sum
+                let v_off = j * BERT_HIDDEN + h_off
+                for d in 0..BERT_HEAD_DIM {
+                    out[o_off + d] = out[o_off + d] + p * v[v_off + d]
+                }
+            }
+        }
+    }
+}
+
+/// Encodes one text into a normalized 384-dim `int8` embedding (`value * 127`).
+pub fn BertEncoder.embed_one(enc: BertEncoder, text: str) -> Vec<i8> {
+    let ids = enc.tokenizer.encode_bert(text)
+    let seq_len = ids.len()
+    let x: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
+    for t in 0..seq_len {
+        let tid = ids[t].to_u64()
+        let w_off = (if tid < BERT_VOCAB { tid } else { WP_UNK_ID.to_u64() }) * BERT_HIDDEN
+        let p_off = (if t < BERT_MAX_POS { t } else { BERT_MAX_POS - 1 }) * BERT_HIDDEN
+        for d in 0..BERT_HIDDEN {
+            let we = (enc.word_emb[w_off + d].to_i32() - enc.word_zp).to_f32() * enc.word_scale
+            let pe = (enc.pos_emb[p_off + d].to_i32() - enc.pos_zp).to_f32() * enc.pos_scale
+            x.push(we + pe + enc.tt_emb_0[d])
+        }
+    }
+    layer_norm_inplace(mut x, seq_len, enc.emb_ln)
+
+    let xq: Vec<u8> = Vec.with_capacity(seq_len * BERT_INTERMEDIATE)
+    let q_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
+    let k_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
+    let v_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
+    let attn_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
+    let proj_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
+    let ff_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_INTERMEDIATE)
+    let scores_buf: Vec<f32> = Vec.with_capacity(seq_len)
+
+    for l in 0..BERT_LAYERS {
+        let layer = enc.layers[l]
+        let (s0, z0) = dyn_quantize_u8(x.view_of(), mut xq)
+        matmul_q8(xq.view_of(), s0, z0, seq_len, layer.q_proj, mut q_buf)
+        matmul_q8(xq.view_of(), s0, z0, seq_len, layer.k_proj, mut k_buf)
+        matmul_q8(xq.view_of(), s0, z0, seq_len, layer.v_proj, mut v_buf)
+        multi_head_attention(
+            q_buf.view_of(),
+            k_buf.view_of(),
+            v_buf.view_of(),
+            seq_len,
+            mut scores_buf,
+            mut attn_buf,
+        )
+        let (s1, z1) = dyn_quantize_u8(attn_buf.view_of(), mut xq)
+        matmul_q8(xq.view_of(), s1, z1, seq_len, layer.o_proj, mut proj_buf)
+        for idx in 0..(seq_len * BERT_HIDDEN) {
+            x[idx] = x[idx] + proj_buf[idx]
+        }
+        layer_norm_inplace(mut x, seq_len, layer.attn_ln)
+
+        let (s2, z2) = dyn_quantize_u8(x.view_of(), mut xq)
+        matmul_q8(xq.view_of(), s2, z2, seq_len, layer.fc1, mut ff_buf)
+        for v in mut ff_buf {
+            v = 0.5 * v * (1.0 + std.f32.erf(v * BERT_INV_SQRT2))
+        }
+        let (s3, z3) = dyn_quantize_u8(ff_buf.view_of(), mut xq)
+        matmul_q8(xq.view_of(), s3, z3, seq_len, layer.fc2, mut proj_buf)
+        for idx in 0..(seq_len * BERT_HIDDEN) {
+            x[idx] = x[idx] + proj_buf[idx]
+        }
+        layer_norm_inplace(mut x, seq_len, layer.mlp_ln)
+    }
+
+    // Mean pooling over all sequence tokens (unpadded B=1)
+    let pooled: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
+    let inv_s = 1.0 / seq_len.to_f32()
+    for d in 0..BERT_HIDDEN {
+        let sum: f32 = 0.0
+        for t in 0..seq_len {
+            sum += x[t * BERT_HIDDEN + d]
+        }
+        pooled.push(sum * inv_s)
+    }
+    let (sp, zp) = dyn_quantize_u8(pooled.view_of(), mut xq)
+    matmul_q8(xq.view_of(), sp, zp, 1, enc.dense_proj, mut proj_buf)
+
+    // L2 normalize the 384-d Matryoshka vector and quantize to int8
+    let norm_sq: f32 = 0.0
+    for d in 0..BERT_DIMS {
+        let v = proj_buf[d]
+        norm_sq += v * v
+    }
+    let norm = std.f32.sqrt(norm_sq)
+    let inv_norm = if norm == 0.0 { 1.0 } else { 1.0 / norm }
+    let out: Vec<i8> = Vec.with_capacity(BERT_DIMS)
+    for d in 0..BERT_DIMS {
+        let scaled = std.f32.clamp(proj_buf[d] * inv_norm * 127.0, -127.0, 127.0)
+        out.push(std.f32.round_ties_even(scaled).to_i8())
+    }
+    out
+}

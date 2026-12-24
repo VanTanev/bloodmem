@@ -1,0 +1,399 @@
+namespace bloodmem;
+
+pub const WP_UNK_ID: u32 = 100u32
+pub const WP_CLS_ID: u32 = 101u32
+pub const WP_SEP_ID: u32 = 102u32
+pub const WP_MAX_CONTENT_TOKENS: u64 = 126
+pub const WP_MAX_INPUT_CHARS_PER_WORD: u64 = 100
+
+/// Error loading or parsing `tokenizer.json`.
+@derive(std.Eq, std.Show)
+pub struct TokenizerError {
+    pub detail: str,
+}
+
+priv struct AddedToken {
+    pub content: str,
+    pub id: u32,
+}
+
+/// Pure-Blood `bert-base-uncased` WordPiece tokenizer (matches HuggingFace `tokenizers`
+/// `added_tokens` + `BertNormalizer` + `BertPreTokenizer` + `WordPiece`).
+pub struct WordPiece {
+    priv vocab: Map<str, u32>,
+    priv added: Vec<AddedToken>,
+}
+
+/// Loads `added_tokens` and `model.vocab` from a HuggingFace `tokenizer.json` file.
+pub fn WordPiece.from_file(path: str) -> WordPiece needs { std.sys.Fs } fails { TokenizerError } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, .. } => fail TokenizerError { detail: "cannot read tokenizer: ${kind.message()}" }
+    }
+    WordPiece.from_bytes(raw.view_of())?
+}
+
+pub fn WordPiece.from_bytes(raw: [u8]) -> WordPiece fails { TokenizerError } {
+    let pull = std.json.Pull.new(raw)
+    let scratch = std.bytes.Bytes.with_capacity(128)
+    let vocab: Map<str, u32> = Map.new()
+    let added: Vec<AddedToken> = []
+    let found_vocab = false
+    pull.enter_object() catch {
+        std.json.Bad { .. } => fail TokenizerError { detail: "tokenizer.json root is not an object" }
+    }
+    while true {
+        let key_opt = pull.next_field_key_bytes(mut scratch) catch {
+            std.json.Bad { .. } => fail TokenizerError { detail: "malformed tokenizer.json top-level key" }
+        }
+        let .Some(key_bytes) = key_opt else {
+            break
+        }
+        let key = std.text.from_utf8_slice(key_bytes) catch {
+            std.Malformed { .. } => fail TokenizerError { detail: "non-UTF8 top-level key in tokenizer.json" }
+        }
+        if key == "added_tokens" {
+            pull.enter_array() catch {
+                std.json.Bad { .. } => fail TokenizerError { detail: "tokenizer.json added_tokens is not an array" }
+            }
+            while true {
+                let elem_opt = pull.next_elem_kind() catch {
+                    std.json.Bad { .. } => fail TokenizerError { detail: "malformed added_tokens array" }
+                }
+                if elem_opt is .None {
+                    break
+                }
+                pull.enter_object() catch {
+                    std.json.Bad { .. } => fail TokenizerError { detail: "added_tokens element is not an object" }
+                }
+                let content = ""
+                let id: u32 = 0u32
+                let has_id = false
+                while true {
+                    let ak_opt = pull.next_field_key_bytes(mut scratch) catch {
+                        std.json.Bad { .. } => fail TokenizerError { detail: "malformed added_token key" }
+                    }
+                    let .Some(ak_bytes) = ak_opt else {
+                        break
+                    }
+                    let ak = std.text.from_utf8_slice(ak_bytes) catch {
+                        std.Malformed { .. } => fail TokenizerError { detail: "non-UTF8 added_token key" }
+                    }
+                    if ak == "content" {
+                        content = pull.read_str() catch {
+                            std.json.Bad { .. } => fail TokenizerError { detail: "added_token content is not a string" }
+                        }
+                    } else if ak == "id" {
+                        let v = pull.read_u64() catch {
+                            std.json.Bad { .. } => fail TokenizerError { detail: "added_token id is not an integer" }
+                        }
+                        id = v.to_u32()
+                        has_id = true
+                    } else {
+                        pull.skip_value() catch {
+                            std.json.Bad { .. } => fail TokenizerError { detail: "failed skipping added_token field" }
+                        }
+                    }
+                }
+                if has_id && !content.is_empty() {
+                    added.push(AddedToken { content: move content, id: id })
+                }
+            }
+        } else if key == "model" {
+            pull.enter_object() catch {
+                std.json.Bad { .. } => fail TokenizerError { detail: "tokenizer.json model is not an object" }
+            }
+            while true {
+                let mk_opt = pull.next_field_key_bytes(mut scratch) catch {
+                    std.json.Bad { .. } => fail TokenizerError { detail: "malformed tokenizer.json model key" }
+                }
+                let .Some(mk_bytes) = mk_opt else {
+                    break
+                }
+                let mk = std.text.from_utf8_slice(mk_bytes) catch {
+                    std.Malformed { .. } => fail TokenizerError { detail: "non-UTF8 model key in tokenizer.json" }
+                }
+                if mk == "vocab" {
+                    pull.enter_object() catch {
+                        std.json.Bad { .. } => fail TokenizerError { detail: "tokenizer.json vocab is not an object" }
+                    }
+                    while true {
+                        let tk_opt = pull.next_field_key_bytes(mut scratch) catch {
+                            std.json.Bad { .. } => fail TokenizerError { detail: "malformed vocab token key" }
+                        }
+                        let .Some(tk_bytes) = tk_opt else {
+                            break
+                        }
+                        let tok = std.text.from_utf8_slice(tk_bytes) catch {
+                            std.Malformed { .. } => fail TokenizerError { detail: "non-UTF8 vocab token" }
+                        }
+                        let id = pull.read_u64() catch {
+                            std.json.Bad { .. } => fail TokenizerError { detail: "non-integer vocab id" }
+                        }
+                        vocab.insert(move tok, id.to_u32())
+                    }
+                    found_vocab = true
+                } else {
+                    pull.skip_value() catch {
+                        std.json.Bad { .. } => fail TokenizerError { detail: "failed skipping model field" }
+                    }
+                }
+            }
+        } else {
+            pull.skip_value() catch {
+                std.json.Bad { .. } => fail TokenizerError { detail: "failed skipping top-level field" }
+            }
+        }
+    }
+    if !found_vocab || vocab.len() == 0 {
+        fail TokenizerError { detail: "tokenizer.json missing model.vocab" }
+    }
+    // Match longest added token first when scanning
+    added.sort_by { a, b =>
+        if a.content.len() > b.content.len() {
+            Ordering.Less
+        } else if a.content.len() < b.content.len() {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    WordPiece { vocab: vocab, added: added }
+}
+
+priv fn is_chinese_char(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2A6DFu32)
+        || (cp >= 0x2A700u32 && cp <= 0x2B73Fu32)
+        || (cp >= 0x2B740u32 && cp <= 0x2B81Fu32)
+        || (cp >= 0x2B820u32 && cp <= 0x2CEAFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0x2F800u32 && cp <= 0x2FA1Fu32)
+}
+
+priv fn push_utf8_cp(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn bert_normalize(text: str) -> str {
+    // Pass 1: clean_text + handle_chinese_chars
+    let stage1 = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let i: u64 = 0
+    while i < text.len() {
+        let dec = std.text.decode_char(text, i)
+        i += dec.len
+        let cp: u32 = dec.c
+        if cp == 0u32 || cp == 0xFFFDu32 || is_unicode_control(cp) {
+            continue
+        }
+        let is_ws = cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32
+        if !is_ws && cp >= 128u32 {
+            is_ws = std.text.is_whitespace(dec.c)
+        }
+        if is_ws {
+            stage1.push_byte(32u8)
+            continue
+        }
+        if is_chinese_char(cp) {
+            stage1.push_byte(32u8)
+            push_utf8_cp(mut stage1, cp)
+            stage1.push_byte(32u8)
+            continue
+        }
+        push_utf8_cp(mut stage1, cp)
+    }
+    let cleaned = stage1.to_str() catch {
+        std.Malformed { .. } => text.clone()
+    }
+    // Pass 2: full Unicode lowercase
+    let lowered = std.text.lower(cleaned)
+    // Pass 3: exact NFD decomposition + strip Mn marks (including Hangul Jamo)
+    let out = std.bytes.Bytes.with_capacity(lowered.len() + 16)
+    let nfd_buf: Vec<u32> = Vec.with_capacity(4)
+    let j: u64 = 0
+    while j < lowered.len() {
+        let dec = std.text.decode_char(lowered, j)
+        j += dec.len
+        let cp: u32 = dec.c
+        if cp < 128u32 {
+            out.push_byte(cp.to_u8())
+            continue
+        }
+        nfd_buf.clear()
+        push_nfd_stripped(cp, mut nfd_buf)
+        for out_cp in nfd_buf {
+            push_utf8_cp(mut out, out_cp)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => lowered
+    }
+}
+
+priv fn bert_pretokenize(norm: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    let start: Option<u64> = .None
+    while i < norm.len() {
+        let dec = std.text.decode_char(norm, i)
+        let next_i = i + dec.len
+        let cp: u32 = dec.c
+        if cp == 32u32 {
+            if start is .Some(st) {
+                tokens.push(norm[st..i].clone())
+                start = .None
+            }
+        } else if is_unicode_punctuation(cp) {
+            if start is .Some(st) {
+                tokens.push(norm[st..i].clone())
+                start = .None
+            }
+            tokens.push(norm[i..next_i].clone())
+        } else {
+            if start is .None {
+                start = .Some(i)
+            }
+        }
+        i = next_i
+    }
+    if start is .Some(st) {
+        tokens.push(norm[st..norm.len()].clone())
+    }
+    tokens
+}
+
+priv fn encode_wordpiece_token(vocab: Map<str, u32>, tok: str, mut out: Vec<u32>) {
+    let offsets: Vec<u64> = Vec.with_capacity(tok.len() + 1)
+    let pos: u64 = 0
+    while pos < tok.len() {
+        offsets.push(pos)
+        let dec = std.text.decode_char(tok, pos)
+        pos += dec.len
+    }
+    let char_count = offsets.len()
+    if char_count == 0 {
+        return
+    }
+    if char_count > WP_MAX_INPUT_CHARS_PER_WORD {
+        out.push(WP_UNK_ID)
+        return
+    }
+    offsets.push(tok.len())
+    let sub_ids: Vec<u32> = []
+    let start: u64 = 0
+    let is_bad = false
+    while start < char_count {
+        let end = char_count
+        let found: Option<u32> = .None
+        while end > start {
+            let b0 = offsets[start]
+            let b1 = offsets[end]
+            let piece = tok[b0..b1]
+            let key = if start > 0 { "##$piece" } else { piece.clone() }
+            if vocab.lookup(key) is .Some(id) {
+                found = .Some(id)
+                break
+            }
+            end -= 1
+        }
+        let .Some(id) = found else {
+            is_bad = true
+            break
+        }
+        sub_ids.push(id)
+        start = end
+    }
+    if is_bad {
+        out.push(WP_UNK_ID)
+    } else {
+        for id in sub_ids {
+            out.push(id)
+        }
+    }
+}
+
+priv fn encode_plain_segment(vocab: Map<str, u32>, seg: str, mut out: Vec<u32>) {
+    if seg.is_empty() {
+        return
+    }
+    let norm = bert_normalize(seg)
+    let pre = bert_pretokenize(norm)
+    for tok in pre {
+        encode_wordpiece_token(vocab, tok, mut out)
+    }
+}
+
+priv fn starts_with_bytes_at(hay: str, at: u64, needle: str) -> bool {
+    if needle.len() > hay.len() - at {
+        return false
+    }
+    for k in 0..needle.len() {
+        if hay.byte(at + k) != needle.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Encodes `text` into content WordPiece token IDs (without `[CLS]` / `[SEP]`),
+/// preserving `added_tokens` verbatim before normalizing non-special spans.
+pub fn WordPiece.encode_ids(wp: WordPiece, text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(32)
+    if wp.added.is_empty() {
+        encode_plain_segment(wp.vocab, text, mut out)
+        return out
+    }
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+    while pos < text.len() {
+        let matched: Option<(u64, u32)> = .None
+        for a in wp.added {
+            if starts_with_bytes_at(text, pos, a.content) {
+                matched = .Some((a.content.len(), a.id))
+                break
+            }
+        }
+        if matched is .Some((mlen, mid)) {
+            if pos > seg_start {
+                encode_plain_segment(wp.vocab, text[seg_start..pos], mut out)
+            }
+            out.push(mid)
+            pos += mlen
+            seg_start = pos
+        } else {
+            let dec = std.text.decode_char(text, pos)
+            pos += dec.len
+        }
+    }
+    if seg_start < text.len() {
+        encode_plain_segment(wp.vocab, text[seg_start..text.len()], mut out)
+    }
+    out
+}
+
+/// Encodes `text` with `[CLS]`, up to 126 content tokens, and `[SEP]` (matching OptMem Python).
+pub fn WordPiece.encode_bert(wp: WordPiece, text: str) -> Vec<u32> {
+    let content = wp.encode_ids(text)
+    let take = std.num.min(content.len(), WP_MAX_CONTENT_TOKENS)
+    let out: Vec<u32> = Vec.with_capacity(take + 2)
+    out.push(WP_CLS_ID)
+    for i in 0..take {
+        out.push(content[i])
+    }
+    out.push(WP_SEP_ID)
+    out
+}

@@ -1,0 +1,1043 @@
+namespace bloodmem;
+
+pub const LOG_REC: u64 = 320
+pub const TREE_REC: u64 = 288
+pub const RAW_MAX: u64 = 16
+pub const BYTES_PER_ENGLISH_WORD: u64 = 8
+pub const AGY_STDOUT_CHARS: u64 = 8500
+pub const AGY_FILE_CHARS: u64 = 39000
+pub const AGY_FILE_LINES: u64 = 750
+
+pub const DEFAULT_WAKE_LINES: u64 = 160
+pub const DEFAULT_FOR_LINES: u64 = 90
+pub const DEFAULT_FOR_HITS: u64 = 20
+pub const DEFAULT_ENTRY_CHARS: u64 = 280
+pub const DEFAULT_PART_CHARS: u64 = 25000
+pub const DEFAULT_PART_LINES: u64 = 500
+
+/// User-facing command failure reported on stderr with exit code 1.
+@derive(std.Eq, std.Show)
+pub struct AppError {
+    pub message: str,
+}
+
+/// Configurable per-memory size knobs (from `<memory>/config`).
+@derive(Copy, std.Eq, std.Show)
+pub struct Config {
+    pub wake_lines: u64 = DEFAULT_WAKE_LINES,
+    pub for_lines: u64 = DEFAULT_FOR_LINES,
+    pub for_hits: u64 = DEFAULT_FOR_HITS,
+    pub entry_chars: u64 = DEFAULT_ENTRY_CHARS,
+    pub part_chars: u64 = DEFAULT_PART_CHARS,
+    pub part_lines: u64 = DEFAULT_PART_LINES,
+}
+
+pub fn Config.target_words(c: Config) -> u64 {
+    c.entry_chars / BYTES_PER_ENGLISH_WORD
+}
+
+/// One decoded record from `LOG.txt`.
+@derive(std.Eq, std.Show)
+pub struct MemoryRecord {
+    pub id: u64,
+    pub date: str,
+    pub text: str,
+}
+
+/// A `(date, text)` pair queued for `log_append`.
+@derive(std.Eq, std.Show)
+pub struct PendingEntry {
+    pub date: str,
+    pub text: str,
+}
+
+pub fn plural(n: u64, word: str) -> str {
+    if n == 1 {
+        return "1 $word"
+    }
+    if word.ends_with("y") {
+        let stem = word[0..word.len() - 1]
+        return "$n ${stem}ies"
+    }
+    if word.ends_with("s") || word.ends_with("h") || word.ends_with("x") {
+        return "$n ${word}es"
+    }
+    "$n ${word}s"
+}
+
+/// POSIX single-quote escaping matching Python `shlex.quote`.
+pub fn shlex_quote(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let safe = for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8 || b == 64u8 || b == 37u8 || b == 43u8
+            || b == 61u8 || b == 58u8 || b == 44u8 || b == 46u8
+            || b == 47u8 || b == 45u8
+        if !ok {
+            break false
+        }
+    } else {
+        true
+    }
+    if safe {
+        return s.clone()
+    }
+    let inner = s.replace("'", "'\"'\"'")
+    "'$inner'"
+}
+
+/// Regex literal escaping matching Python `re.escape` for recall hints.
+pub fn regex_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let special = match b {
+            40u8 | 41u8 | 91u8 | 93u8 | 123u8 | 125u8 | 63u8 | 42u8 | 43u8 | 45u8
+            | 124u8 | 94u8 | 36u8 | 92u8 | 46u8 | 38u8 | 126u8 | 35u8
+            | 32u8 | 9u8 | 10u8 | 13u8 | 11u8 | 12u8 => true,
+            _ => false,
+        }
+        if special {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn handover(me: str, sub: str, line: str) -> str {
+    "$me $sub - <<'MEMO'\n$line\nMEMO"
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() {
+            return std.path.normalize(h)
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(h) {
+        if !h.is_empty() {
+            return std.path.normalize(h)
+        }
+    }
+    if std.sys.Env.var("HOMEDRIVE") is .Some(drv) {
+        if std.sys.Env.var("HOMEPATH") is .Some(hp) {
+            if !drv.is_empty() && !hp.is_empty() {
+                return std.path.normalize("$drv$hp")
+            }
+        }
+    }
+    ""
+}
+
+priv fn cwd_path() -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(".")?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Makes `p` absolute against the current working directory without following symlinks on `p`.
+pub fn abs_path(p: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, p) {
+        return std.path.normalize(p)
+    }
+    let .Some(cwd) = cwd_path() else {
+        return std.path.normalize(p)
+    }
+    std.path.normalize(std.path.join(cwd, p))
+}
+
+pub fn expand_path(p: str) -> str needs { std.sys.Env } {
+    let h = home_dir()
+    if h.is_empty() {
+        return p.clone()
+    }
+    if p == "~" {
+        return h
+    }
+    if p.starts_with("~/") || p.starts_with("~\\") {
+        let rest = p[1..p.len()]
+        return "$h$rest"
+    }
+    p.clone()
+}
+
+pub fn pretty_path(p: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let norm = abs_path(p).replace("\\", "/")
+    let h = home_dir().replace("\\", "/")
+    if !h.is_empty() && norm.starts_with("$h/") {
+        let tail = norm[h.len()..norm.len()]
+        return "~$tail"
+    }
+    norm
+}
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != std.sys.FileKind.File {
+        return false
+    }
+    if std.path.host_flavor() == std.path.PathFlavor.Windows {
+        return true
+    }
+    // POSIX: require at least one execute bit (0o111 = 73).
+    // On host POSIX, st.mode includes S_IFREG (0o100000), so it is non-zero even for chmod 0000;
+    // mode == 0 only occurs on virtual/in-memory filesystem layers.
+    st.mode == 0u16 || (st.mode & 73u16) != 0u16
+}
+
+priv fn find_on_path_no_resolve(cmd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else {
+        return .None
+    }
+    for dir in std.path.split_paths(path_env) {
+        if dir.is_empty() {
+            continue
+        }
+        let cand = abs_path(std.path.join(dir, cmd))
+        if is_executable_file(cand) {
+            return .Some(cand)
+        }
+        if std.path.host_flavor() == std.path.PathFlavor.Windows && !std.text.ascii_lower_str(cmd).ends_with(".exe") {
+            let cand_exe = "${cand}.exe"
+            if is_executable_file(cand_exe) {
+                return .Some(cand_exe)
+            }
+        }
+    }
+    .None
+}
+
+pub fn self_tool_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.arg0_bytes() is .Some(raw) {
+        if (try raw.to_str()) is .Ok(arg0) {
+            if !arg0.is_empty() {
+                if arg0.contains("/") || arg0.contains("\\") {
+                    // Keep symlink spelling as invoked (do not follow symlinks).
+                    return pretty_path(abs_path(arg0))
+                }
+                if find_on_path_no_resolve(arg0) is .Some(found) {
+                    return pretty_path(found)
+                }
+            }
+        }
+    }
+    let self_p = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => "bmem"
+    }
+    pretty_path(self_p)
+}
+
+priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == std.sys.FileKind.Dir
+}
+
+/// Resolves the memory store directory:
+/// 1. `$MEMORY_DIR` (if set; kept unnormalized for OS path traversal)
+/// 2. `~/.bloodmem/memory` (if it exists)
+/// 3. `~/.optmem/memory` (if it exists, for seamless OptMem compatibility)
+/// 4. `~/.bloodmem/memory` (default for fresh installs)
+pub fn memory_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    if std.sys.Env.var("MEMORY_DIR") is .Some(v) {
+        if !v.is_empty() {
+            let expanded = expand_path(v)
+            if expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\") {
+                fail AppError { message: "HOME is not set; cannot expand MEMORY_DIR='$v'." }
+            }
+            return expanded
+        }
+    }
+    let h = home_dir()
+    if h.is_empty() {
+        fail AppError { message: "HOME is not set; set HOME or MEMORY_DIR." }
+    }
+    let bm = std.path.join(std.path.join(h, ".bloodmem"), "memory")
+    if dir_exists(bm) {
+        return bm
+    }
+    let om = std.path.join(std.path.join(h, ".optmem"), "memory")
+    if dir_exists(om) {
+        return om
+    }
+    bm
+}
+
+pub fn log_path(d: str) -> str {
+    std.path.join(d, "LOG.txt")
+}
+
+pub fn tree_dir(d: str) -> str {
+    std.path.join(d, "TREE")
+}
+
+pub fn tree_path(d: str, size: u64) -> str {
+    std.path.join(tree_dir(d), "$size")
+}
+
+pub fn config_path(d: str) -> str {
+    std.path.join(d, "config")
+}
+
+pub fn lock_path(d: str) -> str {
+    std.path.join(d, ".lock")
+}
+
+pub fn io_app_error(e: std.sys.IoError, fallback_path: str) -> AppError needs { std.sys.Env, std.sys.Fs } {
+    let p = if e.path.is_empty() { fallback_path } else { e.path }
+    let shown = pretty_path(p)
+    let msg = e.kind.message()
+    AppError { message: "$shown: $msg." }
+}
+
+pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let d = memory_dir()?
+    let is_dir = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d))?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir {
+        fail AppError {
+            message: "No memory at $d.\nTo create one, run: $me init\nTo use an existing one, point MEMORY_DIR at it.",
+        }
+    }
+    std.sys.Fs.make_dir_all(tree_dir(d)) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, d)
+    }
+    let lp = log_path(d)
+    let lp_exists = std.sys.Fs.exists(lp) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp)
+    }
+    if !lp_exists {
+        let fd = std.sys.Fs.open(lp, std.sys.OpenHow.Append) catch {
+            std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp)
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    d
+}
+
+/// Splits `s` into lines matching Python's `str.splitlines()` (including Unicode separators).
+pub fn splitlines_py(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() {
+        return out
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let cp = dec.c
+        let is_sep = cp == 10u32 || cp == 13u32 || cp == 11u32 || cp == 12u32
+            || cp == 28u32 || cp == 29u32 || cp == 30u32 || cp == 133u32
+            || cp == 8232u32 || cp == 8233u32
+        if is_sep {
+            out.push(s[start..i].clone())
+            let next_i = i + dec.len
+            if cp == 13u32 && next_i < s.len() && s.byte(next_i) == 10u8 {
+                next_i += 1
+            }
+            i = next_i
+            start = next_i
+        } else {
+            i += dec.len
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+priv fn is_py_space(cp: u32, ch: std.text.Char) -> bool {
+    if cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32
+        || cp == 11u32 || cp == 12u32 || cp == 28u32 || cp == 29u32
+        || cp == 30u32 || cp == 31u32 || cp == 133u32 || cp == 0xA0u32
+    {
+        return true
+    }
+    if cp < 128u32 {
+        return false
+    }
+    std.text.is_whitespace(ch)
+}
+
+/// Trims leading and trailing Unicode whitespace (matching Python `str.strip()`).
+pub fn trim_unicode(s: str) -> str {
+    let lo: u64 = 0
+    while lo < s.len() {
+        let dec = std.text.decode_char(s, lo)
+        if is_py_space(dec.c, dec.c) {
+            lo += dec.len
+        } else {
+            break
+        }
+    }
+    let hi: u64 = s.len()
+    let pos: u64 = lo
+    let last_non_ws: u64 = lo
+    while pos < hi {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !is_py_space(dec.c, dec.c) {
+            last_non_ws = pos
+        }
+    }
+    s[lo..last_non_ws].clone()
+}
+
+/// Trims trailing Unicode whitespace (matching Python `str.rstrip()`).
+pub fn rstrip_unicode(s: str) -> str {
+    let pos: u64 = 0
+    let last_non_ws: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !is_py_space(dec.c, dec.c) {
+            last_non_ws = pos
+        }
+    }
+    s[0..last_non_ws].clone()
+}
+
+/// Validates and trims one memory or summary line.
+/// Fails closed if the credential scanner detects a secret or encounters a regex error.
+pub fn check_memory_text(raw: str, config: Config) -> str fails { AppError } {
+    let text = trim_unicode(raw)
+    if text.is_empty() {
+        fail AppError { message: "Empty. A memory is one line of text." }
+    }
+    let lines = splitlines_py(text)
+    if lines.len() > 1 {
+        fail AppError {
+            message: "${lines.len()} lines. A memory is one line: merge them, or note them separately.",
+        }
+    }
+    let n = text.len()
+    if n > config.entry_chars {
+        let over = n - config.entry_chars
+        let word_count = std.text.split_whitespace(text).len()
+        let cut_f = std.f64.ceil((over.to_f64() * word_count.to_f64()) / n.to_f64())
+        let cut = if cut_f < 1.0 { 1u64 } else { cut_f.to_u64() }
+        fail AppError {
+            message: "Too long: $n bytes, $over over the limit of ${config.entry_chars}. Cut about ${plural(cut, "word")}.",
+        }
+    }
+    let is_cred = has_credential(text) catch {
+        CredentialError { detail } => fail AppError {
+            message: "Could not verify credential safety ($detail). Refusing to save.",
+        }
+    }
+    if is_cred {
+        fail AppError { message: CREDENTIAL_REFUSAL }
+    }
+    text
+}
+
+pub fn is_valid_knob(name: str) -> bool {
+    match name {
+        "WAKE_LINES" | "FOR_LINES" | "FOR_HITS" | "ENTRY_CHARS" | "PART_CHARS" | "PART_LINES" => true,
+        _ => false,
+    }
+}
+
+pub fn knob_names_csv() -> str {
+    "WAKE_LINES, FOR_LINES, FOR_HITS, ENTRY_CHARS, PART_CHARS, PART_LINES"
+}
+
+pub fn parse_positive_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v < 1 {
+        return .None
+    }
+    .Some(v)
+}
+
+pub fn validate_knob(k: str, v: str, where_prefix: str) -> u64 fails { AppError } {
+    let parsed = parse_positive_u64(v)
+    let .Some(val) = parsed else {
+        fail AppError {
+            message: "${where_prefix}${k} must be a positive whole number, not '$v'.",
+        }
+    }
+    let top = std.num.min(TREE_REC - 8, LOG_REC - 40)
+    if k == "ENTRY_CHARS" && val > top {
+        fail AppError {
+            message: "${where_prefix}ENTRY_CHARS is at most $top: a memory has to fit the fixed-width records.",
+        }
+    }
+    val
+}
+
+pub fn read_overrides(d: str) -> Map<str, u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let out: Map<str, u64> = Map.new()
+    let p = config_path(d)
+    let content = std.sys.Fs.read_text(p) catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound {
+                return out
+            }
+            fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+        }
+        std.Malformed { .. } => fail AppError { message: "${pretty_path(p)} is not UTF-8 text." },
+    }
+    let pretty_p = pretty_path(p)
+    let lines = splitlines_py(content)
+    for idx in 0..lines.len() {
+        let raw = lines[idx]
+        let hash_pos = raw.find("#") catch {
+            NotFound { .. } => raw.len()
+        }
+        let line = raw[0..hash_pos].trim()
+        let eq_pos = line.find("=") catch {
+            NotFound { .. } => continue
+        }
+        let k = std.text.ascii_upper_str(line[0..eq_pos].trim())
+        let v = line[eq_pos + 1..line.len()].trim()
+        let line_no = idx + 1
+        let where_prefix = "$pretty_p line $line_no: "
+        if !is_valid_knob(k) {
+            fail AppError {
+                message: "${where_prefix}${k} is not a size. Delete the line, or name one of: ${knob_names_csv()}.",
+            }
+        }
+        let val = validate_knob(k, v, where_prefix)?
+        out.insert(k, val)
+    }
+    out
+}
+
+pub fn config_from_overrides(over: Map<str, u64>) -> Config {
+    Config {
+        wake_lines: over.get("WAKE_LINES") catch { NotFound { .. } => DEFAULT_WAKE_LINES },
+        for_lines: over.get("FOR_LINES") catch { NotFound { .. } => DEFAULT_FOR_LINES },
+        for_hits: over.get("FOR_HITS") catch { NotFound { .. } => DEFAULT_FOR_HITS },
+        entry_chars: over.get("ENTRY_CHARS") catch { NotFound { .. } => DEFAULT_ENTRY_CHARS },
+        part_chars: over.get("PART_CHARS") catch { NotFound { .. } => DEFAULT_PART_CHARS },
+        part_lines: over.get("PART_LINES") catch { NotFound { .. } => DEFAULT_PART_LINES },
+    }
+}
+
+pub fn load_config(d: str) -> Config needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let over = read_overrides(d)?
+    config_from_overrides(over)
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _ in s.len()..width {
+        out.push_byte(32u8)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn config_line(over: Map<str, u64>, k: str, default_val: u64, what: str) -> str {
+    let prefix = if over.contains(k) { "  " } else { "# " }
+    let val = over.get(k) catch { NotFound { .. } => default_val }
+    let k_col = pad_right(k, 12)
+    let v_col = pad_right("$val", 6)
+    "$prefix$k_col = $v_col # $what"
+}
+
+pub fn write_config(d: str, me: str, over: Map<str, u64>) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let lines: Vec<str> = [
+        "# BloodMem sizes for this memory. A commented line means: follow the",
+        "# tool's default. Edit with `$me config NAME=VALUE`.",
+        "",
+        config_line(over, "WAKE_LINES", DEFAULT_WAKE_LINES, "the memory context: how many lines wake prints"),
+        config_line(over, "FOR_LINES", DEFAULT_FOR_LINES, "the lines `wake --for` prints, search hits included"),
+        config_line(over, "FOR_HITS", DEFAULT_FOR_HITS, "of those, the most that are search hits"),
+        config_line(over, "ENTRY_CHARS", DEFAULT_ENTRY_CHARS, "the longest one memory may be, in bytes"),
+        config_line(over, "PART_CHARS", DEFAULT_PART_CHARS, "output paging: largest part, in bytes"),
+        config_line(over, "PART_LINES", DEFAULT_PART_LINES, "output paging: largest part, in lines"),
+    ]
+    let body = "${std.text.join(lines, "\n")}\n"
+    let p = config_path(d)
+    // Resolve symlinks (including ordinary dangling links) so atomic writes update
+    // or create the target rather than replacing the link; fail on broken parents/loops.
+    let target = std.sys.Fs.resolve(p) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+    }
+    std.sys.Fs.write(target, std.bytes.of_str(body)) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+    }
+}
+
+pub fn format_config_row(over: Map<str, u64>, k: str, default_val: u64, what: str) -> str {
+    let val = over.get(k) catch { NotFound { .. } => default_val }
+    let k_col = pad_right(k, 12)
+    let v_col = pad_right("$val", 7)
+    let suffix = if over.contains(k) { " (default $default_val)" } else { "" }
+    "$k_col $v_col $what$suffix"
+}
+
+pub fn record_count(path: str, rec: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind == std.sys.IoKind.NotFound {
+                return 0
+            }
+            fail io_app_error(std.sys.IoError { kind: kind, path: err_path }, path)
+        }
+    }
+    st.len / rec
+}
+
+pub fn log_len(d: str) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    record_count(log_path(d), LOG_REC)?
+}
+
+/// Drops a partial trailing record left by a crash. Caller MUST hold `.lock`.
+pub fn repair_file(path: str, rec: u64) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind == std.sys.IoKind.NotFound {
+                return
+            }
+            fail io_app_error(std.sys.IoError { kind: kind, path: err_path }, path)
+        }
+    }
+    if st.len % rec == 0 {
+        return
+    }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) catch {
+        std.sys.IoError { kind, path: err_path } => fail io_app_error(std.sys.IoError { kind: kind, path: err_path }, path)
+    }
+    let res = try {
+        let fd_st = std.sys.Fs.stat_fd(fd)?
+        let rem = fd_st.len % rec
+        if rem != 0 {
+            std.sys.Fs.truncate(fd, fd_st.len - rem)?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if res is .Err(e) {
+        fail io_app_error(e, path)
+    }
+}
+
+/// Pads `text` with ASCII spaces plus `\n` to exactly `rec` bytes.
+pub fn pad_record(text: str, rec: u64) -> Vec<u8> fails { AppError }
+    requires rec >= 2
+{
+    let n = text.len()
+    if n > rec - 1 {
+        fail AppError {
+            message: "Too long: $n bytes. The record holds ${rec - 1}.",
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(rec)
+    buf.push_str(text)
+    for _ in n..(rec - 1) {
+        buf.push_byte(32u8)
+    }
+    buf.push_byte(10u8)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn parse_log_line(line: str) -> MemoryRecord fails { AppError } {
+    let sp1 = line.find(" ") catch {
+        NotFound { .. } => fail AppError { message: "corrupt log record: $line" }
+    }
+    let head = line[0..sp1]
+    if !head.starts_with("#") {
+        fail AppError { message: "corrupt log record: $line" }
+    }
+    let id = std.num.parse_u64(head[1..head.len()]) catch {
+        std.Malformed { .. } => fail AppError { message: "corrupt log id: $head" },
+        std.Overflow { .. } => fail AppError { message: "corrupt log id: $head" },
+    }
+    let rest = line[sp1 + 1..line.len()]
+    let sp2 = rest.find(" ") catch {
+        NotFound { .. } => rest.len()
+    }
+    let date = rest[0..sp2].clone()
+    let text = if sp2 + 1 <= rest.len() { rest[sp2 + 1..rest.len()].clone() } else { "" }
+    MemoryRecord { id: id, date: date, text: text }
+}
+
+pub fn decode_log_records(raw: [u8]) -> Vec<MemoryRecord> fails { AppError } {
+    let n = raw.len() / LOG_REC
+    let out: Vec<MemoryRecord> = Vec.with_capacity(n)
+    for i in 0..n {
+        let start = i * LOG_REC
+        let end = start + LOG_REC
+        let rec_str = std.text.from_utf8_slice(raw[start..end]) catch {
+            std.Malformed { .. } => fail AppError { message: "LOG.txt contains invalid UTF-8." }
+        }
+        out.push(parse_log_line(rstrip_unicode(rec_str))?)
+    }
+    out
+}
+
+pub fn log_slice(d: str, lo: u64, hi: u64) -> Vec<MemoryRecord> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    if hi <= lo {
+        return []
+    }
+    let p = log_path(d)
+    let fd = std.sys.Fs.open(p, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+    }
+    let want = (hi - lo) * LOG_REC
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let offset = lo * LOG_REC
+    let read_res = try {
+        let remaining = want
+        let pos = offset
+        while remaining > 0 {
+            let chunk = std.bytes.Bytes.with_capacity(remaining)
+            let got = std.sys.Fs.read_at(fd, pos, remaining, mut chunk)?
+            if got == 0 {
+                break
+            }
+            buf.push_bytes(chunk.view_of())
+            pos += got
+            remaining -= got
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if read_res is .Err(e) {
+        fail io_app_error(e, p)
+    }
+    decode_log_records(buf.view_of())?
+}
+
+pub fn log_get(d: str, idx: u64) -> MemoryRecord needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let rows = log_slice(d, idx, idx + 1)?
+    rows.get_cloned(0) ?? fail AppError { message: "Memory #$idx not found." }
+}
+
+pub fn log_raw_record(d: str, idx: u64) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let p = log_path(d)
+    let fd = std.sys.Fs.open(p, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+    }
+    let buf = std.bytes.Bytes.with_capacity(LOG_REC)
+    let read_res = try { std.sys.Fs.read_at(fd, idx * LOG_REC, LOG_REC, mut buf)? }
+    std.sys.Fs.close_quiet(move fd)
+    if read_res is .Err(e) {
+        fail io_app_error(e, p)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn log_append_inner(
+    d: str,
+    items: [PendingEntry],
+    check_line_no: Option<u64>,
+) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let lp = lock_path(d)
+    std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
+        let p = log_path(d)
+        repair_file(p, LOG_REC)?
+        let base = log_len(d)?
+        if check_line_no is .Some(line_no) && base > 0 && items.len() > 0 {
+            let prev = log_get(d, base - 1)?
+            if items[0].date < prev.date {
+                fail AppError {
+                    message: "line $line_no: date ${items[0].date} precedes the previous memory (${prev.date}).",
+                }
+            }
+        }
+        let payload = std.bytes.Bytes.with_capacity(items.len() * LOG_REC)
+        for k in 0..items.len() {
+            let item = items[k]
+            let line = "#${base + k} ${item.date} ${item.text}"
+            let rec = pad_record(line, LOG_REC)?
+            payload.push_bytes(rec.view_of())
+        }
+        let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append) catch {
+            std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+        }
+        let write_res = try {
+            std.sys.Fs.write_all(fd, payload.view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if write_res is .Err(e) {
+            fail io_app_error(e, p)
+        }
+        base
+    } catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp),
+        AppError { message } => fail AppError { message: message },
+    }
+}
+
+/// Appends `items` to `LOG.txt` under `.lock`, repairing any partial trailing record first.
+/// Returns the first assigned memory ID.
+pub fn log_append(d: str, items: [PendingEntry]) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    log_append_inner(d, items, .None)?
+}
+
+/// Appends imported `items` under `.lock`, revalidating that `items[0].date` does not
+/// precede the last recorded memory's date after acquiring the exclusive lock.
+pub fn log_append_chronological(d: str, items: [PendingEntry], first_line_no: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    log_append_inner(d, items, .Some(first_line_no))?
+}
+
+pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    if hi <= lo {
+        return .None
+    }
+    let size = hi - lo
+    let slot = lo / size
+    if slot > std.u64.MAX / TREE_REC {
+        return .None
+    }
+    let p = tree_path(d, size)
+    let fd = std.sys.Fs.open(p, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound {
+                return .None
+            }
+            fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(TREE_REC)
+    let offset = slot * TREE_REC
+    let read_res = try { std.sys.Fs.read_at(fd, offset, TREE_REC, mut buf)? }
+    std.sys.Fs.close_quiet(move fd)
+    if read_res is .Err(e) {
+        fail io_app_error(e, p)
+    }
+    if buf.len() < TREE_REC {
+        return .None
+    }
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => fail AppError {
+            message: "The summary of #$lo-${hi - 1} is corrupt. Run: $me forget $lo-${hi - 1}",
+        }
+    }
+    let trimmed = rstrip_unicode(text)
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let size = hi - lo
+    let lp = lock_path(d)
+    std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
+        let p = tree_path(d, size)
+        repair_file(p, TREE_REC)?
+        if record_count(p, TREE_REC)? != lo / size {
+            return false
+        }
+        let rec = pad_record(text, TREE_REC)?
+        let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append) catch {
+            std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+        }
+        let write_res = try {
+            std.sys.Fs.write_all(fd, rec.view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if write_res is .Err(e) {
+            fail io_app_error(e, p)
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp),
+        AppError { message } => fail AppError { message: message },
+    }
+}
+
+pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let lp = lock_path(d)
+    std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
+        let gone: Vec<Block> = []
+        let size = hi - lo
+        let total = log_len(d)?
+        while size <= total {
+            let p = tree_path(d, size)
+            let k = lo / size
+            let n = record_count(p, TREE_REC)?
+            if n > k {
+                for i in k..n {
+                    gone.push(Block { lo: i * size, hi: (i + 1) * size })
+                }
+                let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite) catch {
+                    std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+                }
+                let trunc_res = try {
+                    std.sys.Fs.truncate(fd, k * TREE_REC)?
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                }
+                std.sys.Fs.close_quiet(move fd)
+                if trunc_res is .Err(e) {
+                    fail io_app_error(e, p)
+                }
+            }
+            size = size * 2
+        }
+        gone
+    } catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp),
+        AppError { message } => fail AppError { message: message },
+    }
+}
+
+/// Parses `<lo>-<hi>` inclusive block IDs and verifies aligned power-of-two shape.
+pub fn parse_block_id(s: str) -> Block fails { AppError } {
+    let dash = s.find("-") catch {
+        NotFound { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." }
+    }
+    let lo_s = s[0..dash]
+    let hi_s = s[dash + 1..s.len()]
+    if lo_s.is_empty() || hi_s.is_empty() || hi_s.contains("-") {
+        fail AppError { message: "'$s' is not a block id. Copy it from the prompt." }
+    }
+    let lo = std.num.parse_u64(lo_s) catch {
+        std.Malformed { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
+        std.Overflow { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
+    }
+    let hi_incl = std.num.parse_u64(hi_s) catch {
+        std.Malformed { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
+        std.Overflow { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
+    }
+    if hi_incl < lo || hi_incl == std.u64.MAX {
+        fail AppError { message: "$s is not a block. Copy the id printed by wake, like 16-31." }
+    }
+    let hi = hi_incl + 1
+    let n = hi - lo
+    if n < 2 || (n & (n - 1)) != 0 || (lo % n) != 0 {
+        fail AppError { message: "$s is not a block. Copy the id printed by wake, like 16-31." }
+    }
+    Block { lo: lo, hi: hi }
+}
+
+pub fn pending_blocks(d: str, total: u64, limit: u64) -> Vec<Block> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let todo: Vec<Block> = []
+    let size: u64 = 2
+    while size <= total {
+        let have = record_count(tree_path(d, size), TREE_REC)?
+        let want = total / size
+        if have < want {
+            for k in have..want {
+                todo.push(Block { lo: k * size, hi: (k + 1) * size })
+                if limit > 0 && todo.len() >= limit {
+                    return todo
+                }
+            }
+        }
+        size = size * 2
+    }
+    todo
+}
+
+pub fn pending_count(d: str, total: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let n: u64 = 0
+    let size: u64 = 2
+    while size <= total {
+        let have = record_count(tree_path(d, size), TREE_REC)?
+        let want = total / size
+        if want > have {
+            n += want - have
+        }
+        size = size * 2
+    }
+    n
+}
+
+pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, left: u64, brief: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let lo = blk.lo
+    let hi = blk.hi
+    let body_lines: Vec<str> = []
+    if hi - lo <= RAW_MAX {
+        for rec in log_slice(d, lo, hi)? {
+            body_lines.push("  #${rec.id} ${rec.date} ${rec.text}")
+        }
+    } else {
+        let mid = (lo + hi) / 2
+        let halves = [Block { lo: lo, hi: mid }, Block { lo: mid, hi: hi }]
+        for h in halves {
+            let s = tree_get(d, me, h.lo, h.hi)?
+            let .Some(summary) = s else {
+                fail AppError {
+                    message: "The summary of #${h.lo}-${h.hi - 1} is blank. Run: $me forget ${h.lo}-${h.hi - 1}",
+                }
+            }
+            body_lines.push("  #${h.lo}-${h.hi - 1} $summary")
+        }
+    }
+    let body = std.text.join(body_lines, "\n")
+    let tail = if left == 0 {
+        ""
+    } else if left == 1 {
+        "\n1 compression remains after this one."
+    } else {
+        "\n$left compressions remain after this one."
+    }
+    let rules = if brief {
+        "by the same rules as the last one (a bare nap repeats them).\n"
+    } else {
+        "It stands in for them in every later wake; recall still finds each memory word for word.\nWake shows it only after newer memories, so work shown here as open has since finished: keep outcomes, leave open states out.\nKeep only lasting items, ones a later session would act on, in this order:\n1. Rules and preferences you were given.\n2. Decisions, with their reasons.\n3. Facts about systems that stay true.\n4. Outcomes of finished work, one phrase each.\nWrite each rule with its scope, the task or tool it covers; a rule cut loose from its scope says more than you were given, so leave out the whole rule instead.\nFit the line by leaving out whole items, in full words. Invent nothing. Never include a date or timestamp; start directly with the lasting fact.\n"
+    }
+    let sep = if brief { ", " } else { ".\n" }
+    let sub = "nap $lo-${hi - 1}"
+    let order = handover(me, sub, "<your line>")
+    "Distill memories #$lo-${hi - 1} (${hi - lo} memories) into one line of at most ${config.target_words()} words (bmem refuses more than ${config.entry_chars} bytes)$sep$rules\n$body\n$tail\nRun: $order"
+}
+
+pub fn next_nap(d: str, me: str, config: Config, total: u64, brief: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let todo = pending_blocks(d, total, 1)?
+    let .Some(blk) = todo.get_cloned(0) else {
+        return .None
+    }
+    let cnt = pending_count(d, total)?
+    if cnt == 0 {
+        return .None
+    }
+    let rem = cnt - 1
+    .Some(nap_prompt(d, me, config, blk, rem, brief)?)
+}
+
+pub fn today_iso() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let dt = std.time.local(now) catch {
+        std.sys.IoError { .. } => {
+            // Fall back to UTC if local timezone query fails
+            let utc = std.time.format_datetime_utc(std.time.utc(now))
+            return utc[0..10].clone()
+        }
+    }
+    std.time.format_date(dt.date)
+}

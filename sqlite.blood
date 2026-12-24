@@ -1,0 +1,593 @@
+namespace bloodmem;
+
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_CORRUPT: i32 = 11
+pub const SQLITE_NOTADB: i32 = 26
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+pub const SQLITE_NULL_TYPE: i32 = 5
+
+/// Foreign interface to `c/bm_sqlite.c`.
+/// Every handle is an opaque non-zero `u64` owned by a `linear` Blood wrapper (`SqliteDb` /
+/// `SqliteStmt`) and released via `close` / `finalize`. Slices borrow only for the duration of
+/// the call; text and blob bindings use `SQLITE_TRANSIENT`.
+pub shareable extern service SqliteNative {
+    /// Opens or creates SQLite DB at UTF-8 `path`, sets 2s busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
+    fn open(path: [u8], mut out_db: u64) -> i32 = "bm_sqlite_open";
+    /// Closes `db` via `sqlite3_close_v2` (consumes handle); returns SQLite rc.
+    fn close(db: u64) -> i32 = "bm_sqlite_close";
+    /// Executes UTF-8 SQL statement(s) on `db` (borrows `sql` during call); returns SQLite rc.
+    fn exec(db: u64, sql: [u8]) -> i32 = "bm_sqlite_exec";
+    /// Prepares UTF-8 `sql` on `db`, writes non-zero statement handle to `out_stmt`; returns SQLite rc (`SQLITE_TOOBIG` if > INT_MAX).
+    fn prepare(db: u64, sql: [u8], mut out_stmt: u64) -> i32 = "bm_sqlite_prepare";
+    /// Finalizes `stmt` (consumes handle); returns SQLite rc.
+    fn finalize(stmt: u64) -> i32 = "bm_sqlite_finalize";
+    /// Steps `stmt`; returns `SQLITE_ROW`, `SQLITE_DONE`, or an error code.
+    fn step(stmt: u64) -> i32 = "bm_sqlite_step";
+    /// Resets `stmt` and clears all parameter bindings; returns SQLite rc.
+    fn reset(stmt: u64) -> i32 = "bm_sqlite_reset";
+    /// Binds 64-bit integer `val` to 1-based parameter `idx`; returns SQLite rc.
+    fn bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "bm_sqlite_bind_int64";
+    /// Binds UTF-8 text `ptr` using `SQLITE_TRANSIENT` (SQLite copies bytes); returns SQLite rc.
+    fn bind_text(stmt: u64, idx: i32, ptr: [u8]) -> i32 = "bm_sqlite_bind_text";
+    /// Binds binary blob `ptr` using `SQLITE_TRANSIENT` (SQLite copies bytes); returns SQLite rc.
+    fn bind_blob(stmt: u64, idx: i32, ptr: [u8]) -> i32 = "bm_sqlite_bind_blob";
+    /// Returns SQLite column type code (`SQLITE_INTEGER`..`SQLITE_NULL`) for 0-based `col`.
+    fn col_type(stmt: u64, col: i32) -> i32 = "bm_sqlite_col_type";
+    /// Returns 64-bit integer value of 0-based `col`.
+    fn col_int64(stmt: u64, col: i32) -> i64 = "bm_sqlite_col_int64";
+    /// Returns IEEE-754 double value of 0-based `col`.
+    fn col_double(stmt: u64, col: i32) -> f64 = "bm_sqlite_col_double";
+    /// Returns byte length of text/blob value in 0-based `col`.
+    fn col_bytes(stmt: u64, col: i32) -> u64 = "bm_sqlite_col_bytes";
+    /// Copies up to `dst.len()` bytes of blob `col` into `dst`; returns bytes copied.
+    fn col_blob_copy(stmt: u64, col: i32, mut dst: [u8]) -> u64 = "bm_sqlite_col_blob_copy";
+    /// Copies up to `dst.len()` bytes of UTF-8 text `col` into `dst`; returns bytes copied.
+    fn col_text_copy(stmt: u64, col: i32, mut dst: [u8]) -> u64 = "bm_sqlite_col_text_copy";
+    /// Copies up to `dst.len()` bytes of last `sqlite3_errmsg(db)` into `dst`; returns bytes copied.
+    fn errmsg_copy(db: u64, mut dst: [u8]) -> u64 = "bm_sqlite_errmsg_copy";
+}
+
+/// Typed SQLite error carrying the raw SQLite result code and message.
+@derive(std.Eq, std.Show)
+pub struct SqliteError {
+    pub code: i32,
+    pub message: str,
+}
+
+pub fn SqliteError.is_corrupt(e: SqliteError) -> bool {
+    e.code == SQLITE_CORRUPT || e.code == SQLITE_NOTADB
+}
+
+/// Linear handle to an open SQLite database connection.
+pub linear struct SqliteDb {
+    priv raw: u64,
+}
+
+/// Linear handle to a prepared SQLite statement.
+pub linear struct SqliteStmt {
+    priv raw: u64,
+}
+
+priv fn db_errmsg(raw: u64, code: i32) -> SqliteError needs { SqliteNative } {
+    if raw == 0 {
+        return SqliteError { code: code, message: "sqlite error $code" }
+    }
+    let buf: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        buf.push(0u8)
+    }
+    let n = SqliteNative.errmsg_copy(raw, mut buf.items.slice_mut(0, 256))
+    let msg = std.text.from_utf8_slice(buf.view_of()[0..n]) catch {
+        std.Malformed { .. } => "sqlite error $code"
+    }
+    SqliteError { code: code, message: msg }
+}
+
+pub fn SqliteDb.open(path: str) -> SqliteDb needs { SqliteNative } fails { SqliteError } {
+    let raw: u64 = 0
+    let p_bytes = std.bytes.of_str(path)
+    let rc = SqliteNative.open(p_bytes.view_of(), mut raw)
+    if rc != SQLITE_OK || raw == 0 {
+        fail SqliteError { code: rc, message: "sqlite open failed ($rc) for $path" }
+    }
+    SqliteDb { raw: raw }
+}
+
+pub fn SqliteDb.close(move db: SqliteDb) needs { SqliteNative } {
+    let SqliteDb { raw } = move db
+    let _ = SqliteNative.close(raw)
+}
+
+pub fn SqliteDb.exec(db: SqliteDb, sql: str) needs { SqliteNative } fails { SqliteError } {
+    let b = std.bytes.of_str(sql)
+    let rc = SqliteNative.exec(db.raw, b.view_of())
+    if rc != SQLITE_OK {
+        fail db_errmsg(db.raw, rc)
+    }
+}
+
+pub fn SqliteDb.prepare(db: SqliteDb, sql: str) -> SqliteStmt needs { SqliteNative } fails { SqliteError } {
+    let raw: u64 = 0
+    let b = std.bytes.of_str(sql)
+    let rc = SqliteNative.prepare(db.raw, b.view_of(), mut raw)
+    if rc != SQLITE_OK || raw == 0 {
+        fail db_errmsg(db.raw, rc)
+    }
+    SqliteStmt { raw: raw }
+}
+
+pub fn SqliteStmt.finalize(move st: SqliteStmt) needs { SqliteNative } {
+    let SqliteStmt { raw } = move st
+    let _ = SqliteNative.finalize(raw)
+}
+
+pub fn SqliteStmt.step(st: SqliteStmt) -> i32 needs { SqliteNative } {
+    SqliteNative.step(st.raw)
+}
+
+pub fn SqliteStmt.reset(st: SqliteStmt) -> i32 needs { SqliteNative } {
+    SqliteNative.reset(st.raw)
+}
+
+pub fn SqliteStmt.bind_i64(st: SqliteStmt, idx: i32, val: i64) needs { SqliteNative } fails { SqliteError } {
+    let rc = SqliteNative.bind_int64(st.raw, idx, val)
+    if rc != SQLITE_OK {
+        fail SqliteError { code: rc, message: "sqlite bind_int64 failed ($rc)" }
+    }
+}
+
+pub fn SqliteStmt.bind_str(st: SqliteStmt, idx: i32, val: str) needs { SqliteNative } fails { SqliteError } {
+    let b = std.bytes.of_str(val)
+    let rc = SqliteNative.bind_text(st.raw, idx, b.view_of())
+    if rc != SQLITE_OK {
+        fail SqliteError { code: rc, message: "sqlite bind_text failed ($rc)" }
+    }
+}
+
+pub fn SqliteStmt.bind_blob(st: SqliteStmt, idx: i32, val: [u8]) needs { SqliteNative } fails { SqliteError } {
+    let rc = SqliteNative.bind_blob(st.raw, idx, val)
+    if rc != SQLITE_OK {
+        fail SqliteError { code: rc, message: "sqlite bind_blob failed ($rc)" }
+    }
+}
+
+pub fn SqliteStmt.col_is_null(st: SqliteStmt, col: i32) -> bool needs { SqliteNative } {
+    SqliteNative.col_type(st.raw, col) == SQLITE_NULL_TYPE
+}
+
+pub fn SqliteStmt.col_i64(st: SqliteStmt, col: i32) -> i64 needs { SqliteNative } {
+    SqliteNative.col_int64(st.raw, col)
+}
+
+pub fn SqliteStmt.col_f64(st: SqliteStmt, col: i32) -> f64 needs { SqliteNative } {
+    SqliteNative.col_double(st.raw, col)
+}
+
+pub fn SqliteStmt.col_str(st: SqliteStmt, col: i32) -> str needs { SqliteNative } fails { SqliteError } {
+    let n = SqliteNative.col_bytes(st.raw, col)
+    if n == 0 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        buf.push(0u8)
+    }
+    let got = SqliteNative.col_text_copy(st.raw, col, mut buf.items.slice_mut(0, n))
+    std.text.from_utf8_slice(buf.view_of()[0..got]) catch {
+        std.Malformed { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "sqlite column contains invalid UTF-8" }
+    }
+}
+
+pub fn SqliteStmt.col_blob(st: SqliteStmt, col: i32) -> Vec<u8> needs { SqliteNative } {
+    let n = SqliteNative.col_bytes(st.raw, col)
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    if n == 0 {
+        return buf
+    }
+    for _ in 0..n {
+        buf.push(0u8)
+    }
+    let _ = SqliteNative.col_blob_copy(st.raw, col, mut buf.items.slice_mut(0, n))
+    buf
+}
+
+/// One scored search hit `(memory_id, score)`.
+@derive(Copy, std.Eq, std.Show)
+pub struct ScoredHit {
+    pub id: u64,
+    pub score: f64,
+}
+
+/// Contiguous int8 embedding matrix loaded from `vec` for exact dense cosine scan.
+pub struct VectorTable {
+    pub ids: Vec<u64>,
+    pub data: Vec<i8>,
+}
+
+pub const SEARCH_DIR: str = ".search"
+
+/// SQLite FTS5 + int8 vector cache in `<memory>/.search/index.sqlite`.
+/// Linear because it owns a `SqliteDb` handle.
+pub linear struct SearchIndex {
+    pub dir: str,
+    priv db: SqliteDb,
+    pub persistent: bool,
+}
+
+priv fn init_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v)")?
+    db.exec("CREATE TABLE IF NOT EXISTS vec(id INTEGER PRIMARY KEY, v BLOB NOT NULL)")?
+    db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, tokenize='porter unicode61 remove_diacritics 2')")?
+}
+
+priv fn open_and_init(path: str) -> SqliteDb needs { SqliteNative } fails { SqliteError } {
+    let db = SqliteDb.open(path)?
+    let res = try { init_schema(db)? }
+    if res is .Err(e) {
+        SqliteDb.close(move db)
+        fail e
+    }
+    db
+}
+
+/// Opens the persistent search cache at `<d>/.search/index.sqlite` (rebuilding on
+/// corruption) or falls back to an in-memory SQLite database.
+pub fn SearchIndex.open(d: str, memory: bool) -> SearchIndex needs { std.sys.Fs, SqliteNative } fails { SqliteError } {
+    let cache_dir = std.path.join(d, SEARCH_DIR)
+    let path = std.path.join(cache_dir, "index.sqlite")
+    if !memory {
+        for _ in 0..2 {
+            let mk_ok = try {
+                std.sys.Fs.make_dir_all(cache_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !mk_ok {
+                break
+            }
+            let opened = try { open_and_init(path)? }
+            match move opened {
+                .Ok(db) => return SearchIndex { dir: d.clone(), db: move db, persistent: true },
+                .Err(e) => {
+                    if e.is_corrupt() {
+                        let rm_ok = try {
+                            std.sys.Fs.remove(path)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if !rm_ok {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let mem_db = open_and_init(":memory:")?
+    SearchIndex { dir: d.clone(), db: move mem_db, persistent: false }
+}
+
+pub fn SearchIndex.close(move idx: SearchIndex) needs { SqliteNative } {
+    let SearchIndex { dir: _, db, persistent: _ } = move idx
+    SqliteDb.close(move db)
+}
+
+priv fn hex_sha1(bytes: [u8]) -> str {
+    let digest = std.crypto.sha1(bytes)
+    let out = ""
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    for i in 0..20 {
+        let b = digest[i]
+        out.push(digits[(b >> 4u8).to_u64()])
+        out.push(digits[(b & 15u8).to_u64()])
+    }
+    out
+}
+
+priv fn rollback_ignore(db: SqliteDb) needs { SqliteNative } {
+    let b = std.bytes.of_str("ROLLBACK")
+    let _ = SqliteNative.exec(db.raw, b.view_of())
+}
+
+priv fn record_digest(d: str, idx: u64) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let raw = log_raw_record(d, idx)?
+    hex_sha1(raw.view_of())
+}
+
+pub fn SearchIndex.meta(idx: SearchIndex, key: str) -> Option<str> needs { SqliteNative } fails { SqliteError } {
+    let st = idx.db.prepare("SELECT v FROM meta WHERE k=?")?
+    defer { SqliteStmt.finalize(move st) }
+    st.bind_str(1, key)?
+    let rc = st.step()
+    if rc == SQLITE_ROW {
+        if st.col_is_null(0) {
+            return .None
+        }
+        return .Some(st.col_str(0)?)
+    }
+    if rc == SQLITE_DONE {
+        return .None
+    }
+    fail db_errmsg(idx.db.raw, rc)
+}
+
+pub fn SearchIndex.set_meta(idx: SearchIndex, key: str, val: str) needs { SqliteNative } fails { SqliteError } {
+    let st = idx.db.prepare("INSERT OR REPLACE INTO meta VALUES (?,?)")?
+    defer { SqliteStmt.finalize(move st) }
+    st.bind_str(1, key)?
+    st.bind_str(2, val)?
+    let rc = st.step()
+    if rc != SQLITE_DONE {
+        fail db_errmsg(idx.db.raw, rc)
+    }
+}
+
+priv fn parse_meta_n(s: Option<str>) -> u64 fails { SqliteError } {
+    let .Some(v) = s else {
+        return 0
+    }
+    std.num.parse_u64(v) catch {
+        std.Malformed { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "corrupt meta.n in search index: $v" },
+        std.Overflow { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "overflow meta.n in search index: $v" },
+    }
+}
+
+/// Syncs the SQLite FTS5 index incrementally with `LOG.txt`.
+/// Rebuilds if `LOG.txt` shrank or the last indexed record's SHA-1 digest changed.
+pub fn SearchIndex.sync(idx: SearchIndex) -> u64 needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+    let n = log_len(idx.dir)?
+    let cur_n = parse_meta_n(idx.meta("n")?)?
+    if cur_n == n {
+        if n == 0 {
+            return 0
+        }
+        let cur_digest = idx.meta("digest")? ?? ""
+        if cur_digest == record_digest(idx.dir, n - 1)? {
+            return n
+        }
+    }
+    idx.db.exec("BEGIN IMMEDIATE")?
+    errdefer { rollback_ignore(idx.db) }
+    // Re-read log_len inside SQLite's write lock so a concurrent writer indexing a
+    // newer note cannot make `have > n` look like a shrunken log.
+    let cur_len = log_len(idx.dir)?
+    let have = parse_meta_n(idx.meta("n")?)?
+    let need_rebuild = have == 0 || have > cur_len
+    if !need_rebuild && have > 0 {
+        let have_digest = idx.meta("digest")? ?? ""
+        if have_digest != record_digest(idx.dir, have - 1)? {
+            need_rebuild = true
+        }
+    }
+    if need_rebuild {
+        have = 0
+        idx.db.exec("DELETE FROM vec")?
+        idx.db.exec("DELETE FROM fts")?
+    }
+    if have < cur_len {
+        let ins = idx.db.prepare("INSERT INTO fts(rowid, text) VALUES (?,?)")?
+        defer { SqliteStmt.finalize(move ins) }
+        let rows = log_slice(idx.dir, have, cur_len)?
+        for rec in rows {
+            let _ = ins.reset()
+            ins.bind_i64(1, rec.id.to_i64())?
+            ins.bind_str(2, rec.text)?
+            let rc = ins.step()
+            if rc != SQLITE_DONE {
+                fail db_errmsg(idx.db.raw, rc)
+            }
+        }
+    }
+    if cur_len > 0 {
+        idx.set_meta("digest", record_digest(idx.dir, cur_len - 1)?)?
+    }
+    idx.set_meta("n", "$cur_len")?
+    idx.db.exec("COMMIT")?
+    cur_len
+}
+
+priv fn checked_rowid(raw_id: i64, upper_excl: u64) -> u64 fails { SqliteError } {
+    if raw_id < 0 {
+        fail SqliteError { code: SQLITE_CORRUPT, message: "negative rowid in search index: $raw_id" }
+    }
+    let id = raw_id.to_u64()
+    if id >= upper_excl {
+        fail SqliteError { code: SQLITE_CORRUPT, message: "out-of-range rowid in search index: $id" }
+    }
+    id
+}
+
+pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], total: u64) -> Vec<ScoredHit> needs { SqliteNative } fails { SqliteError } {
+    let out: Vec<ScoredHit> = []
+    if words.len() == 0 || total == 0 {
+        return out
+    }
+    let quoted: Vec<str> = Vec.with_capacity(words.len())
+    for w in words {
+        let esc = w.replace("\"", "\"\"")
+        quoted.push("\"$esc\"")
+    }
+    let expr = std.text.join(quoted, " OR ")
+    let st = idx.db.prepare("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? ORDER BY rank LIMIT 200")?
+    defer { SqliteStmt.finalize(move st) }
+    st.bind_str(1, expr)?
+    st.bind_i64(2, total.to_i64())?
+    while true {
+        let rc = st.step()
+        if rc == SQLITE_ROW {
+            let id = checked_rowid(st.col_i64(0), total)?
+            let s = -st.col_f64(1)
+            out.push(ScoredHit { id: id, score: s })
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            fail db_errmsg(idx.db.raw, rc)
+        }
+    }
+    out
+}
+
+pub fn SearchIndex.literal(idx: SearchIndex, needle: str, total: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
+    let out: Vec<u64> = []
+    if needle.is_empty() || total == 0 {
+        return out
+    }
+    let st = idx.db.prepare("SELECT rowid FROM fts WHERE rowid<? AND instr(lower(text), ?)>0")?
+    defer { SqliteStmt.finalize(move st) }
+    st.bind_i64(1, total.to_i64())?
+    st.bind_str(2, needle)?
+    while true {
+        let rc = st.step()
+        if rc == SQLITE_ROW {
+            out.push(checked_rowid(st.col_i64(0), total)?)
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            fail db_errmsg(idx.db.raw, rc)
+        }
+    }
+    out
+}
+
+pub fn SearchIndex.ensure_model_tag(idx: SearchIndex, model_tag: str) needs { SqliteNative } fails { SqliteError } {
+    let cur = idx.meta("model")? ?? ""
+    if cur == model_tag {
+        return
+    }
+    idx.db.exec("BEGIN IMMEDIATE")?
+    errdefer { rollback_ignore(idx.db) }
+    idx.db.exec("DELETE FROM vec")?
+    idx.set_meta("model", model_tag)?
+    idx.db.exec("COMMIT")?
+}
+
+/// Validates existing vector IDs and blob lengths against `meta.n` inside one
+/// consistent SQLite read snapshot (failing `SQLITE_CORRUPT` on negative IDs,
+/// out-of-range IDs, or wrong-length blobs) and returns missing IDs newest first.
+pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, dims: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
+    let out: Vec<u64> = []
+    idx.db.exec("BEGIN DEFERRED")?
+    defer { rollback_ignore(idx.db) }
+    let indexed_len = parse_meta_n(idx.meta("n")?)?
+    let count: u64 = 0
+    {
+        let st = idx.db.prepare("SELECT count(*), min(id), max(id), sum(CASE WHEN length(v) != ? THEN 1 ELSE 0 END) FROM vec")?
+        defer { SqliteStmt.finalize(move st) }
+        st.bind_i64(1, dims.to_i64())?
+        let rc = st.step()
+        if rc != SQLITE_ROW {
+            fail db_errmsg(idx.db.raw, rc)
+        }
+        let count_raw = st.col_i64(0)
+        if count_raw < 0 {
+            fail SqliteError { code: SQLITE_CORRUPT, message: "negative vector count in search index" }
+        }
+        count = count_raw.to_u64()
+        if count > 0 {
+            if st.col_is_null(1) || st.col_is_null(2) {
+                fail SqliteError { code: SQLITE_CORRUPT, message: "null vector id bounds in non-empty search index" }
+            }
+            let min_id = st.col_i64(1)
+            let max_id = st.col_i64(2)
+            let bad_blobs = if st.col_is_null(3) { 0i64 } else { st.col_i64(3) }
+            if bad_blobs != 0 || min_id < 0 || max_id < 0 || max_id.to_u64() >= indexed_len || count > indexed_len {
+                fail SqliteError {
+                    code: SQLITE_CORRUPT,
+                    message: "corrupt vector table in search index: count=$count min=$min_id max=$max_id bad_blobs=$bad_blobs indexed=$indexed_len",
+                }
+            }
+        }
+    }
+    if indexed_len == 0 || count == indexed_len {
+        return out
+    }
+    let present: Set<u64> = Set.new()
+    if count > 0 {
+        let st_ids = idx.db.prepare("SELECT id FROM vec")?
+        defer { SqliteStmt.finalize(move st_ids) }
+        while true {
+            let rc = st_ids.step()
+            if rc == SQLITE_ROW {
+                present.insert(checked_rowid(st_ids.col_i64(0), indexed_len)?)
+            } else if rc == SQLITE_DONE {
+                break
+            } else {
+                fail db_errmsg(idx.db.raw, rc)
+            }
+        }
+    }
+    let id = indexed_len
+    while id > 0 {
+        id -= 1
+        if !present.contains(id) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+pub fn SearchIndex.insert_vectors(idx: SearchIndex, ids: [u64], vecs: [i8], dims: u64) needs { SqliteNative } fails { SqliteError } {
+    if ids.len() == 0 {
+        return
+    }
+    idx.db.exec("BEGIN IMMEDIATE")?
+    errdefer { rollback_ignore(idx.db) }
+    let ins = idx.db.prepare("INSERT OR IGNORE INTO vec VALUES (?,?)")?
+    defer { SqliteStmt.finalize(move ins) }
+    let row_bytes: Vec<u8> = Vec.with_capacity(dims)
+    for _ in 0..dims {
+        row_bytes.push(0u8)
+    }
+    for r in 0..ids.len() {
+        let base = r * dims
+        for d in 0..dims {
+            row_bytes[d] = vecs[base + d].to_u8()
+        }
+        let _ = ins.reset()
+        ins.bind_i64(1, ids[r].to_i64())?
+        ins.bind_blob(2, row_bytes.view_of())?
+        let rc = ins.step()
+        if rc != SQLITE_DONE {
+            fail db_errmsg(idx.db.raw, rc)
+        }
+    }
+    idx.db.exec("COMMIT")?
+}
+
+pub fn SearchIndex.load_vectors(idx: SearchIndex, total: u64, dims: u64) -> VectorTable needs { SqliteNative } fails { SqliteError } {
+    let ids: Vec<u64> = []
+    let data: Vec<i8> = []
+    if total == 0 {
+        return VectorTable { ids: ids, data: data }
+    }
+    let st = idx.db.prepare("SELECT id, v FROM vec WHERE id<? ORDER BY id")?
+    defer { SqliteStmt.finalize(move st) }
+    st.bind_i64(1, total.to_i64())?
+    while true {
+        let rc = st.step()
+        if rc == SQLITE_ROW {
+            let id = checked_rowid(st.col_i64(0), total)?
+            let blob = st.col_blob(1)
+            if blob.len() != dims {
+                fail SqliteError {
+                    code: SQLITE_CORRUPT,
+                    message: "corrupt vector blob length for id=$id: got ${blob.len()}, expected $dims",
+                }
+            }
+            ids.push(id)
+            for b in blob {
+                data.push(b.to_i8())
+            }
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            fail db_errmsg(idx.db.raw, rc)
+        }
+    }
+    VectorTable { ids: ids, data: data }
+}

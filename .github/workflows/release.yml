@@ -1,0 +1,231 @@
+name: Release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld musl-dev musl-tools
+          sh .github/scripts/install-blood.sh linux-x86_64 f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+      - name: Build static musl binary
+        run: |
+          mkdir -p dist
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load .
+          blood test --show-output
+          blood build --release --target x86_64-unknown-linux-musl -o dist/bmem
+          chmod +x dist/bmem
+          python3 test.py --bin dist/bmem
+          sh packaging/archive.sh linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodmem-linux-x86_64
+          path: dist/bloodmem-linux-x86_64.tar.gz
+
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld musl-dev musl-tools
+          sh .github/scripts/install-blood.sh linux-arm64 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+      - name: Build static musl binary
+        env:
+          BLOOD_CPU: generic
+        run: |
+          mkdir -p dist
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load .
+          blood test --show-output
+          blood build --release --target aarch64-unknown-linux-musl -o dist/bmem
+          chmod +x dist/bmem
+          python3 test.py --bin dist/bmem
+          sh packaging/archive.sh linux-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodmem-linux-arm64
+          path: dist/bloodmem-linux-arm64.tar.gz
+
+  build-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: sh .github/scripts/install-blood.sh macos-arm64 c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+      - name: Build macOS arm64 binary
+        run: |
+          mkdir -p dist
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load .
+          blood test --show-output
+          blood build --release --target aarch64-apple-darwin -o dist/bmem
+          chmod +x dist/bmem
+          file dist/bmem
+          python3 test.py --bin dist/bmem
+          sh packaging/archive.sh macos-arm64
+      - name: Verify Homebrew formula on macOS
+        run: |
+          ruby -c packaging/homebrew/bloodmem.rb
+          SHA_MAC="$(shasum -a 256 dist/bloodmem-macos-arm64.tar.gz | awk '{print $1}')"
+          brew tap-new --no-git local/bloodmem
+          FORMULA_PATH="$(brew --repository local/bloodmem)/Formula/bloodmem.rb"
+          sed \
+            -e "s/__VERSION__/0.1.0/g" \
+            -e "s|https://github.com/VanTanev/bloodmem/releases/download/v#{version}/bloodmem-macos-arm64.tar.gz|file://${PWD}/dist/bloodmem-macos-arm64.tar.gz|g" \
+            -e "s/__SHA256_MACOS_ARM64__/${SHA_MAC}/g" \
+            -e "s/__SHA256_LINUX_X86_64__/${SHA_MAC}/g" \
+            -e "s/__SHA256_LINUX_ARM64__/${SHA_MAC}/g" \
+            packaging/homebrew/bloodmem.rb > "$FORMULA_PATH"
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --formula local/bloodmem/bloodmem
+          HOMEBREW_NO_AUTO_UPDATE=1 brew test local/bloodmem/bloodmem
+          brew uninstall bloodmem
+          brew untap local/bloodmem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodmem-macos-arm64
+          path: dist/bloodmem-macos-arm64.tar.gz
+
+  build-windows-x86_64:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $archive
+          $root = Join-Path $env:RUNNER_TEMP "blood"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$archive" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff") {
+            throw "SHA-256 mismatch for $archive"
+          }
+          Expand-Archive -Path $zip -DestinationPath $root
+          # Blood stores exact UTC ticks for the proof files in ZIP entry order.
+          $ticks = [IO.File]::ReadAllBytes("$root/.blood-proof-mtimes")
+          $entries = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $offset = 0
+            foreach ($entry in $entries.Entries) {
+              if ($entry.FullName -like 'share/blood/std-store/k2-std/*/proofs/*') {
+                $time = [datetime]::new([BitConverter]::ToInt64($ticks, $offset), [DateTimeKind]::Utc)
+                [IO.File]::SetLastWriteTimeUtc((Join-Path $root $entry.FullName), $time)
+                $offset += 8
+              }
+            }
+            if ($offset -ne $ticks.Length) { throw "Blood proof timestamp count mismatch" }
+          } finally {
+            $entries.Dispose()
+          }
+          "$root\bin" >> $env:GITHUB_PATH
+          "BLOOD_STD_STORE=$root\share\blood\std-store" >> $env:GITHUB_ENV
+      - name: Build Windows x86_64 binary
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load .
+          blood test --show-output
+          blood build --release -o dist/bmem.exe
+          python test.py --bin dist/bmem.exe
+          $root = Join-Path $env:RUNNER_TEMP "blood"
+          New-Item -ItemType Directory -Force -Path dist/third-party | Out-Null
+          Copy-Item "$root/LICENSE", "$root/THIRD-PARTY-NOTICES.md", "$root/UNICODE-LICENSE.txt", packaging/NOTICES.txt dist/third-party
+          Compress-Archive -Path dist/bmem.exe, dist/third-party -DestinationPath dist/bloodmem-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodmem-windows-x86_64
+          path: dist/bloodmem-windows-x86_64.zip
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs:
+      - build-linux-x86_64
+      - build-linux-arm64
+      - build-macos-arm64
+      - build-windows-x86_64
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and populated Homebrew formula
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum bloodmem-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          VER="${TAG#v}"
+          SHA_MAC="$(awk '/bloodmem-macos-arm64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
+          SHA_X64="$(awk '/bloodmem-linux-x86_64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
+          SHA_ARM="$(awk '/bloodmem-linux-arm64\.tar\.gz$/ {print $1}' SHA256SUMS.txt)"
+          sed \
+            -e "s/__VERSION__/${VER}/g" \
+            -e "s/__SHA256_MACOS_ARM64__/${SHA_MAC}/g" \
+            -e "s/__SHA256_LINUX_X86_64__/${SHA_X64}/g" \
+            -e "s/__SHA256_LINUX_ARM64__/${SHA_ARM}/g" \
+            ../packaging/homebrew/bloodmem.rb > bloodmem.rb
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" release-assets/* \
+            --target "${{ github.sha }}" \
+            --title "BloodMem $TAG" \
+            --generate-notes

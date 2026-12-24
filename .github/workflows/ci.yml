@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Verify generated credential and Unicode tables
+        run: |
+          python3 tools/gen_credentials.py --check
+          python3 tools/gen_unicode_bert.py --check
+
+      - name: Install Clang and musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld musl-dev musl-tools
+
+      - name: Install Blood
+        run: sh .github/scripts/install-blood.sh linux-x86_64 f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+
+      - name: Verify Blood checks, lint, and tests
+        run: |
+          blood --version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood load .
+          blood check --all-errors
+          blood lint main.blood cover.blood store.blood credentials.blood credentials_generated.blood query.blood sqlite.blood wordpiece.blood wordpiece_unicode.blood bert.blood search.blood bloodmem_tests.blood
+          blood lint --dead --entry bloodmem.main main.blood cover.blood store.blood credentials.blood credentials_generated.blood query.blood sqlite.blood wordpiece.blood wordpiece_unicode.blood bert.blood search.blood
+          blood test --show-output
+
+      - name: Build release binary and run black-box CLI suite
+        run: |
+          mkdir -p target
+          blood build --release -o target/bmem
+          python3 test.py --bin target/bmem
+
+      - name: Verify static musl build
+        run: |
+          mkdir -p target/musl
+          blood build --release --target x86_64-unknown-linux-musl -o target/musl/bmem
+          file target/musl/bmem
+          python3 test.py --bin target/musl/bmem

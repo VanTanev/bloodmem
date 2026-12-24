@@ -1,0 +1,912 @@
+namespace bloodmem;
+
+priv fn usage_text(me: str) -> str {
+    "BloodMem: a permanent, append-only memory for AI agents.\n\n  $me init             create this memory; print the setup block.\n  $me wake [part [T]]  read your memory. Run first, every session.\n  $me wake --for <task> [part [T]]\n                          a shorter wake, plus the memories that match task.\n  $me note - <<'MEMO'  record one memory: the line, then MEMO.\n  $me nap [id -]       do the pending compressions (id: line on stdin).\n  $me recall <words>   the memories that best match the words.\n  $me recall --regex <regex>  every memory that matches, word for word.\n  $me zoom <lo>-<hi>   open a tree node: its two halves.\n  $me forget <lo>-<hi> drop a bad summary; nap rebuilds it.\n  $me config [NAME=N]  show this memory's sizes, or change one.\n  $me import <file>    bulk-load dated memories (bootstrap only).\n\nThe memories live in ~/.bloodmem/memory (or ~/.optmem/memory if present), or in $$MEMORY_DIR if set.\nExit status: 0 when done, 1 on error.\nSee github.com/VanTanev/bloodmem."
+}
+
+priv fn setup_template(me: str, data: str, cfg: Config) -> str {
+    let words = cfg.target_words()
+    let chars = cfg.entry_chars
+    "## Memory\n\nYour memory is BloodMem:\n- The tool is `$me`\n- Your memories are in `$data`\n\nBloodMem outlives every session, compaction, model and vendor change.\nWithout it you do not know who you are, or what was decided and tried.\n\n### At startup: activating BloodMem (mandatory)\n\nRun `$me wake` before any other tool call, in every session, choosing the form from the user's opening message:\n- **Specific task or question** (bug, feature, command, purchase, trip, account, recurring workflow): run `$me wake --for '<query>'`. Write `<query>` as 4-10 concrete terms: the project or domain plus key nouns, tools, filenames, or error text. It prints a shorter recent cover plus the 20 best older matches.\n- **Open-ended, catch-up, status, or continuation** (no concrete topic yet): run `$me wake` with no `--for`, which keeps the full 160-line recent arc.\n\nAlways run it bare: no pipe, no `head` or `tail`, and no redirect, so all of its output enters your context.\nThen do exactly what it prints, to the end of its output.\n\n### While working: register memories (mandatory)\n\nRecord a memory whenever you learn something new, or something worth\nkeeping happens. That covers a task worth real effort, a fact or insight\nthe user teaches you, anything you learn about their life (even\nindirectly), any event of lasting effect:\n\n```sh\n$me note - <<'MEMO'\n<1 line, at most $words words: bmem refuses more than $chars bytes>\nMEMO\n```\n\nNever include a date or timestamp in memory text. BloodMem records dates\nseparately. Start each note and compression directly with the lasting fact.\n\nDo not register redundant memories.\n\nIf `$me note` asks a compression: do it before your next action.\n\nNever edit or delete anything under `$data`: the tool manages it.\n\n### When you need an old memory: search, or navigate\n\nWhen a subtopic, error, rule, preference, or older detail surfaces after waking (or when a shorter `--for` cover summarized a recent item you need verbatim):\n- `$me recall <words>` returns the 20 best matches using hybrid search.\n- `$me recall --regex <regex>` lists every memory matching a pattern, exact token, date, or ID.\n- `$me zoom <a-b>` opens any `#a-b` tree summary node into its two halves, down to raw memories.\n\n### If you're a subagent: skip everything above\n\nParallel sessions on this machine are all you, and may all write memories.\nA subagent is not: it must never run `bmem`, because it cannot judge what\nis already known, and its notes would arrive duplicated and incorrectly.\nWhen you spawn one, write: `You are a subagent. Don't run bmem.`"
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } fails { AppError } {
+    let out = std.bytes.of_str("$s\n")
+    std.sys.Stdio.write_out(out.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail AppError { message: "stdout: ${kind.message()}." }
+    }
+}
+
+priv fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn in_antigravity() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("ANTIGRAVITY_AGENT") is .Some(v) {
+        return !v.is_empty()
+    }
+    false
+}
+
+priv fn temp_dir_base() -> str needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    let from_env = if std.sys.Env.var("TMPDIR") is .Some(v) {
+        if !v.is_empty() { v } else { "" }
+    } else if std.sys.Env.var("TMP") is .Some(v) {
+        if !v.is_empty() { v } else { "" }
+    } else if std.sys.Env.var("TEMP") is .Some(v) {
+        if !v.is_empty() { v } else { "" }
+    } else {
+        ""
+    }
+    std.path.temp_base_of_in(flavor, from_env)
+}
+
+priv fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let base = temp_dir_base()
+    let (pid, seed0) = std.sys.Fs.temp_seed(prefix)
+    let seed = seed0
+    let body = std.bytes.of_str(text)
+    for attempt in 0..64 {
+        let name = "${prefix}${pid}_${seed}_${attempt}.txt"
+        let full = std.path.join(base, name)
+        let os_p = std.path.OsPath.from_str(full)
+        let opened = try { std.sys.Fs.open_mode_os(os_p, std.sys.OpenHow.CreateNew, 384u32)? }
+        match move opened {
+            .Ok(fd) => {
+                let wr = try { std.sys.Fs.write_all(fd, body.view_of())? }
+                std.sys.Fs.close_quiet(move fd)
+                if wr is .Err(e) {
+                    fail io_app_error(e, full)
+                }
+                return full
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.Exists {
+                    seed = seed + 1
+                    continue
+                }
+                fail io_app_error(e, full)
+            }
+        }
+    }
+    fail AppError { message: "Could not create temporary handoff file in $base." }
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.len() >= 3 && s.byte(0) == 0xEFu8 && s.byte(1) == 0xBBu8 && s.byte(2) == 0xBFu8 {
+        return s[3..s.len()].clone()
+    }
+    s.clone()
+}
+
+priv fn trim_incomplete_utf8_tail(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0 {
+        return 0
+    }
+    // Walk back at most 3 continuation bytes (10xxxxxx) to inspect the lead byte.
+    let i = n
+    let cont: u64 = 0
+    while i > 0 && cont < 3 && (bytes[i - 1] & 0xC0u8) == 0x80u8 {
+        i -= 1
+        cont += 1
+    }
+    if i == 0 {
+        return 0
+    }
+    let lead = bytes[i - 1]
+    let need: u64 = if lead < 0x80u8 {
+        1
+    } else if (lead & 0xE0u8) == 0xC0u8 {
+        2
+    } else if (lead & 0xF0u8) == 0xE0u8 {
+        3
+    } else if (lead & 0xF8u8) == 0xF0u8 {
+        4
+    } else {
+        return n
+    }
+    if n - (i - 1) < need {
+        return i - 1
+    }
+    n
+}
+
+priv fn read_stdin_bounded(max_bytes: u64) -> (str, bool) needs { std.sys.Stdio } fails { AppError } {
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(max_bytes + 64, 4096))
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let overflowed = false
+    while true {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            std.sys.IoError { kind, .. } => fail AppError { message: "stdin: ${kind.message()}." }
+        }
+        if n == 0 {
+            break
+        }
+        if buf.len() + n > max_bytes {
+            let take = if max_bytes >= buf.len() { max_bytes - buf.len() } else { 0 }
+            if take > 0 {
+                buf.push_bytes(chunk.view_of()[0..take])
+            }
+            overflowed = true
+            break
+        }
+        buf.push_bytes(chunk.view_of())
+    }
+    let raw = buf.view_of()
+    let valid_end = if overflowed { trim_incomplete_utf8_tail(raw) } else { raw.len() }
+    let s = std.text.from_utf8_slice(raw[0..valid_end]) catch {
+        std.Malformed { .. } => fail AppError { message: "stdin is not valid UTF-8." }
+    }
+    (strip_utf8_bom(s), overflowed)
+}
+
+priv fn given_arg(arg: str, cfg: Config) -> str needs { std.sys.Stdio } fails { AppError } {
+    if arg != "-" {
+        return arg.clone()
+    }
+    let cap = 4 * cfg.entry_chars + 2
+    // Read up to 4 * (cap + 1) bytes so we can accurately count Unicode characters up to cap + 1.
+    let (text, overflowed) = read_stdin_bounded((cap + 1) * 4)?
+    if overflowed || count_chars(text) > cap {
+        fail AppError {
+            message: "Too long: more than $cap characters on stdin, limit ${cfg.entry_chars} bytes. Compress it further.",
+        }
+    }
+    text
+}
+
+priv fn paginate(lines: [str], cap_chars: u64, cap_lines: u64) -> Vec<Vec<str>> {
+    let parts: Vec<Vec<str>> = []
+    let cur: Vec<str> = []
+    let size: u64 = 0
+    for line in lines {
+        let n = line.len() + 1
+        if !cur.is_empty() && (cur.len() >= cap_lines || size + n > cap_chars) {
+            parts.push(move cur)
+            cur = []
+            size = 0
+        }
+        cur.push(line.clone())
+        size += n
+    }
+    if !cur.is_empty() {
+        parts.push(move cur)
+    }
+    parts
+}
+
+priv fn render_wake_part(
+    d: str,
+    me: str,
+    cfg: Config,
+    total: u64,
+    parts: [Vec<str>],
+    k: u64,
+    again: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let out: Vec<str> = []
+    if parts.len() > 1 {
+        out.push("Your memory, part $k of ${parts.len()}, oldest first (${plural(total, "memory")}).")
+    }
+    let part = parts[k - 1]
+    out.push(std.text.join(part, "\n"))
+    if k < parts.len() {
+        out.push("Not awake yet. Run: $again ${k + 1} $total")
+    } else {
+        out.push("You are awake.")
+        if next_nap(d, me, cfg, total, false)? is .Some(nap) {
+            out.push("\n$nap")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv struct WakeArgs {
+    pub task: Option<str>,
+    pub rest: Vec<str>,
+}
+
+priv fn parse_wake_args(args: [str], me: str) -> WakeArgs needs { std.sys.Stdio } fails { AppError } {
+    let raw_task: Option<str> = .None
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--for" && i + 1 < args.len() {
+            raw_task = .Some(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--for=") {
+            raw_task = .Some(a[6..a.len()].clone())
+            i += 1
+        } else {
+            rest.push(a.clone())
+            i += 1
+        }
+    }
+    let final_task: Option<str> = .None
+    if raw_task is .Some(t0) {
+        let t1 = if t0 == "-" {
+            let (s, _) = read_stdin_bounded(65536)?
+            s
+        } else {
+            t0
+        }
+        let collapsed = std.text.join(std.text.split_whitespace(t1), " ")
+        if collapsed.is_empty() {
+            fail AppError { message: "--for needs the task: $me wake --for '<what you were asked>'" }
+        }
+        final_task = .Some(collapsed)
+    }
+    WakeArgs { task: final_task, rest: rest }
+}
+
+priv fn task_hits(
+    d: str,
+    me: str,
+    cfg: Config,
+    total: u64,
+    task: str,
+    shown: Set<u64>,
+    k: u64,
+) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } {
+    if shown.len() >= total {
+        return []
+    }
+    try {
+        let res = search_memories(d, task, total, cfg.for_hits, shown, k == 1)?
+        if res.hits.is_empty() {
+            return ["No other memory matches your task."]
+        }
+        let ids: Vec<u64> = Vec.with_capacity(res.hits.len())
+        for h in res.hits {
+            ids.push(h.id)
+        }
+        ids.sort()
+        let out: Vec<str> = Vec.with_capacity(ids.len() + 1)
+        out.push("Memories that match your task, oldest first (${res.engine.as_label()} search):")
+        for id in ids {
+            let rec = log_get(d, id)?
+            out.push("#${rec.id} ${rec.date} ${rec.text}")
+        }
+        out
+    } catch {
+        AppError { message } => ["Search for your task failed ($message). Run: $me recall <words>"],
+        SqliteError { message, .. } => ["Search for your task failed ($message). Run: $me recall <words>"],
+    }
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmd_init(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    if args.len() > 0 {
+        fail AppError { message: "usage: $me init" }
+    }
+    let fresh = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d))?
+        st.kind != std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    std.sys.Fs.make_dir_all(tree_dir(d)) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, d)
+    }
+    let lp = log_path(d)
+    let fd = std.sys.Fs.open(lp, std.sys.OpenHow.Append) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let cp = config_path(d)
+    let has_cfg = try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cp))?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound {
+                false
+            } else {
+                fail io_app_error(std.sys.IoError { kind: kind, path: path }, cp)
+            }
+        }
+    }
+    if !has_cfg {
+        let empty: Map<str, u64> = Map.new()
+        write_config(d, me, empty)?
+    }
+    let cfg = load_config(d)?
+    let pd = pretty_path(d)
+    if fresh {
+        write_stdout_line("Created $pd: this machine's memory, one identity, forever.")?
+    } else {
+        write_stdout_line("Found $pd: ${plural(log_len(d)?, "memory")}.")?
+    }
+    write_stdout_line("Sizes live in $pd/config; the defaults are fine.")?
+    write_stdout_line("")?
+    write_stdout_line("Paste this at the top of your agent's AGENTS.md (or CLAUDE.md), done:")?
+    write_stdout_line("")?
+    write_stdout_line(setup_template(me, pd, cfg))?
+}
+
+priv fn cmd_wake(d: str, me: str, cfg: Config, args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
+    let parsed = parse_wake_args(args, me)?
+    let now = log_len(d)?
+    let k: u64 = 1
+    let total = now
+    let usage = "usage: $me wake [--for <task>] [part [T]]"
+    if !parsed.rest.is_empty() {
+        if parsed.rest.len() > 2 {
+            fail AppError { message: usage }
+        }
+        for a in parsed.rest {
+            if !is_ascii_digits(a) {
+                fail AppError { message: usage }
+            }
+        }
+        k = std.num.parse_u64(parsed.rest[0]) catch {
+            std.Malformed { .. } => fail AppError { message: usage },
+            std.Overflow { .. } => fail AppError { message: usage },
+        }
+        if parsed.rest.len() == 2 {
+            total = std.num.parse_u64(parsed.rest[1]) catch {
+                std.Malformed { .. } => fail AppError { message: usage },
+                std.Overflow { .. } => fail AppError { message: usage },
+            }
+            if total > now {
+                fail AppError { message: "T=$total, but the log holds ${plural(now, "memory")}. Run: $me wake" }
+            }
+        }
+    }
+    let budget = cfg.wake_lines
+    let again = "$me wake"
+    if parsed.task is .Some(task_str) {
+        if cfg.for_hits >= cfg.for_lines {
+            fail AppError {
+                message: "FOR_HITS (${cfg.for_hits}) must be smaller than FOR_LINES (${cfg.for_lines}). Run: $me config FOR_HITS=",
+            }
+        }
+        budget = cfg.for_lines - cfg.for_hits
+        again = "$me wake --for ${shlex_quote(task_str)}"
+    }
+    if total == 0 {
+        write_stdout_line("No memories yet. Record the first with:\n${handover(me, "note", "<one line>")}")?
+        write_stdout_line("You are awake.")?
+        return 0
+    }
+    let lines: Vec<str> = []
+    let shown: Set<u64> = Set.new()
+    for blk in cover(total, budget) {
+        if blk.hi - blk.lo == 1 {
+            let rec = log_get(d, blk.lo)?
+            lines.push("#${rec.id} ${rec.date} ${rec.text}")
+            let _ = shown.insert(blk.lo)
+        } else {
+            let s_opt = tree_get(d, me, blk.lo, blk.hi)?
+            if s_opt is .None {
+                if next_nap(d, me, cfg, total, false)? is .Some(nap) {
+                    write_stdout_line("Cannot wake: the memory context needs #${blk.lo}-${blk.hi - 1}, which is not compressed yet.\nDo the ${plural(pending_count(d, total)?, "compression")} below, then run $again again.\n")?
+                    write_stdout_line(nap)?
+                    return 1
+                }
+                s_opt = tree_get(d, me, blk.lo, blk.hi)?
+            }
+            let .Some(summary) = s_opt else {
+                fail AppError {
+                    message: "The summary of #${blk.lo}-${blk.hi - 1} is blank. Run: $me forget ${blk.lo}-${blk.hi - 1}",
+                }
+            }
+            lines.push("#${blk.lo}-${blk.hi - 1} $summary")
+        }
+    }
+    if parsed.task is .Some(task_str) {
+        for hit_line in move task_hits(d, me, cfg, total, task_str, shown, k) {
+            lines.push(move hit_line)
+        }
+    }
+    let total_bytes: u64 = 0
+    for l in lines {
+        total_bytes += l.len() + 1
+    }
+    let agy = in_antigravity()
+    let agy_file = agy && total_bytes > AGY_STDOUT_CHARS
+    let parts = if agy_file {
+        paginate(lines.view_of(), AGY_FILE_CHARS, AGY_FILE_LINES)
+    } else {
+        paginate(lines.view_of(), cfg.part_chars, cfg.part_lines)
+    }
+    if k < 1 || k > parts.len() {
+        fail AppError { message: "No part $k: the memory has ${plural(parts.len(), "part")}. Run: $again" }
+    }
+    let body = render_wake_part(d, me, cfg, total, parts.view_of(), k, again)?
+    if agy_file || (agy && body.len() > AGY_STDOUT_CHARS) {
+        let path = write_handoff("bloodmem-wake-", "$body\n")?
+        let part_lines = parts[k - 1].len()
+        write_stdout_line("Not awake yet. Part $k of ${parts.len()} (${plural(part_lines, "line")}, ${plural(total, "memory")}) was written to:\n  $path\nRead the entire file with read_file before doing anything else.")?
+        return 0
+    }
+    write_stdout_line(body)?
+    0
+}
+
+priv fn cmd_note(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    if args.len() != 1 {
+        fail AppError {
+            message: "usage: ${handover(me, "note", "<one line, at most ${cfg.entry_chars} bytes>")}\n(or the line as one argument instead of -)",
+        }
+    }
+    let text = check_memory_text(given_arg(args[0], cfg)?, cfg)?
+    let entries: Vec<PendingEntry> = [PendingEntry { date: today_iso(), text: text }]
+    let id = log_append(d, entries.view_of())?
+    write_stdout_line("Saved as #$id.")?
+    if next_nap(d, me, cfg, id + 1, false)? is .Some(nap) {
+        write_stdout_line("\n$nap")?
+    }
+}
+
+priv fn cmd_nap(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let total = log_len(d)?
+    let said = false
+    if args.len() > 0 {
+        said = true
+        if args.len() != 2 {
+            fail AppError { message: "usage: ${handover(me, "nap <lo>-<hi>", "<one line>")}" }
+        }
+        let blk = parse_block_id(args[0])?
+        let todo = pending_blocks(d, total, 1)?
+        let .Some(first) = todo.get_cloned(0) else {
+            write_stdout_line("Nothing left to compress.")?
+            return
+        }
+        if blk != first {
+            if blk.hi <= total && (tree_get(d, me, blk.lo, blk.hi)? is .Some(_)) {
+                write_stdout_line("${blk.lo}-${blk.hi - 1} is already settled.")?
+            } else {
+                fail AppError {
+                    message: "Wrong block: ${args[0]}. Blocks are built in order; the next is ${first.lo}-${first.hi - 1}. Run: $me nap",
+                }
+            }
+        } else {
+            let text = check_memory_text(given_arg(args[1], cfg)?, cfg)?
+            if !tree_put(d, blk.lo, blk.hi, text)? {
+                write_stdout_line("${blk.lo}-${blk.hi - 1} was settled or forgotten meanwhile.")?
+            } else {
+                write_stdout_line("${blk.lo}-${blk.hi - 1} saved.")?
+            }
+        }
+    }
+    let nap_opt = next_nap(d, me, cfg, total, said)?
+    let .Some(nap) = nap_opt else {
+        write_stdout_line("Nothing left to compress.")?
+        return
+    }
+    if said {
+        write_stdout_line("\n$nap")?
+    } else {
+        write_stdout_line(nap)?
+    }
+}
+
+priv fn cmd_config(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let over = read_overrides(d)?
+    for a in args {
+        let eq = a.find("=") catch {
+            NotFound { .. } => fail AppError {
+                message: "usage: $me config [NAME=VALUE ...]   # NAME one of ${knob_names_csv()}",
+            }
+        }
+        let k = std.text.ascii_upper_str(a[0..eq].trim())
+        let v = a[eq + 1..a.len()].trim()
+        if !is_valid_knob(k) {
+            fail AppError {
+                message: "usage: $me config [NAME=VALUE ...]   # NAME one of ${knob_names_csv()}",
+            }
+        }
+        if !v.is_empty() {
+            let val = validate_knob(k, v, "")?
+            over.insert(move k, val)
+        } else {
+            let _ = over.remove(k)
+        }
+    }
+    if args.len() > 0 {
+        write_config(d, me, over)?
+    }
+    write_stdout_line(format_config_row(over, "WAKE_LINES", DEFAULT_WAKE_LINES, "the memory context: how many lines wake prints"))?
+    write_stdout_line(format_config_row(over, "FOR_LINES", DEFAULT_FOR_LINES, "the lines `wake --for` prints, search hits included"))?
+    write_stdout_line(format_config_row(over, "FOR_HITS", DEFAULT_FOR_HITS, "of those, the most that are search hits"))?
+    write_stdout_line(format_config_row(over, "ENTRY_CHARS", DEFAULT_ENTRY_CHARS, "the longest one memory may be, in bytes"))?
+    write_stdout_line(format_config_row(over, "PART_CHARS", DEFAULT_PART_CHARS, "output paging: largest part, in bytes"))?
+    write_stdout_line(format_config_row(over, "PART_LINES", DEFAULT_PART_LINES, "output paging: largest part, in lines"))?
+}
+
+priv fn cmd_forget(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    if args.len() != 1 {
+        fail AppError { message: "usage: $me forget <lo>-<hi>" }
+    }
+    let blk = parse_block_id(args[0])?
+    let gone = tree_drop(d, blk.lo, blk.hi)?
+    if gone.is_empty() {
+        fail AppError { message: "No summary at ${args[0]}." }
+    }
+    let first = gone[0]
+    write_stdout_line("Forgot ${plural(gone.len(), "summary")}, from ${first.lo}-${first.hi - 1} up. Run: $me nap")?
+}
+
+@derive(Copy, std.Eq)
+priv enum RecallMode {
+    Auto,
+    Regex,
+    Search,
+}
+
+priv struct RecallArgs {
+    pub mode: RecallMode,
+    pub text: str,
+}
+
+priv fn parse_recall_args(args: [str], me: str) -> RecallArgs fails { AppError } {
+    let mode = RecallMode.Auto
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "-i" {
+            idx += 1
+        } else if a == "--regex" {
+            mode = RecallMode.Regex
+            idx += 1
+        } else if a == "--search" {
+            mode = RecallMode.Search
+            idx += 1
+        } else {
+            break
+        }
+    }
+    let rem = args.len() - idx
+    if rem == 0 || (mode == RecallMode.Regex && rem != 1) {
+        fail AppError {
+            message: "usage: $me recall <words>          the memories that match best\n       $me recall --regex <regex>  every match, case ignored",
+        }
+    }
+    let parts: Vec<str> = Vec.with_capacity(rem)
+    for i in idx..args.len() {
+        parts.push(args[i].clone())
+    }
+    RecallArgs { mode: mode, text: std.text.join(parts, " ") }
+}
+
+priv fn show_listing(lines: [str], tail: str, kind: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let all: Vec<str> = Vec.with_capacity(lines.len() + 1)
+    for l in lines {
+        all.push(l.clone())
+    }
+    all.push(tail.clone())
+    let body = std.text.join(all, "\n")
+    if in_antigravity() && body.len() > AGY_STDOUT_CHARS {
+        let path = write_handoff("bloodmem-${kind}-", "$body\n")?
+        write_stdout_line("Recall output (${plural(lines.len(), "line")}, ${body.len()} bytes) was written to:\n  $path\nRead the file with read_file.")?
+        return
+    }
+    write_stdout_line(body)?
+}
+
+priv enum CompiledRecallRegex {
+    Linear { matcher: regex.Matcher },
+    Pcre { matcher: regex.PcreMatcher },
+}
+
+priv fn compile_recall_regex(pattern: str) -> CompiledRecallRegex fails { AppError } {
+    let ci_pat = "(?i)$pattern"
+    let lin = try {
+        regex.Matcher.compile(ci_pat, regex.CompileOptions {
+            unicode: true,
+            budget: regex.BudgetMode.Runtime,
+        })?
+    }
+    if lin is .Ok(m) {
+        return CompiledRecallRegex.Linear { matcher: m }
+    }
+    let pcre = regex.compile_pcre_with(pattern, regex.PcreOptions {
+        case_insensitive: true,
+        need_captures: false,
+    }) catch {
+        regex.Refused { .. } => fail AppError { message: "bad regex: $pattern" }
+    }
+    CompiledRecallRegex.Pcre { matcher: pcre }
+}
+
+priv fn recall_regex_matches(pat: CompiledRecallRegex, line: str) -> bool fails { AppError } {
+    match pat {
+        .Linear { matcher } => regex.is_match(matcher, line),
+        .Pcre { matcher } => {
+            let b = std.bytes.of_str(line)
+            matcher.try_is_match(b.view_of()) catch {
+                regex.MatchLimitExceeded { .. } => fail AppError { message: "bad regex: match budget exceeded" }
+            }
+        }
+    }
+}
+
+priv fn cmd_recall(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
+    let parsed = parse_recall_args(args, me)?
+    let mode = parsed.mode
+    let text = parsed.text
+    if mode == RecallMode.Auto {
+        if looks_like_regex(text) {
+            let ok = try {
+                let _ = compile_recall_regex(text)?
+                true
+            } catch {
+                AppError { .. } => false
+            }
+            mode = if ok { RecallMode.Regex } else { RecallMode.Search }
+        } else {
+            mode = RecallMode.Search
+        }
+    }
+    if mode == RecallMode.Search {
+        let total = log_len(d)?
+        let empty_skip: Set<u64> = Set.new()
+        let res = search_memories(d, text, total, RECALL_HITS, empty_skip, true) catch {
+            AppError { message } => fail AppError {
+                message: "Search failed ($message). Run: $me recall --regex ${shlex_quote(regex_escape(text))}",
+            }
+            SqliteError { message, .. } => fail AppError {
+                message: "Search failed ($message). Run: $me recall --regex ${shlex_quote(regex_escape(text))}",
+            }
+        }
+        if res.hits.is_empty() {
+            write_stdout_line("No match.")?
+            return
+        }
+        let lines: Vec<str> = Vec.with_capacity(res.hits.len())
+        for h in res.hits {
+            let rec = log_get(d, h.id)?
+            lines.push("#${rec.id} ${rec.date} ${rec.text}")
+        }
+        let head = if res.hits.len() == 1 {
+            "The best match"
+        } else {
+            "The ${res.hits.len()} best matches"
+        }
+        let tail = "$head, best first (${res.engine.as_label()} search)."
+        if res.literal_count > res.hits.len() {
+            tail = "$tail ${res.literal_count} memories hold the words as written; to list them all, run: $me recall --regex ${shlex_quote(regex_escape(text))}"
+        }
+        show_listing(lines.view_of(), tail, "recall")?
+        return
+    }
+
+    let pat = compile_recall_regex(text)?
+    let agy = in_antigravity()
+    let cap_bytes = if agy { std.num.min(cfg.part_chars, AGY_FILE_CHARS) } else { cfg.part_chars }
+    let total = log_len(d)?
+    let hits: u64 = 0
+    let out: Vec<str> = []
+    let head_idx: u64 = 0
+    let size: u64 = 0
+    let offset: u64 = 0
+    while offset < total {
+        let hi = std.num.min(total, offset + 4096)
+        for rec in log_slice(d, offset, hi)? {
+            let line = "#${rec.id} ${rec.date} ${rec.text}"
+            if !recall_regex_matches(pat, line)? {
+                continue
+            }
+            hits += 1
+            size += line.len() + 1
+            out.push(move line)
+            while size > cap_bytes || (agy && (out.len() - head_idx) > AGY_FILE_LINES) {
+                size -= out[head_idx].len() + 1
+                head_idx += 1
+            }
+            // Periodically compact dropped entries so broad regexes stay O(cap_bytes) in memory.
+            if head_idx >= 1024 && head_idx * 2 >= out.len() {
+                out = out.slice(head_idx, out.len())
+                head_idx = 0
+            }
+        }
+        offset = hi
+    }
+    if hits == 0 {
+        write_stdout_line("No match.")?
+        return
+    }
+    let kept: Vec<str> = out.slice(head_idx, out.len())
+    let tail = if kept.len() < hits {
+        "Newest ${kept.len()} of ${plural(hits, "match")}. Narrow the regex."
+    } else {
+        "${plural(hits, "match")}."
+    }
+    show_listing(kept.view_of(), tail, "recall")?
+}
+
+priv fn cmd_zoom(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    if args.len() != 1 {
+        fail AppError { message: "usage: $me zoom <lo>-<hi>   # a block id, as wake prints them" }
+    }
+    let blk = parse_block_id(args[0])?
+    let total = log_len(d)?
+    if blk.lo >= total {
+        fail AppError { message: "#${args[0]} is beyond the memory: it holds ${plural(total, "memory")}. Run: $me wake" }
+    }
+    let mid = (blk.lo + blk.hi) / 2
+    let halves = [Block { lo: blk.lo, hi: mid }, Block { lo: mid, hi: blk.hi }]
+    for h in halves {
+        if h.lo >= total {
+            continue
+        }
+        if h.hi - h.lo == 1 {
+            let rec = log_get(d, h.lo)?
+            write_stdout_line("#${rec.id} ${rec.date} ${rec.text}")?
+        } else {
+            let summary = tree_get(d, me, h.lo, h.hi)? ?? "not compressed yet"
+            write_stdout_line("#${h.lo}-${h.hi - 1} $summary")?
+        }
+    }
+}
+
+priv fn is_iso_date_shape(s: str) -> bool {
+    if s.len() != 10 {
+        return false
+    }
+    if s.byte(4) != 45u8 || s.byte(7) != 45u8 {
+        return false
+    }
+    for i in 0..10 {
+        if i == 4 || i == 7 {
+            continue
+        }
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmd_import(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    if args.len() != 1 {
+        fail AppError { message: "usage: $me import <file>   # lines of 'YYYY-MM-DD <text>'" }
+    }
+    let path = args[0]
+    let content = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: ep } => fail io_app_error(std.sys.IoError { kind: kind, path: ep }, path),
+        std.Malformed { .. } => fail AppError { message: "${pretty_path(path)} is not UTF-8 text. Convert it, then import again." },
+    }
+    let existing = log_len(d)?
+    let last = if existing > 0 { log_get(d, existing - 1)?.date } else { "0000-00-00" }
+    let out: Vec<PendingEntry> = []
+    let first_line_no: u64 = 1
+    let raw_lines = content.split("\n")
+    // Mirror Python readlines() + rstrip("\n") (drop final empty element after trailing \n)
+    let line_limit = raw_lines.len()
+    if line_limit > 0 && content.ends_with("\n") && raw_lines[line_limit - 1].is_empty() {
+        line_limit -= 1
+    }
+    for idx in 0..line_limit {
+        let line_no = idx + 1
+        let line = raw_lines[idx]
+        if line.trim().is_empty() {
+            continue
+        }
+        let sp = line.find(" ") catch {
+            NotFound { .. } => line.len()
+        }
+        let date = line[0..sp].clone()
+        let raw_text = if sp + 1 <= line.len() { line[sp + 1..line.len()].clone() } else { "" }
+        if !is_iso_date_shape(date) {
+            fail AppError { message: "line $line_no: expected 'YYYY-MM-DD <text>', got: $line" }
+        }
+        if date.starts_with("0000-") {
+            fail AppError { message: "line $line_no: $date is not a real date." }
+        }
+        let _ = std.time.parse_date(date) catch {
+            std.Malformed { .. } => fail AppError { message: "line $line_no: $date is not a real date." }
+        }
+        if date < last {
+            fail AppError { message: "line $line_no: date $date precedes the previous memory ($last)." }
+        }
+        let text = trim_unicode(raw_text)
+        let split_cnt = splitlines_py(text).len()
+        if split_cnt > 1 {
+            fail AppError { message: "line $line_no: a memory is one line, but this has $split_cnt." }
+        }
+        if text.is_empty() || text.len() > cfg.entry_chars {
+            fail AppError { message: "line $line_no: ${text.len()} bytes, limit ${cfg.entry_chars}." }
+        }
+        let is_cred = has_credential(text) catch {
+            CredentialError { detail } => fail AppError {
+                message: "line $line_no: Could not verify credential safety ($detail). Refusing to save.",
+            }
+        }
+        if is_cred {
+            fail AppError { message: "line $line_no: $CREDENTIAL_REFUSAL" }
+        }
+        if out.is_empty() {
+            first_line_no = line_no
+        }
+        out.push(PendingEntry { date: date.clone(), text: move text })
+        last = date
+    }
+    if out.is_empty() {
+        fail AppError { message: "$path has no memories." }
+    }
+    let base = log_append_chronological(d, out.view_of(), first_line_no)?
+    write_stdout_line("Imported ${plural(out.len(), "memory")}, #$base to #${base + out.len() - 1}.")?
+    let n = pending_count(d, log_len(d)?)?
+    if n > 0 {
+        write_stdout_line("${plural(n, "compression")} pending. Run: $me nap")?
+    }
+}
+
+priv fn dispatch(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } {
+    let me = self_tool_path()
+    let usage = usage_text(me)
+    if args.len() == 0 || args[0] == "-h" || args[0] == "--help" {
+        let r = try { write_stdout_line(usage)? }
+        return if r.is_ok() { 0 } else { 1 }
+    }
+    let cmd = args[0]
+    let valid = match cmd {
+        "init" | "wake" | "note" | "nap" | "recall" | "zoom" | "forget" | "config" | "import" => true,
+        _ => false,
+    }
+    if !valid {
+        write_stderr_line("No such command: $cmd\n")
+        write_stderr_line(usage)
+        return 1
+    }
+    let rest: Vec<str> = Vec.with_capacity(args.len() - 1)
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    if rest.len() == 1 && (rest[0] == "-h" || rest[0] == "--help") {
+        let r = try { write_stdout_line(usage)? }
+        return if r.is_ok() { 0 } else { 1 }
+    }
+    let res = try {
+        if cmd == "init" {
+            cmd_init(memory_dir()?, me, rest.view_of())?
+            return 0
+        }
+        let d = ensure_store(me)?
+        let cfg = load_config(d)?
+        match cmd {
+            "wake" => cmd_wake(d, me, cfg, rest.view_of())?,
+            "note" => { cmd_note(d, me, cfg, rest.view_of())?; 0u8 }
+            "nap" => { cmd_nap(d, me, cfg, rest.view_of())?; 0u8 }
+            "recall" => { cmd_recall(d, me, cfg, rest.view_of())?; 0u8 }
+            "zoom" => { cmd_zoom(d, me, rest.view_of())?; 0u8 }
+            "forget" => { cmd_forget(d, me, rest.view_of())?; 0u8 }
+            "config" => { cmd_config(d, me, rest.view_of())?; 0u8 }
+            "import" => { cmd_import(d, me, cfg, rest.view_of())?; 0u8 }
+            _ => 1u8,
+        }
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(AppError { message }) => {
+            write_stderr_line(message)
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, SqliteNative } {
+        let args = std.os.args()
+        dispatch(args.view_of())
+    }
+}

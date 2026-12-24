@@ -1,0 +1,25 @@
+Package {
+    name: "bloodmem"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    entry: "bloodmem.main"
+    deps: [
+        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/regex" } }
+    ]
+    ffi: Ffi {
+        symbols: ["bm_sqlite_*"]
+        common: Link {
+            c_sources: ["c/bm_sqlite.c", "third-party/sqlite/sqlite3.c"]
+            include_dirs: ["third-party/sqlite"]
+            c_flags: [
+                "-DSQLITE_ENABLE_FTS5"
+                "-DSQLITE_OMIT_LOAD_EXTENSION"
+                "-DSQLITE_THREADSAFE=1"
+                "-O2"
+            ]
+        }
+        linux: Link {
+            libs: ["m"]
+        }
+    }
+}

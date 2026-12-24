@@ -1,0 +1,585 @@
+namespace bloodmem;
+
+/// Parsed search query components for FTS5, literal identifier matching, and dense encoding.
+pub struct SearchTerms {
+    pub words: Vec<str>,
+    pub idents: Vec<str>,
+    pub cleaned: str,
+}
+
+pub fn is_stopword(w: str) -> bool {
+    match w {
+        "a" | "about" | "above" | "after" | "again" | "all" | "also" | "am" | "an" | "and"
+        | "any" | "are" | "as" | "at" | "be" | "been" | "before" | "being" | "below"
+        | "between" | "both" | "but" | "by" | "can" | "could" | "did" | "do" | "does"
+        | "doing" | "done" | "down" | "during" | "each" | "few" | "for" | "from" | "further"
+        | "get" | "got" | "had" | "has" | "have" | "having" | "he" | "her" | "here" | "hers"
+        | "him" | "his" | "how" | "i" | "if" | "in" | "into" | "is" | "it" | "its" | "itself"
+        | "just" | "let" | "me" | "more" | "most" | "my" | "no" | "nor" | "not" | "now"
+        | "of" | "off" | "on" | "once" | "only" | "or" | "other" | "our" | "ours" | "out"
+        | "over" | "own" | "please" | "same" | "she" | "should" | "so" | "some" | "such"
+        | "than" | "that" | "the" | "their" | "theirs" | "them" | "then" | "there" | "these"
+        | "they" | "this" | "those" | "through" | "to" | "too" | "under" | "until" | "up"
+        | "very" | "via" | "was" | "we" | "were" | "what" | "when" | "where" | "which"
+        | "while" | "who" | "whom" | "why" | "will" | "with" | "would" | "you" | "your"
+        | "yours" => true,
+        _ => false,
+    }
+}
+
+priv fn is_url_host_noise(w: str) -> bool {
+    match w {
+        "www" | "m" | "mobile" | "en" | "app" | "old" | "beta" | "com" | "net" | "org"
+        | "io" | "co" | "tv" | "adult" | "gg" | "bg" | "de" | "uk" | "eu" | "gov" | "edu" => true,
+        _ => false,
+    }
+}
+
+priv fn is_url_path_noise(w: str) -> bool {
+    match w {
+        "user" | "users" | "u" | "gallery" | "galleries" | "portal" | "view" | "posts"
+        | "post" | "p" | "status" | "statuses" | "cw" | "c" | "channel" | "channels"
+        | "d" | "edit" | "abs" | "blob" | "tree" | "pull" | "issues" | "issue" | "watch"
+        | "dp" | "gp" | "product" | "products" | "r" | "s" | "v1" | "v2" | "v3" | "index"
+        | "html" | "htm" | "php" | "asp" | "main" | "master" => true,
+        _ => false,
+    }
+}
+
+priv fn is_url_query_keep(k: str) -> bool {
+    match k {
+        "tags" | "tag" | "q" | "query" | "search" | "s" | "artist" | "user" | "id" => true,
+        _ => false,
+    }
+}
+
+priv fn is_word_char(cp: u32) -> bool {
+    if cp == 95u32 {
+        return true
+    }
+    if (cp >= 48u32 && cp <= 57u32) || (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
+        return true
+    }
+    if cp < 128u32 {
+        return false
+    }
+    let .Some(ch) = std.text.Char.check(cp) else {
+        return false
+    }
+    std.text.is_alphanumeric(ch)
+}
+
+priv fn is_letter_char(cp: u32) -> bool {
+    if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) {
+        return true
+    }
+    if cp < 128u32 {
+        return false
+    }
+    let .Some(ch) = std.text.Char.check(cp) else {
+        return false
+    }
+    std.text.is_alphabetic(ch)
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts `\w+` tokens (Unicode-aware) from `s`.
+pub fn find_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let start: Option<u64> = .None
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let next_i = i + dec.len
+        if is_word_char(dec.c) {
+            if start is .None {
+                start = .Some(i)
+            }
+        } else {
+            if start is .Some(st) {
+                out.push(s[st..i].clone())
+                start = .None
+            }
+        }
+        i = next_i
+    }
+    if start is .Some(st) {
+        out.push(s[st..s.len()].clone())
+    }
+    out
+}
+
+priv fn is_ident_sep(b: u8) -> bool {
+    match b {
+        32u8 | 9u8 | 10u8 | 13u8 | 11u8 | 12u8
+        | 34u8 | 39u8 | 96u8 | 40u8 | 41u8 | 91u8 | 93u8
+        | 123u8 | 125u8 | 60u8 | 62u8 | 44u8 | 59u8 => true,
+        _ => false,
+    }
+}
+
+priv fn trim_ident_edges(s: str) -> str {
+    let lo: u64 = 0
+    let hi: u64 = s.len()
+    while lo < hi {
+        let b = s.byte(lo)
+        if b == 46u8 || b == 58u8 || b == 33u8 || b == 63u8 {
+            lo += 1
+        } else {
+            break
+        }
+    }
+    while hi > lo {
+        let b = s.byte(hi - 1)
+        if b == 46u8 || b == 58u8 || b == 33u8 || b == 63u8 {
+            hi -= 1
+        } else {
+            break
+        }
+    }
+    s[lo..hi].clone()
+}
+
+/// Matches Python `IDENT_SHAPE = re.compile(r"[._/:#@=-]|\d|[a-z][A-Z]|^[A-Z]{3,}$")`.
+pub fn has_ident_shape(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let all_upper_ascii = s.len() >= 3
+    let prev_lower = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 46u8 || b == 95u8 || b == 47u8 || b == 58u8 || b == 35u8
+            || b == 64u8 || b == 61u8 || b == 45u8
+            || (b >= 48u8 && b <= 57u8)
+        {
+            return true
+        }
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        if prev_lower && is_upper {
+            return true
+        }
+        if !is_upper {
+            all_upper_ascii = false
+        }
+        prev_lower = is_lower
+    }
+    all_upper_ascii
+}
+
+priv fn push_unique(mut dst: Vec<str>, val: str) {
+    if !dst.contains(val) {
+        dst.push(val.clone())
+    }
+}
+
+priv fn is_url_delim(b: u8) -> bool {
+    is_ident_sep(b)
+}
+
+/// Counts Unicode scalar values (characters) in UTF-8 string `s`.
+pub fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        i += dec.len
+        n += 1
+    }
+    n
+}
+
+priv fn match_ascii_ci(s: str, at: u64, lit: str) -> bool {
+    if lit.len() > s.len() - at {
+        return false
+    }
+    for k in 0..lit.len() {
+        let b = s.byte(at + k)
+        let low = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if low != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_url_start(s: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + 7 <= s.len() {
+        let b0 = s.byte(i)
+        if b0 == 104u8 || b0 == 72u8 {
+            if match_ascii_ci(s, i, "http://") || match_ascii_ci(s, i, "https://") {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn trim_url_trailing(raw: str) -> str {
+    let hi = raw.len()
+    while hi > 0 {
+        let b = raw.byte(hi - 1)
+        if b == 46u8 || b == 58u8 || b == 33u8 || b == 63u8 || b == 44u8 || b == 59u8 || b == 41u8 {
+            hi -= 1
+        } else {
+            break
+        }
+    }
+    raw[0..hi].clone()
+}
+
+priv fn is_numeric_or_opaque_id(sl: str) -> bool {
+    // r"\d{4,}(?:\.\d+)?"
+    let dot_pos: Option<u64> = .None
+    let valid_num = true
+    let before_dot: u64 = 0
+    let after_dot: u64 = 0
+    for i in 0..sl.len() {
+        let b = sl.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            if dot_pos is .None {
+                before_dot += 1
+            } else {
+                after_dot += 1
+            }
+        } else if b == 46u8 && dot_pos is .None {
+            dot_pos = .Some(i)
+        } else {
+            valid_num = false
+            break
+        }
+    }
+    if valid_num && before_dot >= 4 && (dot_pos is .None || after_dot >= 1) {
+        return true
+    }
+    // len >= 16 chars, has digit, has [a-z], no '-' or '_'
+    if count_chars(sl) >= 16 {
+        let has_digit = false
+        let has_alpha = false
+        let has_dash = false
+        for i in 0..sl.len() {
+            let b = sl.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                has_digit = true
+            } else if b >= 97u8 && b <= 122u8 {
+                has_alpha = true
+            } else if b == 45u8 || b == 95u8 {
+                has_dash = true
+            }
+        }
+        if has_digit && has_alpha && !has_dash {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_host_parts(host: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == 46u8 || b == 58u8 || b == 45u8 {
+            if i > start {
+                out.push(host[start..i].clone())
+            }
+            start = i + 1
+        }
+    }
+    if host.len() > start {
+        out.push(host[start..host.len()].clone())
+    }
+    out
+}
+
+priv fn decode_percent_lossy(s: str) -> str {
+    let out = ""
+    std.url.decode_component(s, mut out) catch {
+        std.Malformed { .. } => return s.clone()
+    }
+    out
+}
+
+/// Extracts `(words, idents)` from an `http(s)` URL, dropping scheme and routing noise
+/// while keeping normalized host and path identifiers verbatim.
+pub fn parse_url(raw: str) -> (Vec<str>, Vec<str>) {
+    let trimmed = trim_url_trailing(raw)
+    let words: Vec<str> = []
+    let idents: Vec<str> = []
+    // Parse scheme://netloc/path?query#frag cleanly, matching Python urllib.parse.urlsplit
+    let after_scheme = if std.text.ascii_lower_str(trimmed).starts_with("https://") {
+        trimmed[8..trimmed.len()].clone()
+    } else if std.text.ascii_lower_str(trimmed).starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else {
+        return (words, idents)
+    }
+    // Strip #fragment
+    let no_frag = after_scheme.find("#") catch {
+        NotFound { .. } => after_scheme.len()
+    }
+    let main_part = after_scheme[0..no_frag].clone()
+    // Split ?query
+    let q_pos = main_part.find("?") catch {
+        NotFound { .. } => main_part.len()
+    }
+    let host_and_path = main_part[0..q_pos].clone()
+    let query_str = if q_pos < main_part.len() {
+        main_part[q_pos + 1..main_part.len()].clone()
+    } else {
+        ""
+    }
+    // Split netloc / path
+    let slash_pos = host_and_path.find("/") catch {
+        NotFound { .. } => host_and_path.len()
+    }
+    let raw_netloc = std.text.lower(host_and_path[0..slash_pos].clone())
+    let host = if raw_netloc.starts_with("www.") {
+        raw_netloc[4..raw_netloc.len()].clone()
+    } else if raw_netloc.starts_with("m.") {
+        raw_netloc[2..raw_netloc.len()].clone()
+    } else {
+        raw_netloc
+    }
+    let raw_path = if slash_pos < host_and_path.len() {
+        decode_percent_lossy(host_and_path[slash_pos..host_and_path.len()].clone())
+    } else {
+        ""
+    }
+    // Strip leading/trailing '/'
+    let p_lo: u64 = 0
+    let p_hi: u64 = raw_path.len()
+    while p_lo < p_hi && raw_path.byte(p_lo) == 47u8 {
+        p_lo += 1
+    }
+    while p_hi > p_lo && raw_path.byte(p_hi - 1) == 47u8 {
+        p_hi -= 1
+    }
+    let path = raw_path[p_lo..p_hi].clone()
+
+    if !host.is_empty() && host.contains(".") {
+        if !path.is_empty() {
+            let full = std.text.lower("$host/$path")
+            idents.push(full)
+        }
+        idents.push(host.clone())
+        let colon_pos = host.find(":") catch {
+            NotFound { .. } => host.len()
+        }
+        if colon_pos < host.len() {
+            idents.push(host[0..colon_pos].clone())
+        }
+    }
+    for part in move split_host_parts(host) {
+        if count_chars(part) >= 2 && !is_url_host_noise(part) && !is_stopword(part) {
+            words.push(move part)
+        }
+    }
+    let segs: Vec<str> = []
+    for seg in move path.split("/") {
+        if !seg.is_empty() {
+            segs.push(move seg)
+        }
+    }
+    if segs.len() >= 2 {
+        let s0 = std.text.lower(segs[0])
+        let s1 = std.text.lower(segs[1])
+        if !is_url_path_noise(s0) && !is_url_path_noise(s1) {
+            let pair = "$s0/$s1"
+            if count_chars(pair) >= 5 {
+                idents.push(move pair)
+            }
+        }
+    }
+    for seg in segs {
+        let sl = std.text.lower(seg)
+        if is_url_path_noise(sl) {
+            continue
+        }
+        if is_numeric_or_opaque_id(sl) {
+            idents.push(move sl)
+            continue
+        }
+        for tok in move find_words(sl) {
+            if !is_url_path_noise(tok) && !is_stopword(tok) && (count_chars(tok) >= 2 || is_all_digits(tok)) {
+                words.push(move tok)
+            }
+        }
+        if has_ident_shape(seg) && count_chars(sl) >= 3 {
+            idents.push(move sl)
+        }
+    }
+    if !query_str.is_empty() {
+        for pair in query_str.split("&") {
+            if pair.is_empty() {
+                continue
+            }
+            let eq = pair.find("=") catch {
+                NotFound { .. } => pair.len()
+            }
+            if eq >= pair.len() {
+                continue
+            }
+            let key_raw = pair[0..eq].clone().replace("+", " ")
+            let val_raw = pair[eq + 1..pair.len()].clone().replace("+", " ")
+            let key = std.text.lower(decode_percent_lossy(key_raw))
+            let val = decode_percent_lossy(val_raw)
+            if is_url_query_keep(key) {
+                for tok in move find_words(std.text.lower(val)) {
+                    if count_chars(tok) >= 2 && !is_stopword(tok) {
+                        words.push(move tok)
+                    }
+                }
+                let vl = std.text.lower(val.trim())
+                if count_chars(vl) >= 3 && has_ident_shape(val) {
+                    idents.push(move vl)
+                }
+            }
+        }
+    }
+    (words, idents)
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let parts = std.text.split_whitespace(s)
+    std.text.join(parts, " ")
+}
+
+/// Returns `(words, idents, cleaned)` for FTS5, literal matching, and dense encoding.
+pub fn search_terms(text: str) -> SearchTerms {
+    let url_words: Vec<str> = []
+    let url_idents: Vec<str> = []
+    let cleaned_raw = text.clone()
+    if find_url_start(text, 0) is .Some(_) {
+        let buf = std.bytes.Bytes.with_capacity(text.len())
+        let cursor: u64 = 0
+        while cursor < text.len() {
+            let next_url = find_url_start(text, cursor)
+            let .Some(u_start) = next_url else {
+                buf.push_str(text[cursor..text.len()])
+                break
+            }
+            if u_start > cursor {
+                buf.push_str(text[cursor..u_start])
+            }
+            let u_end = u_start
+            while u_end < text.len() && !is_url_delim(text.byte(u_end)) {
+                u_end += 1
+            }
+            let raw_url = text[u_start..u_end].clone()
+            let (ws, ids) = parse_url(raw_url)
+            let uniq_ws: Vec<str> = []
+            for w in ws {
+                url_words.push(w.clone())
+                push_unique(mut uniq_ws, w)
+            }
+            for id in move ids {
+                url_idents.push(move id)
+            }
+            buf.push_str(" ")
+            buf.push_str(std.text.join(uniq_ws, " "))
+            buf.push_str(" ")
+            cursor = u_end
+        }
+        let rebuilt = buf.to_str() catch {
+            std.Malformed { .. } => text.clone()
+        }
+        cleaned_raw = collapse_spaces(rebuilt)
+    }
+    let cleaned = if cleaned_raw.is_empty() { text.clone() } else { cleaned_raw }
+
+    let words: Vec<str> = []
+    for w in find_words(std.text.lower(cleaned)) {
+        if !is_stopword(w) && (count_chars(w) >= 2 || is_all_digits(w)) {
+            push_unique(mut words, w)
+        }
+    }
+    for w in url_words {
+        if !is_stopword(w) && (count_chars(w) >= 2 || is_all_digits(w)) {
+            push_unique(mut words, w)
+        }
+    }
+    if words.len() > 64 {
+        words = words.slice(0, 64)
+    }
+
+    let idents: Vec<str> = []
+    let i: u64 = 0
+    while i < cleaned.len() {
+        while i < cleaned.len() && is_ident_sep(cleaned.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < cleaned.len() && !is_ident_sep(cleaned.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = trim_ident_edges(cleaned[start..i].clone())
+            if count_chars(tok) >= 3 && has_ident_shape(tok) {
+                push_unique(mut idents, std.text.lower(tok))
+            }
+        }
+    }
+    for id in url_idents {
+        push_unique(mut idents, id)
+    }
+    if idents.len() > 16 {
+        idents = idents.slice(0, 16)
+    }
+
+    SearchTerms {
+        words: words,
+        idents: idents,
+        cleaned: cleaned,
+    }
+}
+
+/// Whether `recall` was handed a regex pattern rather than plain words.
+/// A URL is always treated as a search query unless `--regex` is given.
+pub fn looks_like_regex(s: str) -> bool {
+    if find_url_start(s, 0) is .Some(_) {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 || b == 94u8 || b == 36u8 || b == 42u8 || b == 43u8
+            || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 124u8
+        {
+            return true
+        }
+        if b == 40u8 && i + 1 < s.len() && s.byte(i + 1) == 63u8 {
+            return true
+        }
+    }
+    // Check if there are two consecutive Unicode letters ([^\W\d_]{2})
+    let run: u64 = 0
+    let idx: u64 = 0
+    while idx < s.len() {
+        let dec = std.text.decode_char(s, idx)
+        idx += dec.len
+        if is_letter_char(dec.c) {
+            run += 1
+            if run >= 2 {
+                return false
+            }
+        } else {
+            run = 0
+        }
+    }
+    true
+}

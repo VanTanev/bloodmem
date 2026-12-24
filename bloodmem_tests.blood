@@ -1,0 +1,393 @@
+namespace bloodmem;
+
+priv fn popcount_test(n: u64) -> u64 {
+    let x = n
+    let c: u64 = 0
+    while x > 0 {
+        c += x & 1
+        x = x >> 1
+    }
+    c
+}
+
+priv fn cover_is_valid_tiling(blocks: [Block], total: u64, budget: u64) -> bool {
+    if total == 0 {
+        return blocks.len() == 0
+    }
+    let max_blocks = std.num.max(budget, popcount_test(total))
+    if blocks.len() > max_blocks || blocks.len() == 0 {
+        return false
+    }
+    let pos: u64 = 0
+    for b in blocks {
+        if b.lo != pos || b.hi <= b.lo {
+            return false
+        }
+        let sz = b.hi - b.lo
+        if (sz & (sz - 1)) != 0 || (b.lo % sz) != 0 {
+            return false
+        }
+        pos = b.hi
+    }
+    pos == total
+}
+
+test "cover tiles contiguously with aligned power-of-two blocks" {
+    let totals: [u64; 10] = [0, 1, 2, 7, 16, 17, 90, 160, 500, 4958]
+    let budgets: [u64; 4] = [1, 16, 70, 160]
+    for total in totals {
+        for budget in budgets {
+            let blks = cover(total, budget)
+            assert(cover_is_valid_tiling(blks.view_of(), total, budget))
+            if total <= budget {
+                assert(blks.len() == total)
+            }
+        }
+    }
+}
+
+test "all generated credential patterns compile cleanly in pkg/regex" {
+    let pats = all_generated_patterns()
+    assert(pats.len() >= 300)
+    let opts = regex.CompileOptions {
+        unicode: false,
+        budget: regex.BudgetMode.Runtime,
+    }
+    for pat in pats {
+        let _ = regex.Matcher.compile(pat, opts)?
+    }
+}
+
+test "credential scanner catches URL password with single-letter username and anchored placeholders" {
+    // Regression: username group must not bypass CREDENTIAL_IGNORE
+    assert(has_credential("db at postgres://a:s3cr3tP4ss!@db.internal:5432/app")?)
+    assert(!has_credential("db at postgres://a:a@localhost:5432/app")?)
+    assert(!has_credential("db at postgres://a:REDACTED@localhost:5432/app")?)
+    assert(!has_credential("db at postgres://postgres:postgres@localhost:5432/app")?)
+    // Regression: global `(?i)^(?:true|false|null)$` must only ignore exact literals
+    assert(has_credential("db at postgres://a:trueS3cr3tP4ss!@db.internal:5432/app")?)
+    assert(has_credential("db at postgres://a:myfalseP4ss!@db.internal:5432/app")?)
+    assert(has_credential("db at postgres://a:s3cr3tP4ssnull@db.internal:5432/app")?)
+    assert(!has_credential("db at postgres://a:true@localhost:5432/app")?)
+    assert(!has_credential("db at postgres://a:false@localhost:5432/app")?)
+    assert(!has_credential("db at postgres://a:null@localhost:5432/app")?)
+}
+
+test "query parser handles multibyte h-queries and character lengths" {
+    // Regression: find_url_start must never slice mid-UTF-8 after 'h'/'H'
+    let t1 = search_terms("hello wörld")
+    assert(t1.words.contains("hello"))
+    let t2 = search_terms("how to настройка")
+    assert(t2.words.contains("настройка"))
+    // Cyrillic one-letter words must be filtered by character count (< 2), not bytes
+    let t3 = search_terms("в и диска")
+    assert(!t3.words.contains("в"))
+    assert(!t3.words.contains("и"))
+    assert(t3.words.contains("диска"))
+    // Non-ASCII URL path segment with 11 chars (20 bytes) must not be treated as a >=16-char opaque ID
+    let t3b = search_terms("https://example.com/a1настройка")
+    assert(t3b.words.contains("a1настройка"))
+    // URL normalization
+    let t4 = search_terms("check https://www.github.com/VanTanev/OptMem/pull/14 please")
+    assert(t4.idents.contains("github.com"))
+    assert(t4.idents.contains("vantanev/optmem"))
+    assert(!t4.words.contains("https"))
+    assert(!t4.words.contains("www"))
+    assert(!t4.words.contains("pull"))
+    assert(!looks_like_regex("how to настройка"))
+    assert(!looks_like_regex("https://github.com/VanTanev/OptMem/pull/14"))
+    assert(looks_like_regex("2026-12-24"))
+}
+
+test "wordpiece handles added tokens, NFD accents, Hangul Jamo, symbols, and truncation" {
+    let tok_json = """
+{
+  "added_tokens": [
+    {"id": 100, "content": "[UNK]", "special": true},
+    {"id": 101, "content": "[CLS]", "special": true},
+    {"id": 102, "content": "[SEP]", "special": true},
+    {"id": 103, "content": "[MASK]", "special": true}
+  ],
+  "model": {
+    "type": "WordPiece",
+    "vocab": {
+      "[UNK]": 100,
+      "[CLS]": 101,
+      "[SEP]": 102,
+      "[MASK]": 103,
+      "viet": 19710,
+      "s": 1055,
+      "t": 1056,
+      "90°c": 500,
+      "£20": 501,
+      "hello": 7592,
+      "##world": 9000,
+      "ᄀ": 1455,
+      "##ᅡ": 30006,
+      "中": 1746
+    }
+  }
+}
+"""
+    let wp = WordPiece.from_bytes(std.bytes.of_str(tok_json).view_of())?
+    // Added token preserved verbatim
+    let mask_ids = wp.encode_ids("[MASK]")
+    assert(mask_ids.len() == 1 && mask_ids[0] == 103u32)
+    // Vietnamese full NFD accent stripping (Việt -> viet)
+    let viet_ids = wp.encode_ids("Việt")
+    assert(viet_ids.len() == 1 && viet_ids[0] == 19710u32)
+    // Romanian ș / ț stripped to s / t
+    let ro_ids = wp.encode_ids("ș ț")
+    assert(ro_ids.len() == 2 && ro_ids[0] == 1055u32 && ro_ids[1] == 1056u32)
+    // Hangul syllable 가 decomposes to L (U+1100) + ##V (U+1161)
+    let ko_ids = wp.encode_ids("가")
+    assert(ko_ids.len() == 2 && ko_ids[0] == 1455u32 && ko_ids[1] == 30006u32)
+    // Soft hyphen U+00AD and U+2060 stripped as Unicode Cf
+    let cf_bytes = std.bytes.Bytes.new()
+    cf_bytes.push_str("hel")
+    cf_bytes.push_byte(0xC2u8)
+    cf_bytes.push_byte(0xADu8)
+    cf_bytes.push_str("lo")
+    let cf_ids = wp.encode_ids(cf_bytes.to_str()?)
+    assert(cf_ids.len() == 1 && cf_ids[0] == 7592u32)
+    // Non-punctuation symbols (° and £) stay attached instead of splitting
+    let sym_ids = wp.encode_ids("90°C £20")
+    assert(sym_ids.len() == 2 && sym_ids[0] == 500u32 && sym_ids[1] == 501u32)
+    // CJK spacing + [CLS]..[SEP] truncation at 126 content tokens
+    let many = std.bytes.Bytes.with_capacity(1200)
+    for _ in 0..140 {
+        many.push_str("hello ")
+    }
+    let bert_ids = wp.encode_bert(many.to_str()?)
+    assert(bert_ids.len() == 128 && bert_ids[0] == 101u32 && bert_ids[127] == 102u32)
+}
+
+test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm match scalar math" {
+    // Crafted ModelProto: field 7 (graph), wire type 2 (len-delimited), varint = u64.MAX
+    let bad_proto: [u8; 11] = [
+        0x3Au8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8,
+    ]
+    let res = try { parse_onnx_initializers(bad_proto)? }
+    assert(res.is_err())
+
+    // DynamicQuantizeLinear exact known values on [-1.0, 0.0, 1.55] -> scale = 2.55/255 = 0.01, zp = 100
+    let q_in: Vec<f32> = [-1.0, 0.0, 1.55]
+    let q_out: Vec<u8> = []
+    let (sc, zp) = dyn_quantize_u8(q_in.view_of(), mut q_out)
+    assert(std.f32.abs(sc - 0.01) < 1.0e-5)
+    assert(zp == 100)
+    assert(q_out.len() == 3 && q_out[0] == 0u8 && q_out[1] == 100u8 && q_out[2] == 255u8)
+
+    // LayerNorm with non-trivial affine weight=2.0 and bias=0.5: mean ~ 0.5, variance ~ 4.0
+    let x: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
+    for d in 0..BERT_HIDDEN {
+        x.push((d.to_f32() - 191.5) * 0.01)
+    }
+    let w: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
+    let b: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
+    for _ in 0..BERT_HIDDEN {
+        w.push(2.0)
+        b.push(0.5)
+    }
+    layer_norm_inplace(mut x, 1, LayerNormParams { weight: w, bias: b })
+    let sum: f32 = 0.0
+    for v in x {
+        sum += v
+    }
+    let mean = sum / BERT_HIDDEN.to_f32()
+    let sq_sum: f32 = 0.0
+    for v in x {
+        let diff = v - mean
+        sq_sum += diff * diff
+    }
+    let variance = sq_sum / BERT_HIDDEN.to_f32()
+    assert(std.f32.abs(mean - 0.5) < 1.0e-3)
+    assert(std.f32.abs(variance - 4.0) < 1.0e-2)
+    assert(x[0] < -2.95 && x[0] > -2.98)
+    assert(x[BERT_HIDDEN - 1] > 3.95 && x[BERT_HIDDEN - 1] < 3.98)
+
+    // SIMD matmul_q8 vs exact scalar reference across 5 tokens (covers 4-token tile AND 1-token tail)
+    let seq_len: u64 = 5
+    let k_dim: u64 = 32
+    let n_dim: u64 = 6
+    let xq: Vec<u8> = Vec.with_capacity(seq_len * k_dim)
+    for i in 0..(seq_len * k_dim) {
+        xq.push(((i * 37 + 13) % 251).to_u8())
+    }
+    let wt: Vec<i8> = Vec.with_capacity(n_dim * k_dim)
+    let csum: Vec<i32> = Vec.with_capacity(n_dim)
+    let w_scale: Vec<f32> = Vec.with_capacity(n_dim)
+    let bias: Vec<f32> = Vec.with_capacity(n_dim)
+    for j in 0..n_dim {
+        let cs: i32 = 0
+        for k in 0..k_dim {
+            let v: i32 = (((j * 19 + k * 29 + 7) % 201).to_i32()) - 100
+            let vi8 = v.to_i8()
+            wt.push(vi8)
+            cs += vi8.to_i32()
+        }
+        csum.push(cs)
+        w_scale.push(0.02 + j.to_f32() * 0.005)
+        bias.push(-0.5 + j.to_f32() * 0.25)
+    }
+    let x_scale: f32 = 0.015
+    let x_zp: i32 = 117
+    let lin = LinearQ8 {
+        in_dim: k_dim,
+        out_dim: n_dim,
+        weights_t: wt,
+        col_sum: csum,
+        scale: w_scale,
+        bias: bias,
+    }
+    let simd_out: Vec<f32> = []
+    matmul_q8(xq.view_of(), x_scale, x_zp, seq_len, lin, mut simd_out)
+    assert(simd_out.len() == seq_len * n_dim)
+    for t in 0..seq_len {
+        for j in 0..n_dim {
+            let acc: i32 = 0
+            for k in 0..k_dim {
+                let xv = xq[t * k_dim + k].to_i32() - x_zp
+                let wv = lin.weights_t[j * k_dim + k].to_i32()
+                acc += xv * wv
+            }
+            let expected = acc.to_f32() * (x_scale * lin.scale[j]) + lin.bias[j]
+            assert(std.f32.abs(simd_out[t * n_dim + j] - expected) < 1.0e-4)
+        }
+    }
+
+    // SIMD int8 dense dot product vs exact scalar reference (67 dims covers SIMD + scalar tail)
+    let dmat: Vec<i8> = Vec.with_capacity(67)
+    let dqv: Vec<i8> = Vec.with_capacity(67)
+    let expected_dot: i32 = 0
+    for d in 0..67 {
+        let a = (((d * 41 + 5) % 255).to_i32() - 127).to_i8()
+        let c = (((d * 53 + 11) % 255).to_i32() - 127).to_i8()
+        dmat.push(a)
+        dqv.push(c)
+        expected_dot += a.to_i32() * c.to_i32()
+    }
+    assert(dot_i8_simd(dmat.view_of(), 0, dqv.view_of(), 67) == expected_dot)
+}
+
+test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrupt rowid handling" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+
+        let entries: Vec<PendingEntry> = [
+            PendingEntry { date: "2026-12-24", text: "PgBouncer runs in transaction pooling mode on port 6432" },
+            PendingEntry { date: "2026-12-24", text: "gallery-dl -s rewrites cookies; use -j to avoid writeback" },
+        ]
+        let base = log_append(d, entries.view_of())?
+        assert(base == 0)
+        assert(log_len(d)? == 2)
+
+        // Append corrupt partial trailing bytes and verify repair drops them before next append
+        {
+            let fd = std.sys.Fs.open(log_path(d), std.sys.OpenHow.Append)?
+            defer { std.sys.Fs.close_quiet(move fd) }
+            std.sys.Fs.write_all(fd, std.bytes.of_str("partial-crash-tail").view_of())?
+        }
+
+        let more: Vec<PendingEntry> = [
+            PendingEntry { date: "2026-12-24", text: "OptMem rewrite targets static musl Linux and macOS arm64" },
+        ]
+        let id2 = log_append(d, more.view_of())?
+        assert(id2 == 2)
+        assert(log_len(d)? == 3)
+
+        // Persistent SQLite FTS5 sync, newest-first missing_vec_ids, and corrupt rowid detection
+        let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
+        {
+            let idx = SearchIndex.open(d, false)?
+            defer { SearchIndex.close(move idx) }
+            assert(idx.persistent)
+            assert(idx.sync()? == 3)
+            let kw = idx.keywords(["pgbouncer"], 3)?
+            assert(kw.len() == 1 && kw[0].id == 0)
+
+            // missing_vec_ids returns newest-first [2, 1, 0]
+            let miss = idx.missing_vec_ids(BERT_DIMS)?
+            assert(miss.len() == 3 && miss[0] == 2 && miss[1] == 1 && miss[2] == 0)
+
+            // Regression M1: a concurrent process advancing meta.n and embedding id=3 must NOT be treated as corrupt
+            let valid_vec: Vec<i8> = Vec.with_capacity(BERT_DIMS)
+            for _ in 0..BERT_DIMS {
+                valid_vec.push(1i8)
+            }
+            idx.set_meta("n", "4")?
+            idx.insert_vectors([3u64], valid_vec.view_of(), BERT_DIMS)?
+            let miss_conc = idx.missing_vec_ids(BERT_DIMS)?
+            assert(miss_conc.len() == 3 && miss_conc[0] == 2 && miss_conc[1] == 1 && miss_conc[2] == 0)
+            idx.db.exec("DELETE FROM vec")?
+            idx.set_meta("n", "3")?
+
+            // Regression m1: wrong-length vector blob must fail SQLITE_CORRUPT in both missing_vec_ids and load_vectors
+            idx.db.exec("INSERT INTO vec(id, v) VALUES (0, X'00')")?
+            let bad_blob_miss = try { idx.missing_vec_ids(BERT_DIMS)? }
+            assert(match bad_blob_miss { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            let bad_blob_load = try { idx.load_vectors(3, BERT_DIMS)? }
+            assert(match bad_blob_load { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            idx.db.exec("DELETE FROM vec")?
+
+            // Inject out-of-range vector ID (>= meta.n) and confirm SQLITE_CORRUPT
+            idx.insert_vectors([99u64], valid_vec.view_of(), BERT_DIMS)?
+            let bad_hi = try { idx.missing_vec_ids(BERT_DIMS)? }
+            assert(match bad_hi { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            idx.db.exec("DELETE FROM vec")?
+
+            // Inject negative vector ID with valid 384-byte blob and confirm SQLITE_CORRUPT
+            idx.db.exec("INSERT INTO vec(id, v) VALUES (-1, zeroblob(384))")?
+            let bad_neg_vec = try { idx.missing_vec_ids(BERT_DIMS)? }
+            assert(match bad_neg_vec { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            idx.db.exec("DELETE FROM vec")?
+
+            // Malformed meta.n must fail sync() with SQLITE_CORRUPT rather than silently turning into 0
+            idx.set_meta("n", "oops")?
+            let bad_meta_n_corrupt = try {
+                let _ = idx.sync()?
+                false
+            } catch {
+                SqliteError { code, .. } => code == SQLITE_CORRUPT,
+                AppError { .. } => false,
+            }
+            assert(bad_meta_n_corrupt)
+            idx.set_meta("n", "3")?
+
+            // Inject corrupt negative FTS rowid and confirm checked_rowid rejects it as SQLITE_CORRUPT
+            idx.db.exec("INSERT INTO fts(rowid, text) VALUES (-1, 'poison pgbouncer row')")?
+            let bad_fts = try { idx.keywords(["pgbouncer"], 3)? }
+            assert(match bad_fts { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+        }
+
+        // search_memories deletes the poisoned index.sqlite and falls back cleanly to :memory:
+        let sr = search_memories(d, "pgbouncer", 3, 5, Set.new(), false)?
+        assert(sr.hits.len() == 1 && sr.hits[0].id == 0)
+        assert(!std.sys.Fs.exists(db_path)?)
+
+        // Corrupt cache file triggers automatic rebuild
+        std.sys.Fs.write(db_path, std.bytes.of_str("not a sqlite database at all"))?
+        {
+            let idx2 = SearchIndex.open(d, false)?
+            defer { SearchIndex.close(move idx2) }
+            assert(idx2.persistent)
+            assert(idx2.sync()? == 3)
+            let lit = idx2.literal("gallery-dl", 3)?
+            assert(lit.len() == 1 && lit[0] == 1)
+        }
+
+        // In-memory fallback works identically
+        {
+            let mem = SearchIndex.open(d, true)?
+            defer { SearchIndex.close(move mem) }
+            assert(!mem.persistent)
+            assert(mem.sync()? == 3)
+            let kw_mem = mem.keywords(["musl"], 3)?
+            assert(kw_mem.len() == 1 && kw_mem[0].id == 2)
+        }
+    }
+}
