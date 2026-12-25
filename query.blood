@@ -5,6 +5,7 @@ pub struct SearchTerms {
     pub words: Vec<str>,
     pub idents: Vec<str>,
     pub cleaned: str,
+    ident_words: Set<str>,
 }
 
 pub fn is_stopword(w: str) -> bool {
@@ -538,6 +539,12 @@ pub fn search_terms(text: str) -> SearchTerms {
     for id in url_idents {
         push_unique(mut idents, id)
     }
+    let ident_words: Set<str> = Set.new()
+    for id in idents {
+        for w in move find_words(id) {
+            ident_words.insert(move w)
+        }
+    }
     if idents.len() > 16 {
         idents = idents.slice(0, 16)
     }
@@ -546,6 +553,214 @@ pub fn search_terms(text: str) -> SearchTerms {
         words: words,
         idents: idents,
         cleaned: cleaned,
+        ident_words: ident_words,
+    }
+}
+
+priv const MIN_CORRECTABLE_LEN: u64 = 5
+priv const MIN_CORRECTION_FREQ: u64 = 2
+priv const MIN_MISSING_FIRST_LEN: u64 = 6
+
+pub fn is_correctable(w: str) -> bool {
+    if w.len() < MIN_CORRECTABLE_LEN || is_stopword(w) {
+        return false
+    }
+    is_all_ascii_letters(w)
+}
+
+priv fn is_all_ascii_letters(w: str) -> bool {
+    for i in 0..w.len() {
+        if !std.text.is_ascii_alpha(w.byte(i)) {
+            return false
+        }
+    }
+    !w.is_empty()
+}
+
+priv fn ascii_suffix_eq(a: str, ai: u64, b: str, bi: u64) -> bool {
+    let rem = a.len() - ai
+    if rem != b.len() - bi {
+        return false
+    }
+    for k in 0..rem {
+        if a.byte(ai + k) != b.byte(bi + k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_one_insert_apart(short: str, long: str) -> bool {
+    let i: u64 = 0
+    while i < short.len() && short.byte(i) == long.byte(i) {
+        i += 1
+    }
+    ascii_suffix_eq(short, i, long, i + 1)
+}
+
+pub fn is_one_edit_apart(a: str, b: str) -> bool {
+    let la = a.len()
+    let lb = b.len()
+    if la == lb {
+        let i: u64 = 0
+        while i < la && a.byte(i) == b.byte(i) {
+            i += 1
+        }
+        if i == la {
+            return false
+        }
+        if ascii_suffix_eq(a, i + 1, b, i + 1) {
+            return true
+        }
+        return i + 1 < la
+            && a.byte(i) == b.byte(i + 1)
+            && a.byte(i + 1) == b.byte(i)
+            && ascii_suffix_eq(a, i + 2, b, i + 2)
+    }
+    if la + 1 == lb {
+        return is_one_insert_apart(a, b)
+    }
+    if lb + 1 == la {
+        return is_one_insert_apart(b, a)
+    }
+    false
+}
+
+priv fn bytes_less(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab != bb {
+            return ab < bb
+        }
+    }
+    a.len() < b.len()
+}
+
+pub fn count_vocab(text: str, mut vocab: Map<str, u64>) {
+    for w in move find_words(std.text.lower(text)) {
+        if w.len() >= MIN_CORRECTABLE_LEN - 1 && is_all_ascii_letters(w) && !is_stopword(w) {
+            let seen = vocab.get_cloned(w) ?? 0
+            vocab.insert(move w, seen + 1)
+        }
+    }
+}
+
+pub fn best_correction(word: str, vocab: Map<str, u64>) -> Option<str> {
+    if word.is_empty() {
+        return .None
+    }
+    let first = word.byte(0)
+    let best: Option<str> = .None
+    let best_freq: u64 = 0
+    for cand in vocab.keys_view() {
+        if cand.is_empty() {
+            continue
+        }
+        let freq = vocab.get_cloned(cand) ?? 0
+        if freq < MIN_CORRECTION_FREQ || is_stopword(cand) {
+            continue
+        }
+        let first_ok = cand.byte(0) == first
+            || (word.len() >= MIN_MISSING_FIRST_LEN && cand.len() > 1 && cand.byte(1) == first)
+        if !first_ok {
+            continue
+        }
+        if is_one_edit_apart(word, cand) {
+            let better = freq > best_freq
+                || (freq == best_freq && (if best is .Some(prev) { bytes_less(cand, prev) } else { true }))
+            if better {
+                best = .Some(cand.clone())
+                best_freq = freq
+            }
+        }
+    }
+    best
+}
+
+priv fn replace_plain_span(mut out: str, span: str, fixes: Map<str, str>) {
+    let word_start: u64 = 0
+    let i: u64 = 0
+    while i < span.len() {
+        let dec = std.text.decode_char(span, i)
+        if !is_word_char(dec.c) {
+            push_fixed(mut out, span[word_start..i], fixes)
+            out.push(span[i..i + dec.len])
+            word_start = i + dec.len
+        }
+        i += dec.len
+    }
+    push_fixed(mut out, span[word_start..span.len()], fixes)
+}
+
+pub fn replace_words(text: str, fixes: Map<str, str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let sep_start = i
+        while i < text.len() && is_ident_sep(text.byte(i)) {
+            i += 1
+        }
+        if i > sep_start {
+            out.push(text[sep_start..i])
+        }
+        let tok_start = i
+        while i < text.len() && !is_ident_sep(text.byte(i)) {
+            i += 1
+        }
+        if i > tok_start {
+            let span = text[tok_start..i]
+            let tok = trim_ident_edges(span)
+            if count_chars(tok) >= 3 && has_ident_shape(tok) {
+                out.push(span)
+            } else {
+                replace_plain_span(mut out, span, fixes)
+            }
+        }
+    }
+    out
+}
+
+priv fn push_fixed(mut out: str, word: str, fixes: Map<str, str>) {
+    if fixes.get_view(std.text.lower(word)) is .Some(fix) {
+        out.push(fix)
+    } else {
+        out.push(word)
+    }
+}
+
+pub fn SearchTerms.correctable_words(terms: SearchTerms) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in terms.words {
+        if is_correctable(w) && !terms.ident_words.contains(w) {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+pub fn SearchTerms.corrected(terms: SearchTerms, fixes: Map<str, str>) -> SearchTerms {
+    let allowed: Map<str, str> = Map.new()
+    for k in fixes.keys_view() {
+        if !terms.ident_words.contains(k) {
+            if fixes.get_cloned(k) is .Some(v) {
+                allowed.insert(k.clone(), move v)
+            }
+        }
+    }
+    let words: Vec<str> = Vec.with_capacity(terms.words.len())
+    for w in terms.words {
+        let fixed = allowed.get_cloned(w) ?? w.clone()
+        if !is_stopword(fixed) {
+            push_unique(mut words, fixed)
+        }
+    }
+    SearchTerms {
+        words: words,
+        idents: terms.idents.clone(),
+        cleaned: replace_words(terms.cleaned, allowed),
+        ident_words: terms.ident_words.clone(),
     }
 }
 
