@@ -126,7 +126,6 @@ def run(*args, store=None, antigravity=False, models=None, stdin_text=None, extr
 
 
 def new_store(prefix):
-    """A temporary store made the only supported way: with `init`."""
     path = tempfile.mkdtemp(prefix=prefix)
     r = run("init", store=path)
     check(r.returncode == 0, "init failed: " + r.stdout + r.stderr)
@@ -182,7 +181,6 @@ check(ghost.returncode == 1 and "No memory at" in ghost.stderr,
 check(not os.path.exists(d + "-typo"), "a missing MEMORY_DIR was created")
 
 
-# a folder without LOG.txt (an unmounted drive) is not an empty memory: only `init` creates a log
 def check_no_log(r, store, left, what):
     check(r.returncode == 1 and not r.stdout and "LOG.txt is missing from " + store in r.stderr
           and "unmounted drive" in r.stderr and "unfinished sync" in r.stderr
@@ -190,6 +188,14 @@ def check_no_log(r, store, left, what):
           "%s without LOG.txt: exit %d\n%s" % (what, r.returncode, r.stdout + r.stderr))
     check(sorted(os.listdir(store)) == left,
           "%s without LOG.txt changed the folder: %s" % (what, sorted(os.listdir(store))))
+
+
+def wait_until_store_accepted(store):
+    deadline = time.monotonic() + 30
+    while not os.path.isdir(os.path.join(store, "TREE")):
+        if time.monotonic() > deadline:
+            sys.exit("FAIL: the command never accepted the store " + store)
+        time.sleep(0.005)
 
 
 with tempfile.TemporaryDirectory() as parent:
@@ -209,17 +215,13 @@ with tempfile.TemporaryDirectory() as parent:
             check_no_log(run(*c, store=lost), lost, ["LOG.txt"], "dangling link: " + c[0])
         check(not os.path.exists(os.path.join(parent, "gone.txt")), "a dangling LOG.txt link was filled")
 
-    # the log vanishes after the first check, while the command waits for stdin
     for c in (["note", "-"], ["nap", "0-1", "-"], ["wake", "--for", "-"]):
         store = os.path.join(parent, "vanish-" + c[0])
         write_synthetic_store(store, 2, fill_tree=False)
         os.rmdir(os.path.join(store, "TREE"))
         p = subprocess.Popen(memo + c, env=make_env(store=store), stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
-        deadline = time.monotonic() + 30
-        # TREE appears right after the first check has passed
-        while not os.path.isdir(os.path.join(store, "TREE")) and time.monotonic() < deadline:
-            time.sleep(0.005)
+        wait_until_store_accepted(store)
         os.remove(os.path.join(store, "LOG.txt"))
         out, err = p.communicate("a line from stdin\n")
         check_no_log(subprocess.CompletedProcess(c, p.returncode, out, err), store, ["TREE"],
@@ -360,8 +362,8 @@ check(r.stdout.rstrip().endswith("You are awake."),
 
 # ---- real import + full nap chain (N_NAP = 64 -> 63 naps) ------------
 
-d_nap = tempfile.mkdtemp(prefix="optmem-nap-")
-write_synthetic_store(d_nap, 0, fill_tree=False)  # `init` would write a config
+d_nap = new_store("optmem-nap-")
+os.remove(os.path.join(d_nap, "config"))
 N_NAP = 64
 with open(os.path.join(d_nap, "seed.txt"), "w", encoding="utf-8") as f:
     day = datetime.date(2020, 1, 1)
