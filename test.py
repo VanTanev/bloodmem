@@ -618,6 +618,31 @@ check("Nothing left to compress." in r.stdout and tree_bytes(dl) == full,
       "the rebuild after a restart failed: " + r.stdout + r.stderr)
 shutil.rmtree(dl)
 
+if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+    dl = tempfile.mkdtemp(prefix="optmem-forget-retry-")
+    write_synthetic_store(dl, 16)
+    for name in ("4", "8"):
+        os.chmod(os.path.join(dl, "TREE", name), 0o444)
+        r = run("forget", "0-1", store=dl)
+        os.chmod(os.path.join(dl, "TREE", name), 0o644)
+        check(r.returncode == 1 and len(tree_bytes(dl)["2"]) == 8 * TREE_REC,
+              "a failed forget must keep the requested summary: " + r.stdout + r.stderr)
+    r = run("forget", "0-1", store=dl)
+    check(r.returncode == 0 and set(tree_bytes(dl).values()) == {b""},
+          "forget after a failed forget must drop the rest: " + r.stdout + r.stderr)
+    shutil.rmtree(dl)
+
+dl = tempfile.mkdtemp(prefix="optmem-forget-unbuilt-")
+write_synthetic_store(dl, 16)
+os.truncate(os.path.join(dl, "TREE", "4"), TREE_REC)
+os.truncate(os.path.join(dl, "TREE", "8"), 0)
+os.truncate(os.path.join(dl, "TREE", "16"), 0)
+r = run("forget", "14-15", store=dl)
+check(r.returncode == 0 and "Forgot 1 summary" in r.stdout
+      and [len(tree_bytes(dl)[n]) // TREE_REC for n in ("2", "4", "8", "16")] == [7, 1, 0, 0],
+      "forget below levels that are not built that far: " + r.stdout + r.stderr)
+shutil.rmtree(dl)
+
 dl = tempfile.mkdtemp(prefix="optmem-unreached-")
 write_synthetic_store(dl, 400)
 os.remove(os.path.join(dl, "TREE", "256"))

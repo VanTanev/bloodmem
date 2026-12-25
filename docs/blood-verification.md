@@ -16,6 +16,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Until that file is back, `wake`, `note`, `nap`, `zoom` and `import` name it instead of asking for compressions, and `nap` and `forget <lo>-<hi>` change nothing.
    Only `forget TREE/<size>` starts the file again, empty, and it keeps every other summary.
    `nap` and both forms of `forget` check for the loss again under the lock, before they repair, write or truncate anything.
+   `forget` truncates the largest level first, so after a failure the requested summary is still there and the same command can run again.
    A missing file with no summaries in a larger level is a level that was never reached, because the store holds no evidence of a loss.
 3. **Fail-closed credential refusal.**
    `check_memory_text` rejects empty inputs, multi-line inputs (including Unicode line separators matching Python `str.splitlines()`), inputs over `ENTRY_CHARS` bytes, and any text matching the 300 generated scanner rules or 6 extra rules.

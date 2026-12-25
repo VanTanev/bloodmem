@@ -892,19 +892,24 @@ pub fn tree_drop(d: str, me: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sy
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
         refuse_lost_level(d, me)?
         let gone: Vec<Block> = []
-        let size = hi - lo
-        if record_count(tree_path(d, size), TREE_REC)? <= lo / size {
+        let requested = hi - lo
+        if record_count(tree_path(d, requested), TREE_REC)? <= lo / requested {
             return gone
         }
         let total = log_len(d)?
+        let size = requested
         while size <= total {
+            let n = record_count(tree_path(d, size), TREE_REC)?
+            for i in std.num.min(lo / size, n)..n {
+                gone.push(Block { lo: i * size, hi: (i + 1) * size })
+            }
+            size = size * 2
+        }
+        while size > requested {
+            size = size / 2
             let p = tree_path(d, size)
             let k = lo / size
-            let n = record_count(p, TREE_REC)?
-            if n > k {
-                for i in k..n {
-                    gone.push(Block { lo: i * size, hi: (i + 1) * size })
-                }
+            if record_count(p, TREE_REC)? > k {
                 let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite) catch {
                     std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
                 }
@@ -917,7 +922,6 @@ pub fn tree_drop(d: str, me: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sy
                     fail io_app_error(e, p)
                 }
             }
-            size = size * 2
         }
         gone
     } catch {
