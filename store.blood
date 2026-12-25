@@ -917,20 +917,27 @@ pub fn repair_order(me: str, lo: u64, hi: u64) -> str {
     "Run: $me forget --dry-run $id\nThen run: $me forget $id"
 }
 
-pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+@derive(std.Eq, std.Show)
+pub enum TreeEntry {
+    Present(str),
+    Missing,
+    Blank,
+}
+
+pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> TreeEntry needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     if hi <= lo {
-        return .None
+        return .Missing
     }
     let size = hi - lo
     let slot = lo / size
     if slot > std.u64.MAX / TREE_REC {
-        return .None
+        return .Missing
     }
     let p = tree_path(d, size)
     let fd = std.sys.Fs.open(p, std.sys.OpenHow.Read) catch {
         std.sys.IoError { kind, path } => {
             if kind == std.sys.IoKind.NotFound {
-                return .None
+                return .Missing
             }
             fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
         }
@@ -943,7 +950,7 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sy
         fail io_app_error(e, p)
     }
     if buf.len() < TREE_REC {
-        return .None
+        return .Missing
     }
     let text = buf.to_str() catch {
         std.Malformed { .. } => fail AppError {
@@ -952,9 +959,9 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sy
     }
     let trimmed = rstrip_unicode(text)
     if trimmed.is_empty() {
-        .None
+        .Blank
     } else {
-        .Some(trimmed)
+        .Present(trimmed)
     }
 }
 
@@ -1118,8 +1125,7 @@ pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, pending: u64, bri
         let mid = (lo + hi) / 2
         let halves = [Block { lo: lo, hi: mid }, Block { lo: mid, hi: hi }]
         for h in halves {
-            let s = tree_get(d, me, h.lo, h.hi)?
-            let .Some(summary) = s else {
+            let .Present(summary) = tree_get(d, me, h.lo, h.hi)? else {
                 fail AppError {
                     message: "The summary of #${h.lo}-${h.hi - 1} is blank. ${repair_order(me, h.lo, h.hi)}",
                 }
