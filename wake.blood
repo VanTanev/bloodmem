@@ -20,15 +20,12 @@ priv fn paginate(lines: [str], cap_chars: u64, cap_lines: u64) -> Vec<Vec<str>> 
     parts
 }
 
-/// The whole wake as lines, before it is split into parts.
 priv struct WakeBody {
     lines: Vec<str>,
     cover_lines: u64,
-    /// Why the search for the task failed, if it did.
     search_error: Option<str>,
 }
 
-/// The numbers and commands that surround the rows of each part.
 pub struct WakeFrame {
     pub again: str,
     pub total: u64,
@@ -42,7 +39,6 @@ priv fn WakeFrame.next_line(f: WakeFrame, k: u64) -> str {
     "Not awake yet. Run: ${f.again} ${k + 1} ${f.total}"
 }
 
-/// Renders the lines above the rows `first..=last` of part `k`.
 pub fn WakeFrame.head(f: WakeFrame, k: u64, first: u64, last: u64) -> str {
     let line = "Your memory, part $k of ${f.parts}, oldest first: lines $first-$last of ${f.line_count}, ${f.body_bytes} bytes in all. The cover is ${plural(f.cover_lines, "line")} for ${plural(f.total, "memory")}."
     if k < f.parts {
@@ -58,7 +54,6 @@ pub fn WakeFrame.foot(f: WakeFrame, k: u64, first: u64, last: u64) -> str {
     "You are awake."
 }
 
-/// The most bytes that the frame of any part takes, when every number has its widest form.
 pub fn WakeFrame.widest(f: WakeFrame, last_extra: u64) -> u64 {
     let n = f.line_count
     let wide = WakeFrame {
@@ -149,7 +144,6 @@ priv fn build_body(
                     message: "Cannot wake: the memory context needs #$id, which is not compressed yet.\nDo the ${plural(pending_count(d, total)?, "compression")} below, then run $again again.\n\n$nap",
                 }
             }
-            // Another session may have saved it since the first read.
             found = tree_get(d, me, blk.lo, blk.hi)?
         }
         let .Some(summary) = found else {
@@ -180,15 +174,12 @@ priv fn build_body(
     WakeBody { lines: lines, cover_lines: cover_lines, search_error: search_error }
 }
 
-/// The output of one wake call.
 pub struct WakeOutput {
     pub text: str,
     pub warning: Option<str>,
-    /// The file that `text` points to.
     pub handoff: Option<str>,
 }
 
-/// Digests the rows and the page breaks, which every part of one wake must share.
 priv fn plan_digest(parts: [Vec<str>]) -> str {
     let buf = std.bytes.Bytes.new()
     for rows in parts {
@@ -201,7 +192,6 @@ priv fn plan_digest(parts: [Vec<str>]) -> str {
     hex_sha1(buf.view_of())
 }
 
-/// The name of one wake: its task, its size limit, and its memory count.
 priv fn plan_key(total: u64, task: Option<str>, bytes: Option<u64>) -> str {
     let limit = if bytes is .Some(n) { "$n" } else { "none" }
     let topic = if task is .Some(t) { "for $t" } else { "bare" }
@@ -209,13 +199,12 @@ priv fn plan_key(total: u64, task: Option<str>, bytes: Option<u64>) -> str {
     hex_sha1(buf.view_of())
 }
 
-/// Part 1 leaves its digest here. Wakes share 256 slots, so the cache stays small.
 priv fn plan_path(d: str, key: str) -> str {
     std.path.join(std.path.join(d, SEARCH_DIR), "wake-${key[0..2]}")
 }
 
-/// Returns whether part 1 could leave its digest. A read-only store still wakes, and its next part
-/// then warns that it could not compare.
+priv const HANDOFF_FALLBACK_BYTES: u64 = 7500
+
 priv fn save_plan(d: str, key: str, plan: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.make_dir_all(std.path.join(d, SEARCH_DIR))?
@@ -226,7 +215,6 @@ priv fn save_plan(d: str, key: str, plan: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// The digest that part 1 of the wake `key` left, unless another wake took its slot.
 priv fn saved_plan(d: str, key: str) -> Option<str> needs { std.sys.Fs } {
     let line = std.sys.Fs.read_text(plan_path(d, key)) catch {
         std.sys.IoError { .. } => return .None,
@@ -240,7 +228,6 @@ priv fn handoff_note(path: str, text: str, frame: WakeFrame, k: u64, rows: u64) 
     "Not awake yet. Part $k of ${frame.parts} (${plural(rows, "line")}, ${plural(frame.total, "memory")}, ${text.len() + 1} bytes) was written to:\n  $path\nRead the entire file with read_file before doing anything else."
 }
 
-/// Refuses `--bytes $cap` with the wake command that has room for `needed` bytes.
 priv fn too_small(me: str, task: Option<str>, cap: u64, needed: u64, config: Config) -> AppError {
     if needed > config.part_chars {
         return AppError { message: "PART_CHARS=${config.part_chars} is too small for --bytes: this wake needs at least $needed bytes. Run: $me config PART_CHARS=$needed" }
@@ -352,8 +339,7 @@ pub fn wake_text(
     if use_files || (agy && text.len() > AGY_STDOUT_CHARS) {
         let path = write_handoff("bloodmem-wake-", "$text\n") catch {
             AppError { message } => {
-                // A long task can need more than the usual size, because every part repeats it.
-                let size = std.num.max(7500, needed)
+                let size = std.num.max(HANDOFF_FALLBACK_BYTES, needed)
                 fail AppError { message: "$message\nTo print the parts instead, run: ${wake_command(me, task, .Some(size))}" }
             }
         }

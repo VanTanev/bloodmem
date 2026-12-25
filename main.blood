@@ -152,8 +152,6 @@ priv fn cmd_wake(d: str, me: str, cfg: Config, req: WakeRequest) needs { std.sys
     }
 }
 
-/// Validates one line for `sub`, and names the command that retries it.
-/// `sub` holds `--check` when the call has it, so that the retry saves nothing either.
 priv fn checked_line(raw: str, me: str, sub: str, cfg: Config) -> str needs { std.sys.Stdio } fails { AppError } {
     try {
         check_memory_text(read_text_operand(raw, cfg)?, cfg)?

@@ -5,8 +5,7 @@ pub const QUERY_PROMPT: str = "Represent this sentence for searching relevant pa
 pub const EMBED_BATCH: u64 = 4
 pub const EMBED_BUDGET_NS: u64 = 2000000000
 pub const RECALL_HITS: u64 = 20
-/// The first page of a recall when no memory holds the number that the query names.
-pub const RELATED_HITS: u64 = 3
+pub const UNMATCHED_NUMBER_FIRST_PAGE_HITS: u64 = 3
 
 priv const RARE_IDENT_HITS: u64 = 50
 priv const BM25_WEIGHT: f64 = 0.35
@@ -37,18 +36,13 @@ pub struct SearchResult {
     pub hits: Vec<ScoredHit>,
     pub engine: SearchEngine,
     pub literal_count: u64,
-    /// Ranked memories left after the exclusions and the floor, before `limit`.
     pub eligible_count: u64,
-    /// Memories that the search could have returned.
     pub searched_count: u64,
-    /// Whether every searched memory had a vector, so that the hybrid floor applied.
     pub full_dense: bool,
     pub best_score: Option<f64>,
-    /// The numbered identifiers of the query, when no memory holds any of them.
-    pub unmatched: Vec<str>,
+    pub unmatched_numbers: Vec<str>,
 }
 
-/// Whether the only hit is one that the hybrid floor would drop, kept as a suggestion.
 pub fn SearchResult.is_weak(res: SearchResult) -> bool {
     if !res.full_dense {
         return false
@@ -186,10 +180,7 @@ priv fn count_above_hybrid_floor(ranked: [ScoredHit]) -> u64 {
     n
 }
 
-/// Moves a later memory above the hit just before it in the ranking, while that hit is a nearby
-/// earlier memory that scores about the same. Neighbors in the log usually come from one session,
-/// where the later note corrects the earlier one. A hit between the two that is neither blocks the move.
-priv fn put_updates_first(mut ranked: Vec<ScoredHit>, count: u64) {
+priv fn promote_adjacent_newer_ties(mut ranked: Vec<ScoredHit>, count: u64) {
     for i in 1..count {
         let at = i
         while at > 0 {
@@ -206,8 +197,6 @@ priv fn put_updates_first(mut ranked: Vec<ScoredHit>, count: u64) {
     }
 }
 
-/// Whether `ident` names one numbered thing, such as a build, a ticket, or a version.
-/// A date does not count, because a memory keeps its date outside the text.
 priv fn is_numbered(ident: str) -> bool {
     if is_calendar_date(ident) {
         return false
@@ -220,7 +209,6 @@ priv fn is_numbered(ident: str) -> bool {
     false
 }
 
-/// Returns the numbered identifiers of a query when none of them has a hit, else nothing.
 priv fn unmatched_numbers(idents: [str], hits: [Vec<u64>]) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..idents.len() {
@@ -517,7 +505,7 @@ priv fn run_search_on_index(
     }
     let best_score: Option<f64> = if ranked.is_empty() { .None } else { .Some(ranked[0].score) }
     if full_dense {
-        put_updates_first(mut ranked, kept)
+        promote_adjacent_newer_ties(mut ranked, kept)
     }
     let take = std.num.min(kept, limit)
     SearchResult {
@@ -528,11 +516,10 @@ priv fn run_search_on_index(
         searched_count: searched,
         full_dense: full_dense,
         best_score: best_score,
-        unmatched: unmatched_numbers(terms.idents.view_of(), ident_hits.view_of()),
+        unmatched_numbers: unmatched_numbers(terms.idents.view_of(), ident_hits.view_of()),
     }
 }
 
-/// Searches `scope` for the best-matching memories, excluding `skip`.
 /// Falls back to an in-memory SQLite index if the persistent cache fails mid-search.
 pub fn search_memories(
     d: str,

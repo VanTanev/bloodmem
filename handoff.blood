@@ -21,8 +21,6 @@ priv fn temp_dir_base() -> str needs { std.sys.Env } {
     std.path.temp_base_of_in(flavor, from_env)
 }
 
-/// Removes a handoff file that its reader will never hear about. Returns whether it is gone,
-/// which callers may ignore, because the failure that led here is the one to report.
 pub fn drop_handoff(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove(path)?
@@ -32,8 +30,6 @@ pub fn drop_handoff(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Writes `text` to a new file that only this user can read, and returns its path.
-/// A failure leaves no file behind.
 pub fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let base = temp_dir_base()
     if redact(base) != base {

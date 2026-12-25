@@ -42,7 +42,6 @@ priv fn recall_regex_matches(pat: CompiledRecallRegex, rec: MemoryRecord, me: st
     }
 }
 
-/// The query as one printable line that searches for the same thing.
 priv fn RecallRequest.shown_query(req: RecallRequest) -> str {
     match req.mode {
         .Regex => escape_controls(req.query),
@@ -50,8 +49,6 @@ priv fn RecallRequest.shown_query(req: RecallRequest) -> str {
     }
 }
 
-/// Renders the command that repeats `req`, at the page that `page` names.
-/// A query that looks like a credential becomes a placeholder.
 pub fn RecallRequest.command(req: RecallRequest, me: str, page: Option<str>) -> str {
     let args: Vec<str> = ["recall", if req.mode == RecallMode.Regex { "--regex" } else { "--search" }]
     if req.since is .Some(date) {
@@ -80,7 +77,6 @@ pub fn RecallRequest.command(req: RecallRequest, me: str, page: Option<str>) -> 
     command_line(me, args.view_of())
 }
 
-/// The same page as `req` with a byte cap, which `--full` does not take.
 pub fn RecallRequest.with_bytes(req: RecallRequest, bytes: u64) -> RecallRequest {
     let out = req.clone()
     out.bytes = .Some(bytes)
@@ -100,7 +96,6 @@ priv fn exact_phrase_command(me: str, phrase: str) -> str {
     }.command(me, .None)
 }
 
-/// Renders a word search for `topic`, for output that is not itself a recall.
 pub fn topic_search_command(me: str, topic: str, limit: Option<u64>) -> str {
     RecallRequest {
         mode: RecallMode.Search,
@@ -113,7 +108,6 @@ pub fn topic_search_command(me: str, topic: str, limit: Option<u64>) -> str {
     }.command(me, .None)
 }
 
-/// Picks the longest plain word of a pattern, for a word search after an empty regex result.
 pub fn literal_term(pattern: str) -> Option<str> {
     let plain = ""
     let i: u64 = 0
@@ -139,11 +133,9 @@ pub fn literal_term(pattern: str) -> Option<str> {
     best
 }
 
-/// What a recall found, in paging order: best first for a search, newest first for a regex.
 pub struct Listing {
     pub req: RecallRequest,
     pub me: str,
-    /// The store as it is shown to the user.
     pub place: str,
     pub ids: Vec<u64>,
     pub total: u64,
@@ -151,10 +143,8 @@ pub struct Listing {
     pub engine: SearchEngine,
     pub full_dense: bool,
     pub is_weak: bool,
-    /// The numbers in the query that no memory holds.
-    pub unmatched: Vec<str>,
+    pub unmatched_numbers: Vec<str>,
     pub literal_count: u64,
-    /// Digest of the store, the arguments, and the ordered ids.
     pub digest: str,
 }
 
@@ -175,7 +165,6 @@ priv fn Frame.size(f: Frame) -> u64 {
     lines_size(f.head.view_of()) + lines_size(f.foot.view_of())
 }
 
-/// Digests everything that decides which rows a page holds.
 pub fn listing_digest(store: str, total: u64, last_record: str, req: RecallRequest, ids: [u64]) -> str {
     let buf = std.bytes.Bytes.new()
     let mode = if req.mode == RecallMode.Regex { "regex" } else { "search" }
@@ -192,8 +181,6 @@ pub fn Listing.cursor_at(l: Listing, offset: u64) -> PageCursor {
     PageCursor { offset: offset, total: l.total, digest: hex_sha1(sum.view_of())[0..CURSOR_DIGEST_LEN].clone() }
 }
 
-/// Returns how many rows the pages before this one held. Fails when the cursor belongs to
-/// other results.
 pub fn Listing.start(l: Listing) -> u64 fails { AppError } {
     let .Some(cursor) = l.req.page.clone() else {
         return 0
@@ -248,15 +235,14 @@ priv fn Listing.count_line(l: Listing, offset: u64, take: u64) -> str {
     }
 }
 
-/// Renders the lines around the rows `offset..offset + take`.
 priv fn Listing.frame(l: Listing, offset: u64, take: u64, hints: bool) -> Frame {
     let n = l.ids.len()
     let count = l.count_line(offset, take)
     let order = if l.req.mode == RecallMode.Regex { "oldest first" } else { "best first" }
     let head: Vec<str> = ["$count. ${l.engine_label()}, $order. Searched ${l.scope()}."]
     let foot: Vec<str> = []
-    if !l.unmatched.is_empty() {
-        let named = echo_input(std.text.join(l.unmatched, ", "))
+    if !l.unmatched_numbers.is_empty() {
+        let named = echo_input(std.text.join(l.unmatched_numbers, ", "))
         let what = if is_sensitive_query(l.req.query) { "a number of the query" } else { named }
         head.push("No memory holds $what as written. These rows are only related, so they do not answer for it.")
     }
@@ -288,7 +274,6 @@ priv fn Listing.frame(l: Listing, offset: u64, take: u64, hints: bool) -> Frame 
     Frame { head: head, foot: foot }
 }
 
-/// Renders the scoped zero and the next step.
 pub fn Listing.empty_result(l: Listing) -> str {
     let out: Vec<str> = [
         "0 matches in ${plural(l.searched, "memory")} for \"${echo_input(l.req.shown_query())}\". ${l.engine_label()}, ${l.scope()}.",
@@ -311,7 +296,6 @@ pub fn Listing.empty_result(l: Listing) -> str {
     std.text.join(out, "\n")
 }
 
-/// Refuses `--bytes $cap` with the command of the same page at a size that holds `need` bytes.
 priv fn Listing.too_small(l: Listing, cap: u64, need: u64, part_chars: u64) -> AppError {
     if need > part_chars {
         return AppError {
@@ -324,7 +308,6 @@ priv fn Listing.too_small(l: Listing, cap: u64, need: u64, part_chars: u64) -> A
     }
 }
 
-/// Renders the scoped zero within the byte cap `output`.
 pub fn Listing.empty_page(l: Listing, output: Option<u64>, part_chars: u64) -> str fails { AppError } {
     let text = l.empty_result()
     let .Some(cap) = output else {
@@ -334,7 +317,6 @@ pub fn Listing.empty_page(l: Listing, output: Option<u64>, part_chars: u64) -> s
         return text
     }
     let need = text.len() + 1
-    // The size is part of the printed commands, so repeat until its digits settle.
     for _ in 0..4 {
         let sized = l.clone()
         sized.req.bytes = .Some(need)
@@ -343,7 +325,6 @@ pub fn Listing.empty_page(l: Listing, output: Option<u64>, part_chars: u64) -> s
     fail l.too_small(cap, need, part_chars)
 }
 
-/// Limits of one page. `output` also covers the header, commands, and newlines.
 @derive(Copy)
 pub struct PageBudget {
     pub body_bytes: u64,
@@ -353,7 +334,6 @@ pub struct PageBudget {
 
 priv const CUT_PREFIX_MIN: u64 = 32
 
-/// Cuts a row to `avail` bytes, with its full size and the command that prints all of it.
 priv fn cut_row(row: str, id: u64, me: str, avail: u64) -> Option<str> {
     if row.len() <= avail {
         return .Some(row.clone())
@@ -370,7 +350,6 @@ priv fn cut_row(row: str, id: u64, me: str, avail: u64) -> Option<str> {
 priv fn Listing.page_text(l: Listing, frame: Frame, rows: [str]) -> str {
     let out = frame.head.clone()
     for i in 0..rows.len() {
-        // Paging runs newest first, and a regex page reads oldest first.
         let at = if l.req.mode == RecallMode.Regex { rows.len() - 1 - i } else { i }
         out.push(rows[at].clone())
     }
@@ -380,18 +359,15 @@ priv fn Listing.page_text(l: Listing, frame: Frame, rows: [str]) -> str {
     std.text.join(out, "\n")
 }
 
-/// The smallest `--bytes` that shows this page with one row, cut if needed.
 pub fn Listing.min_bytes(l: Listing, offset: u64, row: str) -> u64 {
     let id = l.ids[offset]
     let need: u64 = 1
-    // The size is part of the printed commands, so repeat until its digits settle.
     for _ in 0..4 {
         let sized = l.clone()
         sized.req.bytes = .Some(need)
         let smallest = row.len()
         for avail in CUT_PREFIX_MIN..row.len() {
             if cut_row(row, id, l.me, avail) is .Some(cut) {
-                // The cut may land inside a character, so the row can be shorter than `avail`.
                 smallest = std.num.max(cut.len(), avail)
                 break
             }
@@ -401,7 +377,6 @@ pub fn Listing.min_bytes(l: Listing, offset: u64, row: str) -> u64 {
     need
 }
 
-/// Fits as many of `rows` as the budget allows, starting at `offset`, and renders the page.
 pub fn Listing.page(l: Listing, offset: u64, rows: [str], budget: PageBudget) -> str fails { AppError } {
     let take: u64 = 0
     let body: u64 = 0
@@ -443,7 +418,6 @@ pub fn Listing.full_text(l: Listing, rows: [str]) -> str {
     l.page_text(l.frame(0, rows.len(), false), rows)
 }
 
-/// Hides the memories dated before `since`.
 priv fn date_scope(d: str, total: u64, since: Option<str>) -> IdScope needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let .Some(date) = since else {
         return IdScope.all(total)
@@ -465,7 +439,6 @@ priv fn date_scope(d: str, total: u64, since: Option<str>) -> IdScope needs { st
     IdScope.without(total, move hidden)
 }
 
-/// Returns the ids of every match, newest first.
 priv fn regex_ids(d: str, scope: IdScope, pattern: str, me: str) -> Vec<u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let pat = compile_recall_regex(pattern, me)?
     let ids: Vec<u64> = []
@@ -483,7 +456,6 @@ priv fn regex_ids(d: str, scope: IdScope, pattern: str, me: str) -> Vec<u64> nee
     ids
 }
 
-/// Reads rows from `offset` on until one more would pass `budget`, and at least one row.
 priv fn read_rows(d: str, ids: [u64], offset: u64, budget: PageBudget) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let rows: Vec<str> = []
     let size: u64 = 0
@@ -511,12 +483,11 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
     let engine = SearchEngine.Keyword
     let full_dense = false
     let is_weak = false
-    let unmatched: Vec<str> = []
+    let unmatched_numbers: Vec<str> = []
     let literal_count: u64 = 0
     if req.mode == RecallMode.Regex {
         ids = regex_ids(d, scope, req.query, me)?
     } else {
-        // A continuation embeds nothing, because new vectors would change the ranks.
         let backfill = req.page is .None
         let res = search_memories(d, req.query, scope, std.u64.MAX, Set.new(), backfill) catch {
             AppError { message } => fail AppError {
@@ -532,7 +503,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
         engine = res.engine
         full_dense = res.full_dense
         is_weak = res.is_weak()
-        unmatched = res.unmatched.clone()
+        unmatched_numbers = res.unmatched_numbers.clone()
         literal_count = res.literal_count
     }
     let last_record = if total > 0 { record_digest(d, total - 1)? } else { "" }
@@ -547,13 +518,12 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
         engine: engine,
         full_dense: full_dense,
         is_weak: is_weak,
-        unmatched: unmatched,
+        unmatched_numbers: unmatched_numbers,
         literal_count: literal_count,
         digest: digest,
     }
 }
 
-/// Runs one recall and renders the page that `req` asks for.
 pub fn recall_text(d: str, me: str, config: Config, req: RecallRequest) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError } {
     let listing = run_listing(d, me, req)?
     let offset = listing.start()?
@@ -568,12 +538,11 @@ pub fn recall_text(d: str, me: str, config: Config, req: RecallRequest) -> str n
     let agy = in_antigravity()
     let body_bytes = if agy { std.num.min(config.part_chars, AGY_FILE_CHARS) } else { config.part_chars }
     let max_rows = if agy { std.num.min(config.part_lines, AGY_FILE_LINES) } else { config.part_lines }
-    // The rows of an unmatched number are leads and not evidence. The rest follow on the next page.
-    let is_related = !listing.unmatched.is_empty() && req.page is .None
+    let is_related = !listing.unmatched_numbers.is_empty() && req.page is .None
     let default_limit = if req.mode == RecallMode.Regex {
         max_rows
     } else if is_related {
-        RELATED_HITS
+        UNMATCHED_NUMBER_FIRST_PAGE_HITS
     } else {
         RECALL_HITS
     }

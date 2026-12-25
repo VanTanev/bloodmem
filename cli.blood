@@ -1,13 +1,11 @@
 namespace bloodmem;
 
-/// One option of a command. An empty `value` marks a switch.
 pub struct OptionSpec {
     pub flag: str,
     pub value: str,
     pub help: str,
 }
 
-/// One row of the command table, which drives parsing, help, and error hints.
 pub struct CommandSpec {
     pub name: str,
     pub synopsis: Vec<str>,
@@ -16,9 +14,7 @@ pub struct CommandSpec {
     pub details: Vec<str>,
     pub examples: Vec<Vec<str>>,
     pub status: str,
-    /// Whether a call without arguments prints the help.
     pub needs_args: bool,
-    /// Whether an operand is free text that may start with a dash.
     pub takes_text: bool,
 }
 
@@ -28,7 +24,6 @@ pub enum RecallMode {
     Search,
 }
 
-/// The position that a continuation command resumes from, and the digest of what it continues.
 @derive(std.Eq, std.Show)
 pub struct PageCursor {
     pub offset: u64,
@@ -47,7 +42,6 @@ pub struct RecallRequest {
 }
 
 pub struct WakeRequest {
-    /// `-` stands for stdin.
     pub task: Option<str>,
     pub bytes: Option<u64>,
     pub part: u64,
@@ -56,23 +50,18 @@ pub struct WakeRequest {
 
 pub struct ConfigChange {
     pub name: str,
-    /// `.None` restores the default.
     pub value: Option<u64>,
 }
 
-/// A command line that passed every check that needs neither the store nor stdin.
 pub enum Command {
     Help(str),
     Init,
     Wake(WakeRequest),
-    /// The text, and whether only to check it.
     Note(str, bool),
     NextNap,
-    /// The block, its text, and whether only to check it.
     Nap(Block, str, bool),
     Recall(RecallRequest),
     Zoom(Block),
-    /// The block, and whether only to preview.
     Forget(Block, bool),
     Config(Vec<ConfigChange>),
     Import(str),
@@ -91,7 +80,6 @@ priv fn value_option(flag: str, value: str, help: str) -> OptionSpec {
     OptionSpec { flag: flag.clone(), value: value.clone(), help: help.clone() }
 }
 
-/// Lists the nine commands in the order that the help shows.
 pub fn command_table() -> Vec<CommandSpec> {
     [
         CommandSpec {
@@ -167,7 +155,7 @@ pub fn command_table() -> Vec<CommandSpec> {
                 switch_option("--search", "rank memories by the words, best first"),
                 switch_option("--regex", "list every match of exactly one pattern, oldest first, newest page first"),
                 value_option("--since", "YYYY-MM-DD", "only memories dated that day or later"),
-                value_option("--limit", "N", "at most N rows per page; a positive whole number; the default is $RECALL_HITS for --search, but $RELATED_HITS on page 1 when no memory holds the number that the words name"),
+                value_option("--limit", "N", "at most N rows per page; a positive whole number; the default is $RECALL_HITS for --search, but $UNMATCHED_NUMBER_FIRST_PAGE_HITS on page 1 when no memory holds the number that the words name"),
                 value_option("--bytes", "N", "at most N bytes per page, headers included; a positive whole number"),
                 value_option("--page", "CURSOR", "the next page, with the CURSOR that the page before printed"),
                 switch_option("--full", "every row in one output; redirect a large one to a file"),
@@ -338,7 +326,6 @@ priv fn ParsedArgs.has(p: ParsedArgs, flag: str) -> bool {
     p.values.contains(flag)
 }
 
-/// Whether `args` asks only for a check, so that a retry must ask for one too.
 priv fn is_check(args: [str]) -> bool {
     for a in args {
         if a == "--" {
@@ -351,7 +338,6 @@ priv fn is_check(args: [str]) -> bool {
     false
 }
 
-/// The arguments of `args` that a retry with a new line of text repeats, or `.None` when nap has no block.
 priv fn CommandSpec.text_target(spec: CommandSpec, args: [str], with_check: bool) -> Option<str> {
     let target = if with_check { "${spec.name} --check" } else { spec.name.clone() }
     if spec.name != "nap" {
@@ -365,7 +351,6 @@ priv fn CommandSpec.text_target(spec: CommandSpec, args: [str], with_check: bool
     .None
 }
 
-/// The command to run after a refused call. Run as printed, it changes no memory, summary, or size.
 priv fn CommandSpec.retry(spec: CommandSpec, args: [str], me: str) -> str {
     match spec.name {
         "note" | "nap" => {
@@ -380,7 +365,6 @@ priv fn CommandSpec.retry(spec: CommandSpec, args: [str], me: str) -> str {
     }
 }
 
-/// Shows where `--` goes. The sample text is only ever checked, not saved.
 priv fn CommandSpec.dash_hint(spec: CommandSpec, args: [str], me: str) -> str {
     let hint = "\nFor text that starts with a dash, put -- before it."
     let sample = host_shell().quote("-O2 is on")
@@ -408,7 +392,6 @@ priv fn is_dashed(token: str) -> bool {
     token.len() > 1 && token.byte(0) == 45u8
 }
 
-/// Splits `args` into the options that `spec` lists and operands, in any order before `--`.
 priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails { AppError } {
     let values: Map<str, str> = Map.new()
     let operands: Vec<str> = []
@@ -450,7 +433,6 @@ priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails 
             value = token[eq + 1..token.len()].clone()
         } else if i < args.len() {
             let next = args[i]
-            // A negative number is a wrong value, not an option.
             let is_option = is_dashed(next) && (next.byte(1) < 48u8 || next.byte(1) > 57u8)
             if is_option && next != "--" && next != "-h" && next != "--help" {
                 let next_eq = next.find("=") catch {
@@ -485,7 +467,6 @@ priv fn count_value(spec: CommandSpec, p: ParsedArgs, flag: str, me: str) -> Opt
     .Some(n)
 }
 
-/// Whether `s` is a real calendar date written as `YYYY-MM-DD`.
 pub fn is_calendar_date(s: str) -> bool {
     if s.len() != 10 || s.byte(4) != 45u8 || s.byte(7) != 45u8 {
         return false
@@ -656,7 +637,6 @@ priv fn block_operand(spec: CommandSpec, raw: str, me: str) -> Block fails { App
     }
 }
 
-/// Parses a whole command line before anything touches the store or stdin.
 pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
     if args.len() == 0 {
         return Command.Help(root_help(me))
@@ -724,7 +704,6 @@ priv fn strip_utf8_bom(s: str) -> str {
     s.clone()
 }
 
-/// Reads all of stdin, or `.None` when it holds more than `max_bytes`.
 priv fn read_stdin_bounded(max_bytes: u64) -> Option<str> needs { std.sys.Stdio } fails { AppError } {
     let buf = std.bytes.Bytes.with_capacity(4096)
     while buf.len() <= max_bytes {
@@ -741,7 +720,6 @@ priv fn read_stdin_bounded(max_bytes: u64) -> Option<str> needs { std.sys.Stdio 
     .None
 }
 
-/// Resolves a text operand, where `-` reads stdin.
 pub fn read_text_operand(arg: str, config: Config) -> str needs { std.sys.Stdio } fails { AppError } {
     if arg != "-" {
         return arg.clone()
@@ -757,7 +735,6 @@ pub fn read_text_operand(arg: str, config: Config) -> str needs { std.sys.Stdio 
     text
 }
 
-/// Resolves the task of `wake --for` to one line, where `-` reads stdin.
 pub fn read_task(raw: str, me: str) -> str needs { std.sys.Stdio } fails { AppError } {
     let example = "Run: $me wake --for ${host_shell().quote("proxy rotation")}"
     let text = raw.clone()

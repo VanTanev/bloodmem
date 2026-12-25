@@ -488,18 +488,16 @@ test "ranking weighs rare identifiers, prefers newer memories, and floors hybrid
 test "a near-tied later neighbor moves up, and an unrelated hit between the two blocks it" {
     let order: fn([ScoredHit], u64) -> Vec<u64> = { hits, count =>
         let ranked = hits.to_vec()
-        put_updates_first(mut ranked, count)
+        promote_adjacent_newer_ties(mut ranked, count)
         [h.id for h in ranked]
     }
     let near = [ScoredHit { id: 10, score: 1.0 }, ScoredHit { id: 18, score: 0.9 }, ScoredHit { id: 12, score: 0.9 }]
     assert(order(near, 3) == [18, 12, 10])
-    // Only the rows above the floor move.
     assert(order(near, 1) == [10, 18, 12])
     assert(order([ScoredHit { id: 10, score: 1.0 }, ScoredHit { id: 11, score: 0.89 }], 2) == [10, 11])
     assert(order([ScoredHit { id: 10, score: 1.0 }, ScoredHit { id: 19, score: 0.95 }], 2) == [10, 19])
     assert(order([ScoredHit { id: 11, score: 1.0 }, ScoredHit { id: 10, score: 1.0 }], 2) == [11, 10])
     assert(order([], 0) == [])
-    // Stale 10 and its correction 12 stay in score order around the unrelated 900 or 3.
     for other in [900u64, 3] {
         let split = [ScoredHit { id: 10, score: 1.0 }, ScoredHit { id: other, score: 0.98 }, ScoredHit { id: 12, score: 0.97 }]
         assert(order(split, 3) == [10, other, 12])
@@ -510,7 +508,6 @@ test "a query is unmatched only when no memory holds any number that it names" {
     assert(unmatched_numbers(["135923", "arktype"], [[], [4]]) == ["135923"])
     assert(unmatched_numbers(["135923", "todd-12"], [[], [4]]) == [])
     assert(unmatched_numbers(["135923", "todd-12"], [[], []]) == ["135923", "todd-12"])
-    // Words without a digit and dates say nothing about a missing record.
     assert(unmatched_numbers(["post-helm", "2026-12-01"], [[], []]) == [])
     assert(unmatched_numbers([], []) == [])
 }
@@ -599,7 +596,7 @@ priv fn listing_fixture(mode: RecallMode, n: u64, limit: Option<u64>) -> Listing
         full_dense: true,
         is_weak: false,
         literal_count: 30,
-        unmatched: [],
+        unmatched_numbers: [],
         digest: digest,
     }
 }
@@ -626,7 +623,7 @@ test "only a complete hybrid search below the floor is weak" {
             searched_count: 9,
             full_dense: full_dense,
             best_score: .Some(best),
-            unmatched: [],
+            unmatched_numbers: [],
         }
         assert(res.is_weak() == want)
     }
@@ -728,7 +725,6 @@ test "printed commands quote for POSIX shells and for PowerShell" {
     assert(me == "& \"$$env:USERPROFILE\\.bloodmem\\bmem.exe\"")
     assert(powershell_tool("D:/it's/bmem.exe", "C:\\Users\\ivan") == "& 'D:\\it''s\\bmem.exe'")
     assert(powershell_tool("C:/Users/ivanka/bmem.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivanka\\bmem.exe'")
-    // A quote in the suffix would end the double-quoted form, so the absolute path is used.
     for quote in ["\"", "\u{201C}", "\u{201D}", "\u{201E}"] {
         assert(powershell_tool("C:/Users/ivan/a${quote}b/bmem.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivan\\a${quote}b\\bmem.exe'")
     }

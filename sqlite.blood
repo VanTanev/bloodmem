@@ -205,7 +205,6 @@ pub struct VectorTable {
     pub data: Vec<i8>,
 }
 
-/// The memories a search may use: `[0, total)` without the ids that a date filter hides.
 pub struct IdScope {
     pub total: u64,
     priv hidden: Set<u64>,
@@ -437,7 +436,6 @@ pub fn SearchIndex.has_keyword(idx: SearchIndex, word: str, scope: IdScope) -> b
     if word.is_empty() || scope.len() == 0 {
         return false
     }
-    // A date filter runs on the rows, so SQL must not stop before the first visible one.
     let cap = if scope.is_filtered() { "" } else { " LIMIT 1" }
     let st = idx.db.prepare("SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<?$cap")?
     defer { SqliteStmt.finalize(move st) }

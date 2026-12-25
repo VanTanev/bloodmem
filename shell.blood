@@ -1,6 +1,5 @@
 namespace bloodmem;
 
-/// The shell syntax of every command that BloodMem prints.
 @derive(Copy, std.Eq, std.Show)
 pub enum Shell {
     Posix,
@@ -56,7 +55,6 @@ pub fn Shell.quote(sh: Shell, s: str) -> str {
     }
 }
 
-/// Renders the POSIX invocation of a tool shown as `~/...` or as an absolute path.
 pub fn posix_tool(shown: str) -> str {
     if shown.starts_with("~/") {
         return "~/${shlex_quote(shown[2..shown.len()].clone())}"
@@ -69,8 +67,6 @@ priv fn has_double_quote(s: str) -> bool {
     s.contains("\"") || s.contains("\u{201C}") || s.contains("\u{201D}") || s.contains("\u{201E}")
 }
 
-/// Renders the PowerShell invocation of the executable at `path`, relative to `profile` when it is
-/// inside and a double-quoted string can hold it.
 pub fn powershell_tool(path: str, profile: str) -> str {
     let full = path.replace("/", "\\")
     let base = profile.replace("/", "\\")
@@ -83,7 +79,6 @@ pub fn powershell_tool(path: str, profile: str) -> str {
     "& ${powershell_single_quote(full)}"
 }
 
-/// Renders `me` followed by each argument in the quoting of `sh`.
 pub fn Shell.command(sh: Shell, me: str, args: [str]) -> str {
     let parts: Vec<str> = [me.clone()]
     for a in args {
@@ -92,7 +87,6 @@ pub fn Shell.command(sh: Shell, me: str, args: [str]) -> str {
     std.text.join(parts, " ")
 }
 
-/// Renders the command that hands one line of text to `sub`, safe from shell expansion.
 pub fn Shell.handover(sh: Shell, me: str, sub: str, line: str) -> str {
     match sh {
         .Posix => "$me $sub - <<'MEMO'\n$line\nMEMO",

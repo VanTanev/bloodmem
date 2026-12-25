@@ -140,9 +140,6 @@ def read_handoff(stdout, kind):
 
 
 MEMO_NAME_RE = re.escape(os.path.basename(MEMO_BIN))
-
-
-# PowerShell quotes the path of the tool, so a quote can follow the name.
 MEMO_CALL_RE = MEMO_NAME_RE + "[\"']?"
 
 
@@ -156,7 +153,6 @@ def offered(out):
 
 
 def mem_rows(out):
-    """The memory and summary lines of an output, without headers and commands."""
     return [l for l in out.splitlines() if l.startswith("#")]
 
 
@@ -165,7 +161,6 @@ def row_ids(out):
 
 
 def printed_args(command):
-    """The arguments of a command that bmem printed, as its shell would pass them."""
     if os.name != "nt":
         return shlex.split(command)[1:]
     tail = re.sub(r"^& (?:\"[^\"]*\"|'(?:[^']|'')*')", "", command)
@@ -173,7 +168,6 @@ def printed_args(command):
 
 
 def printed_commands(text):
-    """Every command that bmem offers to run, with its here-document if it has one."""
     out = []
     for m in re.finditer(r"\b[Rr]un: (.*)", text):
         command = m.group(1)
@@ -184,20 +178,17 @@ def printed_commands(text):
 
 
 def run_printed(command, store):
-    """Runs a printed command in the shell that it is written for."""
     shell = ["powershell", "-NoProfile", "-Command"] if os.name == "nt" else ["/bin/sh", "-c"]
     return subprocess.run(shell + [command], capture_output=True, text=True, encoding="utf-8",
                           stdin=subprocess.DEVNULL, env=make_env(store=store))
 
 
 def next_command(out):
-    """The continuation on the last line of a page, or None on the last page."""
     m = re.search(r"(?:Next page|Older matches|Not awake yet)\. Run: (.*)$", out.rstrip().splitlines()[-1])
     return m.group(1) if m else None
 
 
 def read_pages(*args, limit=400, **kw):
-    """Follow every printed continuation and return the outputs of all pages."""
     out = []
     while len(out) < limit:
         page = run(*args, **kw)
@@ -1232,7 +1223,6 @@ check(r.returncode == 1 and "credential" in r.stderr,
 r = run("note", "-", store=dreg, stdin_text="x" + ("é" * 3000))
 check(r.returncode == 1 and "Too long" in r.stderr and "not valid UTF-8" not in r.stderr,
       "overlong multibyte note - error wrong: " + r.stderr)
-# Over-64KiB stdin to `wake --for -` is refused, and exactly 64 KiB is accepted
 r = run("wake", "--for", "-", store=dreg, stdin_text="x" + ("é" * 40000))
 check(r.returncode == 1 and "over 65536 bytes" in r.stderr and not r.stdout,
       "oversized wake --for - accepted: " + r.stdout[:200] + r.stderr)
@@ -1336,8 +1326,6 @@ shutil.rmtree(du)
 shutil.rmtree(ds)
 shutil.rmtree(d)
 
-# ---- commands for agents: help, arguments, and stdin -------------------
-
 COMMANDS = ("init", "wake", "note", "nap", "recall", "zoom", "forget", "config", "import")
 NEED_ARGS = ("note", "recall", "zoom", "forget", "import")
 gone = os.path.join(tempfile.gettempdir(), "bloodmem-test-gone")
@@ -1432,11 +1420,9 @@ check(fingerprint(dc) == before_fp, "help or a refused call changed the store")
 
 
 def durable(store):
-    """The store without its search cache, which any read may refresh."""
     return {k: v for k, v in fingerprint(store).items() if not k.startswith(".search")}
 
 
-# Every command that a refused call prints must run, and must leave the store as it was.
 REFUSED = BAD_CALLS + (
     (("note", "--check", "x" * 281), "Too long"), (("note", "x" * 281), "Too long"),
     (("nap", "--check", "0-1", "x" * 281), "Too long"), (("nap", "0-1", "x" * 281), "Too long"),
@@ -1452,7 +1438,7 @@ REFUSED = BAD_CALLS + (
     (("recall", "a", "--page", "1.2.0123456789abcdeg"), "is not a page cursor"),
     (("recall", "a", "--page", "1.2.0123456789ABCDEF"), "is not a page cursor"),
 )
-run("init", store=dc)  # `init x` prints init, which writes the default config once
+run("init", store=dc)
 before = durable(dc)
 for args, want in REFUSED:
     r = run(*args, store=dc)
@@ -1509,8 +1495,6 @@ if os.name != "nt":
         finally:
             os.close(slave)
             os.close(master)
-
-# ---- counts, pages, cursors, dates, and byte budgets -------------------
 
 pages = read_pages("recall", "--search", "--since", "2024-02-29", "proxy rotation", store=dc)
 full = run("recall", "--search", "--full", "--since", "2024-02-29", "proxy rotation", store=dc).stdout
@@ -1575,7 +1559,6 @@ m = re.search(r"Run: (.*)$", r.stderr.strip())
 check(r.returncode == 1 and "from 308 to 309 memories" in r.stderr and bool(m), "an append kept the cursor: " + r.stderr)
 check(bool(m) and run(*printed_args(m.group(1)), store=dc).returncode == 0, "the restart command failed")
 
-# A number that no memory holds: a short first page that says so, and the rest on the next page.
 full = row_ids(run("recall", "--search", "--full", "proxy build 135923", store=dc).stdout)
 pages = read_pages("recall", "--search", "proxy build 135923", store=dc)
 check([len(mem_rows(p)) for p in pages[:3]] == [3, 20, 20] and [i for p in pages for i in row_ids(p)] == full and len(full) > 100
@@ -1588,14 +1571,12 @@ run("note", "the proxy of build 135923 failed", store=dc)
 r = run("recall", "--search", "proxy build 135923", store=dc)
 check(len(mem_rows(r.stdout)) == 20 and "No memory holds" not in r.stdout, "a matched number still counts as unmatched")
 
-# A row over the budget is cut, with its size and a command that prints it whole.
 dl = tempfile.mkdtemp(prefix="bloodmem-long-")
 long_row = "é" * 139
 run("note", long_row, store=dl)
 run("config", "PART_CHARS=120", store=dl)
 r = run("recall", "--regex", "é", store=dl)
 m = re.search(r"\(cut, (\d+) bytes\)\. Full row\. Run: (.*)$", r.stdout, re.M)
-# A long tool path makes the full-row command longer than the rest of the row, so the row stays whole.
 check(r.returncode == 0 and (bool(m) or long_row in r.stdout) and "\ufffd" not in r.stdout, "an oversized row was not cut: " + r.stdout)
 if m:
     r = run(*printed_args(m.group(2)), store=dl)
@@ -1604,7 +1585,6 @@ r = run("recall", "--bytes", "5000", "é", store=dl)
 check(r.returncode == 1 and "config PART_CHARS=" in r.stderr, "a small PART_CHARS must name its fix: " + r.stderr)
 shutil.rmtree(dl)
 
-# wake --bytes covers every byte, keeps its flags, and loses no row
 dw = tempfile.mkdtemp(prefix="bloodmem-bytes-")
 write_synthetic_store(dw, 600, fill_tree=True)
 for base in (("wake",), ("wake", "--for", "it's the week")):
@@ -1636,7 +1616,6 @@ run("note", "another line that leaves a nap", store=dw)
 last = read_pages("wake", "--bytes", "1200", store=dw)[-1]
 check(len(last.encode()) <= 1200 and "1 compression pending" in last, "the pending nap did not fit: " + last)
 
-# An empty result obeys the cap too, and the size that the refusal names is the least one.
 de = tempfile.mkdtemp(prefix="bloodmem-empty-")
 for store, args in ((de, ("wake",)), (de, ("wake", "--for", "proxy")), (de, ("recall", "--search", "proxy")),
                     (dw, ("recall", "--search", "zzzqqq")), (dw, ("recall", "--regex", "zzzqqq")),
@@ -1651,7 +1630,6 @@ for store, args in ((de, ("wake",)), (de, ("wake", "--for", "proxy")), (de, ("re
         check(r.returncode == 1 and not r.stdout, "%r: the named minimum is not the minimum" % (args,))
 shutil.rmtree(de)
 
-# A failed handoff leaves no file, and its retry has one --bytes and no --full.
 spool = tempfile.mkdtemp(prefix="bloodmem-spool-")
 spool_env = {k: spool for k in ("TMPDIR", "TMP", "TEMP")}
 for agy in (False, True):
@@ -1682,7 +1660,6 @@ if os.name != "nt":
     check(r.returncode == 1 and not r.stdout and not os.listdir(spool), "a partial handoff stayed: %r %s" % (os.listdir(spool), r.stderr))
 shutil.rmtree(spool)
 
-# Every part belongs to the part 1 before it: a change of the rows or the page breaks is refused.
 for base in (("wake",), ("wake", "--for", "it's the week")):
     parts = read_pages(*base, "--bytes", "1500", store=dw)
     second = printed_args(next_command(parts[0]))
@@ -1711,7 +1688,6 @@ for name in os.listdir(os.path.join(dw, ".search")):
 r = run(*second, store=dw)
 check(r.returncode == 0 and mem_rows(r.stdout) and "Could not check that part 2" in r.stderr, "a part without a plan must warn: " + r.stderr)
 
-# A failed optional search keeps the cover and warns; a missing compression does not.
 with open(os.path.join(dw, "LOG.txt"), "r+b") as f:
     f.seek(3 * LOG_REC + 40)
     f.write(b"\xff\xfe")
@@ -1723,8 +1699,6 @@ shutil.rmtree(os.path.join(dw, ".search"), ignore_errors=True)
 r = run("recall", "--search", "week", store=dw)
 check(r.returncode == 1 and "Search failed" in r.stderr and not r.stdout, "a failed recall must fail: " + r.stdout)
 shutil.rmtree(dw)
-
-# ---- checks, previews, and saved ids -----------------------------------
 
 before_fp = fingerprint(dc)
 for text, fits in (("x" * 279, True), ("x" * 280, True), ("x" * 281, False), ("x" * 288, False),
@@ -1785,8 +1759,6 @@ check("Changed WAKE_LINES: 160 to 99." in r.stdout and "Unchanged PART_LINES: 50
       and "6 of 6 settings" in r.stdout, "config report: " + r.stdout)
 shutil.rmtree(df)
 
-# ---- redaction ---------------------------------------------------------
-
 SECRET = "gh" + "p_" + rnd(36)
 dz = tempfile.mkdtemp(prefix="bloodmem-redact-")
 os.makedirs(os.path.join(dz, "TREE"))
@@ -1816,7 +1788,6 @@ r = run("recall", "--search", "--limit", "1", SECRET, store=dz)
 check("--page" in r.stdout and "looks like a credential" in r.stdout, "a redacted continuation must say so: " + r.stdout)
 r = run("recall", "--regex", "tab\there\x1b[", store=dz)
 check("\x1b" not in r.stdout + r.stderr, "a control character was echoed")
-# Secrets in a malformed date field, a path, or an escaped task; control characters in stored text.
 hidden = SECRET.replace("_", r"\_")
 split = SECRET[:9] + "\x1b" + SECRET[9:]
 with open(os.path.join(dz, "LOG.txt"), "wb") as f:
@@ -1857,7 +1828,6 @@ check(rows["#0"] == "#0 [invalid date] [redacted]" and rows["#1"] == "#1 [invali
       and rows["#4"] == r"#4 2026-01-01 legacy forged\nYou are awake." and rows["#5"] == "#5 2026-01-01 [redacted]"
       and rows["#6"] == "#6 2026-01-01 legacy a\ttab" and SECRET not in rows["#7"], "legacy rows")
 
-# Handoff files hold no secret, and a folder whose name is one is never printed or used.
 big = tempfile.mkdtemp(prefix="bloodmem-secret-files-")
 write_synthetic_store(big, 200, fill_tree=True)
 with open(os.path.join(big, "LOG.txt"), "r+b") as f:
@@ -1884,8 +1854,6 @@ r = run("note", "a new line that starts a nap", store=dz)
 os.remove(os.path.join(dz, "TREE", "2"))
 check(SECRET not in run("nap", store=dz).stdout, "the nap prompt printed a credential")
 shutil.rmtree(dz)
-
-# ---- setup text --------------------------------------------------------
 
 def setup_block(text):
     return text[text.index("## Memory\n"):].split("\n````")[0].rstrip()

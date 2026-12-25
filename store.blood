@@ -15,7 +15,6 @@ pub const DEFAULT_ENTRY_CHARS: u64 = 280
 pub const DEFAULT_PART_CHARS: u64 = 25000
 pub const DEFAULT_PART_LINES: u64 = 500
 
-/// What a printed command shows where the caller's own line belongs. Neither can be saved.
 pub const LINE_PLACEHOLDER: str = "<your line>"
 pub const FIRST_PLACEHOLDER: str = "<one line>"
 
@@ -97,7 +96,6 @@ pub fn shlex_quote(s: str) -> str {
     "'$inner'"
 }
 
-/// Escapes regex syntax for recall hints, and leaves spaces as they are.
 pub fn regex_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 16)
     for i in 0..s.len() {
@@ -229,7 +227,6 @@ priv fn as_invocation(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
-/// Renders how to run this executable, as a shell-safe prefix for printed commands.
 pub fn self_tool_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.arg0_bytes() is .Some(raw) {
         if (try raw.to_str()) is .Ok(arg0) {
@@ -319,7 +316,6 @@ pub fn io_app_error(e: std.sys.IoError, fallback_path: str) -> AppError needs { 
     AppError { message: "$shown: $msg.$fix" }
 }
 
-/// Finds the memory directory and creates nothing.
 pub fn locate_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let d = memory_dir()?
     let is_dir = try {
@@ -336,7 +332,6 @@ pub fn locate_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Ap
     d
 }
 
-/// Finds the memory directory and creates a missing `TREE/` or `LOG.txt` inside it.
 pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let d = locate_store(me)?
     std.sys.Fs.make_dir_all(tree_dir(d)) catch {
@@ -645,7 +640,6 @@ priv fn format_config_row(over: Map<str, u64>, k: str, default_val: u64, what: s
     "$k_col $v_col $what$suffix"
 }
 
-/// Renders the effective value of every setting.
 pub fn config_rows(over: Map<str, u64>) -> Vec<str> {
     [
         format_config_row(over, "WAKE_LINES", DEFAULT_WAKE_LINES, "the memory context: how many lines wake prints"),
@@ -703,13 +697,10 @@ pub fn repair_file(path: str, rec: u64) needs { std.sys.Env, std.sys.Fs } fails 
     }
 }
 
-/// The date of a memory for a message. Another tool may have written anything there.
 pub fn MemoryRecord.shown_date(rec: MemoryRecord) -> str {
     if is_calendar_date(rec.date) { rec.date.clone() } else { INVALID_DATE }
 }
 
-/// Renders a memory as `#ID YYYY-MM-DD text`, with a credential from an older tool replaced.
-/// A field that is no date is shown as part of the text.
 pub fn MemoryRecord.shown(rec: MemoryRecord) -> str {
     if !is_calendar_date(rec.date) {
         return "#${rec.id} $INVALID_DATE ${redact("${rec.date} ${rec.text}")}"
@@ -877,7 +868,6 @@ pub fn log_append_chronological(d: str, items: [PendingEntry], first_line_no: u6
     log_append_inner(d, items, .Some(first_line_no))?
 }
 
-/// Names the commands that preview and drop a bad summary.
 pub fn repair_order(me: str, lo: u64, hi: u64) -> str {
     let id = "$lo-${hi - 1}"
     "Run: $me forget --dry-run $id\nThen run: $me forget $id"
@@ -952,7 +942,6 @@ pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env
     }
 }
 
-/// The summaries of one tree level that `tree_drop` truncates, `[lo, hi)` in memory ids.
 @derive(Copy, std.Eq, std.Show)
 pub struct LevelSuffix {
     pub size: u64,
@@ -964,8 +953,6 @@ pub fn LevelSuffix.count(level: LevelSuffix) -> u64 {
     (level.hi - level.lo) / level.size
 }
 
-/// Lists what dropping the summary of `[lo, hi)` truncates: at each level from its own up,
-/// the summary that covers `lo` and every later one.
 pub fn tree_suffixes(d: str, lo: u64, hi: u64) -> Vec<LevelSuffix> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let out: Vec<LevelSuffix> = []
     let size = hi - lo
@@ -981,7 +968,6 @@ pub fn tree_suffixes(d: str, lo: u64, hi: u64) -> Vec<LevelSuffix> needs { std.s
     out
 }
 
-/// Drops the summary of `[lo, hi)` and everything built on it, under `.lock`.
 pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<LevelSuffix> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
