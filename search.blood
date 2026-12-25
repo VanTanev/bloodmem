@@ -13,6 +13,8 @@ priv const IDENT_BONUS: f64 = 0.30
 priv const IDENT_IDF_PIVOT: f64 = 15.0
 priv const IDENT_IDF_SMOOTH: f64 = 7.5
 priv const RECENCY_BONUS: f64 = 0.10
+priv const UPDATE_WINDOW: u64 = 8
+priv const UPDATE_NEAR_TIE: f64 = 0.90
 priv const HYBRID_FLOOR_SCORE: f64 = 0.55
 priv const HYBRID_FLOOR_OF_BEST: f64 = 0.60
 
@@ -178,6 +180,26 @@ priv fn count_above_hybrid_floor(ranked: [ScoredHit]) -> u64 {
         n += 1
     }
     n
+}
+
+/// Moves a later memory above the hit just before it in the ranking, while that hit is a nearby
+/// earlier memory that scores about the same. Neighbors in the log usually come from one session,
+/// where the later note corrects the earlier one. A hit between the two that is neither blocks the move.
+priv fn put_updates_first(mut ranked: Vec<ScoredHit>, count: u64) {
+    for i in 1..count {
+        let at = i
+        while at > 0 {
+            let above = ranked[at - 1]
+            let hit = ranked[at]
+            let is_update = hit.id > above.id && hit.id - above.id <= UPDATE_WINDOW
+            if !is_update || hit.score < above.score * UPDATE_NEAR_TIE {
+                break
+            }
+            ranked[at - 1] = hit
+            ranked[at] = above
+            at -= 1
+        }
+    }
 }
 
 priv const VOCAB_CHUNK: u64 = 4096
@@ -461,6 +483,9 @@ priv fn run_search_on_index(
         }
     }
     let best_score: Option<f64> = if ranked.is_empty() { .None } else { .Some(ranked[0].score) }
+    if full_dense {
+        put_updates_first(mut ranked, kept)
+    }
     let take = std.num.min(kept, limit)
     SearchResult {
         hits: ranked.slice(0, take),

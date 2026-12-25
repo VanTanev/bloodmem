@@ -127,6 +127,9 @@ Both commands rank memories in one of two ways:
   Hybrid search drops weak matches once the full store is embedded, always keeping the top hit, so it can print fewer than 20.
 
 In both ways, newer memories receive a cubic recency bonus (up to `0.10`) with newest-first tie breaking.
+Once the full store is embedded, a hit also moves above the hit directly before it in the ranking when it is at most 8 memories newer and scores at least 90% as high, because the later note of a session often corrects the earlier one.
+The move repeats up the list, but it stops at the first hit that is not such a neighbor, so an unrelated hit between a stale note and its correction keeps the two in score order.
+It never changes which hits pass the floor.
 A plain ASCII query word of five or more letters (not a stopword and not part of an identifier) that matches no memory by FTS5 or literal substring is replaced by the most frequent non-stopword in the log within one edit, seen at least twice, whose first letter (or second letter for query words of six or more letters) matches the query word's first letter.
 Identifiers stay verbatim across literal, keyword, phrase, and dense matching.
 

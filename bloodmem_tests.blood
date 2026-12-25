@@ -485,6 +485,27 @@ test "ranking weighs rare identifiers, prefers newer memories, and floors hybrid
     assert(count_above_hybrid_floor([]) == 0)
 }
 
+test "a near-tied later neighbor moves up, and an unrelated hit between the two blocks it" {
+    let order: fn([ScoredHit], u64) -> Vec<u64> = { hits, count =>
+        let ranked = hits.to_vec()
+        put_updates_first(mut ranked, count)
+        [h.id for h in ranked]
+    }
+    let near = [ScoredHit { id: 10, score: 1.0 }, ScoredHit { id: 18, score: 0.9 }, ScoredHit { id: 12, score: 0.9 }]
+    assert(order(near, 3) == [18, 12, 10])
+    // Only the rows above the floor move.
+    assert(order(near, 1) == [10, 18, 12])
+    assert(order([ScoredHit { id: 10, score: 1.0 }, ScoredHit { id: 11, score: 0.89 }], 2) == [10, 11])
+    assert(order([ScoredHit { id: 10, score: 1.0 }, ScoredHit { id: 19, score: 0.95 }], 2) == [10, 19])
+    assert(order([ScoredHit { id: 11, score: 1.0 }, ScoredHit { id: 10, score: 1.0 }], 2) == [11, 10])
+    assert(order([], 0) == [])
+    // Stale 10 and its correction 12 stay in score order around the unrelated 900 or 3.
+    for other in [900u64, 3] {
+        let split = [ScoredHit { id: 10, score: 1.0 }, ScoredHit { id: other, score: 0.98 }, ScoredHit { id: 12, score: 0.97 }]
+        assert(order(split, 3) == [10, other, 12])
+    }
+}
+
 test "a keyword match without a vector is credited, and no other memory is" {
     let scores: Map<u64, f64> = Map.new()
     scores.insert(3, 0.25)
