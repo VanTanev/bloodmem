@@ -485,6 +485,16 @@ test "ranking weighs rare identifiers, prefers newer memories, and floors hybrid
     assert(count_above_hybrid_floor([]) == 0)
 }
 
+test "a keyword match without a vector is credited, and no other memory is" {
+    let scores: Map<u64, f64> = Map.new()
+    scores.insert(3, 0.25)
+    scores.insert(8, 0.125)
+    credit_matches_without_vector([7, 8, 9], 0.5, mut scores)
+    assert(scores.len() == 2)
+    assert(scores.get(3)? == 0.75)
+    assert(scores.get(8)? == 0.125)
+}
+
 test "search corrects a mistyped word, preserves substring matches, keeps keyword hits unfloored, and breaks ties newest first" {
     provide { std.sys.Host, SqliteNative } {
         let tmp = std.r#test.TempDir.with_prefix("bloodmem-typo-")?
