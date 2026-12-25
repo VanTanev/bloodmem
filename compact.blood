@@ -214,7 +214,6 @@ priv struct Job {
     halves: Vec<str>,
     sources: Vec<str>,
     too_long: Vec<str>,
-    tries: u64,
     line: Option<str>,
 }
 
@@ -244,7 +243,7 @@ priv fn Job.from_block(d: str, me: str, cfg: Config, blk: Block) -> Option<Job> 
     // Sources that fit one line together need no model, and lose nothing.
     let joined = std.text.join(sources, " | ")
     let line = (try check_memory_text(joined, cfg)).ok()
-    .Some(Job { blk: blk, halves: halves, sources: sources, too_long: [], tries: 0, line: line })
+    .Some(Job { blk: blk, halves: halves, sources: sources, too_long: [], line: line })
 }
 
 priv const SYSTEM: str = """
@@ -290,9 +289,10 @@ priv fn json_str(s: str) -> str {
     b.to_str() catch { std.Malformed { .. } => "\"\"" }
 }
 
+/// Thinking stays on: without it, about 1 line in 6 never fit the limit. It ignores a
+/// temperature, and it needs far more tokens than the line, so the request sets no `max_tokens`.
 priv fn Job.body(j: Job, cfg: Config) -> str {
-    let temperature = if j.tries == 0 { "0" } else { "0.2" }
-    "{\"model\":\"deepseek-flash\",\"stream\":false,\"thinking\":{\"type\":\"disabled\"},\"temperature\":$temperature,\"max_tokens\":400,\"messages\":[{\"role\":\"system\",\"content\":${json_str(SYSTEM.trim())}},{\"role\":\"user\",\"content\":${json_str(j.task(cfg))}}]}"
+    "{\"model\":\"deepseek-flash\",\"stream\":false,\"thinking\":{\"type\":\"enabled\"},\"messages\":[{\"role\":\"system\",\"content\":${json_str(SYSTEM.trim())}},{\"role\":\"user\",\"content\":${json_str(j.task(cfg))}}]}"
 }
 
 priv fn curl_quote(s: str) -> str {
@@ -309,7 +309,7 @@ priv fn Compactor.curl_config(c: Compactor, body: str) -> str {
         "silent",
         "show-error",
         "connect-timeout = 10",
-        "max-time = 120",
+        "max-time = 600",
         "write-out = \"\\n%{http_code}\"",
         "",
     ]
@@ -381,7 +381,6 @@ priv fn read_answer(out: std.sys.Output) -> Answer {
 }
 
 priv fn Job.take_line(mut j: Job, raw: str, cfg: Config) {
-    j.tries += 1
     let text = one_line(raw)
     match try check_memory_text(text, cfg) {
         .Ok(line) => j.line = .Some(line),
@@ -442,7 +441,7 @@ priv fn ask_all(c: Compactor, curl: str, cfg: Config, mut jobs: Vec<Job>) -> Opt
             }
             match move answer {
                 .Line(raw) => jobs[asked[k]].take_line(raw, cfg),
-                .Unusable => jobs[asked[k]].tries += 1,
+                .Unusable => {}
                 .Failed(why) => trouble = .Some(move why),
             }
             k += 1

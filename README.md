@@ -89,6 +89,9 @@ From then on, `note` and `wake` start a worker when a summary is due, and do not
 The worker exits when nothing is due, and only one runs per memory.
 If it is killed, the next `note` or `wake` goes on where it stopped.
 
+DeepSeek thinks before it writes, which takes about 5,000 output tokens for each summary.
+Without thinking, about 1 line in 6 never fit the size limit.
+
 `note` never reports a problem with DeepSeek.
 `wake` does, after `You are awake.`: a wrong key or an empty account at once, and an outage after 24 hours.
 Until the summaries are written, `wake` shows the smaller summaries and the memories that they would cover, so it prints more lines.

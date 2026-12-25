@@ -2179,8 +2179,8 @@ def compact_background():
     lab.server.gate.set()
     check(lab.settle() and not lab.wrong(), "background work is wrong: due %d %r" % (lab.due(), lab.wrong()))
     auth, user, body = lab.server.seen[0]
-    check(auth == "Bearer " + COMPACT_KEY and body["model"] == "deepseek-flash" and body["thinking"] == {"type": "disabled"}
-          and body["temperature"] == 0, "wrong request: %r" % (body,))
+    check(auth == "Bearer " + COMPACT_KEY and body["model"] == "deepseek-flash" and body["thinking"] == {"type": "enabled"}
+          and "max_tokens" not in body, "wrong request: %r" % (body,))
     check(any("- " + odd + "\n" in u for _, u, _ in lab.server.seen), "a memory changed on its way to DeepSeek")
     check(COMPACT_KEY.encode() not in lab.disk(), "the key is on disk")
     st = lab.run("compact", "--status")
@@ -2247,7 +2247,7 @@ def compact_bad_lines(mode, expected, requests):
     check(r.returncode == 0 and re.fullmatch(expected, line) and len(line.encode()) <= 280, "%s stored %r %s" % (mode, line, r.stderr))
     check(len(lab.server.seen) == requests, "%s: %d requests" % (mode, len(lab.server.seen)))
     if mode == "ok":
-        check("| <- LIMIT" in lab.server.seen[1][1] and lab.server.seen[1][2]["temperature"] == 0.2, "the retry does not show the limit")
+        check("| <- LIMIT" in lab.server.seen[1][1], "the retry does not show the limit")
     check(b"ghp_" not in lab.disk(), "a credential of the model reached the store")
     lab.close()
 
