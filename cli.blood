@@ -260,7 +260,7 @@ pub fn command_table() -> Vec<CommandSpec> {
             options: [switch_option("--status", "say if it is on, what is due, and why it stopped; send nothing")],
             details: [
                 "Takes no operands. It sends the text of the memories to api.deepseek.com, and waits until no summary is due.",
-                "It needs two environment variables: BLOODMEM_COMPACT=deepseek and DEEPSEEK_API_KEY.",
+                "It needs two environment variables: BLOODMEM_COMPACT=deepseek and BLOODMEM_DEEPSEEK_API_KEY.",
                 "While both are set, note, wake, import and forget start it in the background, and note asks for no compression.",
                 "To turn it off, unset BLOODMEM_COMPACT.",
             ],

@@ -110,7 +110,7 @@ def make_env(store=None, antigravity=False, models=None, extra=None):
     env = dict(os.environ)
     env.pop("ANTIGRAVITY_AGENT", None)
     env.pop("OPTMEM_MODELS", None)
-    for name in ("BLOODMEM_COMPACT", "DEEPSEEK_API_KEY", "BLOODMEM_DEEPSEEK_URL"):
+    for name in ("BLOODMEM_COMPACT", "BLOODMEM_DEEPSEEK_API_KEY", "BLOODMEM_DEEPSEEK_URL"):
         env.pop(name, None)
     if antigravity:
         env["ANTIGRAVITY_AGENT"] = "1"
@@ -2076,7 +2076,7 @@ class CompactLab:
         self.server.mode, self.server.script, self.server.seen = mode, list(script), []
         self.server.guard, self.server.gate = threading.Lock(), threading.Event()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.env = {"BLOODMEM_COMPACT": "deepseek", "DEEPSEEK_API_KEY": COMPACT_KEY,
+        self.env = {"BLOODMEM_COMPACT": "deepseek", "BLOODMEM_DEEPSEEK_API_KEY": COMPACT_KEY,
                     "BLOODMEM_DEEPSEEK_URL": "http://127.0.0.1:%d" % self.server.server_port}
         self.facts = 0
         self.run("init")
@@ -2133,10 +2133,10 @@ class CompactLab:
 def compact_activation():
     lab = CompactLab()
     lab.note(on=False)
-    for extra, why in (({}, ""), ({"DEEPSEEK_API_KEY": COMPACT_KEY}, ""), ({"BLOODMEM_COMPACT": "off"}, ""),
+    for extra, why in (({}, ""), ({"BLOODMEM_DEEPSEEK_API_KEY": COMPACT_KEY}, ""), ({"BLOODMEM_COMPACT": "off"}, ""),
                        ({"BLOODMEM_COMPACT": "1"}, "Set it to deepseek"),
-                       ({"BLOODMEM_COMPACT": "deepseek"}, "DEEPSEEK_API_KEY is not set"),
-                       ({"BLOODMEM_COMPACT": "deepseek", "DEEPSEEK_API_KEY": "a b"}, "cannot have"),
+                       ({"BLOODMEM_COMPACT": "deepseek"}, "BLOODMEM_DEEPSEEK_API_KEY is not set"),
+                       ({"BLOODMEM_COMPACT": "deepseek", "BLOODMEM_DEEPSEEK_API_KEY": "a b"}, "cannot have"),
                        (dict(lab.env, BLOODMEM_DEEPSEEK_URL="http://127.0.0.1.evil.example"), "must start with https://"),
                        (dict(lab.env, BLOODMEM_DEEPSEEK_URL="http://127.0.0.1:1@evil.example"), "must start with https://")):
         r = run("note", "fact 1" + FILLER, store=lab.store, extra_env=extra)
@@ -2342,7 +2342,7 @@ def compact_import():
 with concurrent.futures.ThreadPoolExecutor(8) as pool:
     cases = [
         pool.submit(compact_activation), pool.submit(compact_background),
-        pool.submit(compact_refused, "401", "does not accept DEEPSEEK_API_KEY"),
+        pool.submit(compact_refused, "401", "does not accept BLOODMEM_DEEPSEEK_API_KEY"),
         pool.submit(compact_refused, "402", "no credit left"), pool.submit(compact_refused, "422", "HTTP 422"),
         pool.submit(compact_outage, ["429"]), pool.submit(compact_outage, ["cut"]), pool.submit(compact_outage, ["503"]),
         pool.submit(compact_quiet_outage),

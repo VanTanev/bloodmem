@@ -77,7 +77,7 @@ A memory that looks like a credential is sent as `[redacted]`.
 
    ```sh
    export BLOODMEM_COMPACT=deepseek
-   export DEEPSEEK_API_KEY=...
+   export BLOODMEM_DEEPSEEK_API_KEY=...
    ```
 
 2. Run `bmem compact`.
@@ -96,7 +96,7 @@ Until the summaries are written, `wake` shows the smaller summaries and the memo
 | Variable | Meaning |
 |---|---|
 | `BLOODMEM_COMPACT` | `deepseek` turns it on; unset or `off` turns it off |
-| `DEEPSEEK_API_KEY` | the key; without `BLOODMEM_COMPACT`, `bmem` ignores it |
+| `BLOODMEM_DEEPSEEK_API_KEY` | the key; without `BLOODMEM_COMPACT`, `bmem` ignores it |
 | `BLOODMEM_DEEPSEEK_URL` | another address for the API, such as a proxy; `https://`, or `http://` on this machine |
 
 `bmem` sends its requests with the `curl` of your system.

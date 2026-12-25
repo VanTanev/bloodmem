@@ -51,10 +51,10 @@ pub fn Compaction.from_values(mode: str, key: str, url: str) -> Compaction {
         return .Misconfigured("BLOODMEM_COMPACT=${echo_input(mode)} is not a known value. Set it to deepseek, or unset it.")
     }
     if key.is_empty() {
-        return .Misconfigured("BLOODMEM_COMPACT is on, but DEEPSEEK_API_KEY is not set. Set it, or unset BLOODMEM_COMPACT.")
+        return .Misconfigured("BLOODMEM_COMPACT is on, but BLOODMEM_DEEPSEEK_API_KEY is not set. Set it, or unset BLOODMEM_COMPACT.")
     }
     if !is_header_safe(key) {
-        return .Misconfigured("DEEPSEEK_API_KEY holds a space or another character that a key cannot have. Set it again.")
+        return .Misconfigured("BLOODMEM_DEEPSEEK_API_KEY holds a space or another character that a key cannot have. Set it again.")
     }
     let base = if url.is_empty() { DEFAULT_URL } else { url }
     if !is_allowed_url(base) {
@@ -66,7 +66,7 @@ pub fn Compaction.from_values(mode: str, key: str, url: str) -> Compaction {
 pub fn Compaction.from_env() -> Compaction needs { std.sys.Env } {
     Compaction.from_values(
         (std.sys.Env.var("BLOODMEM_COMPACT") ?? "").trim(),
-        (std.sys.Env.var("DEEPSEEK_API_KEY") ?? "").trim(),
+        (std.sys.Env.var("BLOODMEM_DEEPSEEK_API_KEY") ?? "").trim(),
         (std.sys.Env.var("BLOODMEM_DEEPSEEK_URL") ?? "").trim(),
     )
 }
@@ -373,7 +373,7 @@ priv fn read_answer(out: std.sys.Output) -> Answer {
     }
     match text[at..text.len()] {
         "200" => read_reply(text[0..at].trim()),
-        "401" => .Failed(.NeedsPerson("DeepSeek does not accept DEEPSEEK_API_KEY (HTTP 401). Set a valid key.")),
+        "401" => .Failed(.NeedsPerson("DeepSeek does not accept BLOODMEM_DEEPSEEK_API_KEY (HTTP 401). Set a valid key.")),
         "402" => .Failed(.NeedsPerson("The DeepSeek account has no credit left (HTTP 402). Add credit at platform.deepseek.com.")),
         "429" | "500" | "502" | "503" | "504" => .Failed(.Outage("DeepSeek is busy (HTTP ${text[at..text.len()]}).")),
         _ => .Failed(.NeedsPerson("DeepSeek refused the request (HTTP ${text[at..text.len()]}). Check for a new version of bmem.")),
@@ -612,7 +612,7 @@ pub fn compact_status(d: str, me: str, compaction: Compaction) -> str needs { st
     let pending = pending_count(d, log_len(d)?)?
     let due = "${plural(pending, "summary")} due"
     let head = match compaction {
-        .Off => return "Off: the agent writes the summaries for $store. $due.\nTo have DeepSeek write them, set BLOODMEM_COMPACT=deepseek and DEEPSEEK_API_KEY, then run: $me compact",
+        .Off => return "Off: the agent writes the summaries for $store. $due.\nTo have DeepSeek write them, set BLOODMEM_COMPACT=deepseek and BLOODMEM_DEEPSEEK_API_KEY, then run: $me compact",
         .Misconfigured(why) => return "Off: $why\nUntil then the agent writes the summaries for $store. $due.",
         .On(_) => "On: DeepSeek writes the summaries for $store.",
     }
