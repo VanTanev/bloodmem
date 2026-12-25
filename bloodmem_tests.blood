@@ -475,7 +475,7 @@ test "ranking weighs rare identifiers, prefers newer memories, and floors hybrid
         ScoredHit { id: 1, score: 0.7 },
         ScoredHit { id: 5, score: 0.7 },
         ScoredHit { id: 0, score: 1.6 },
-        ScoredHit { id: 9, score: 0.8 },
+        ScoredHit { id: 9, score: 0.96 },
     ]
     hits.sort_by { a, b => hit_order(a, b) }
     assert([h.id for h in hits] == [0, 9, 5, 1])
