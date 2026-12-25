@@ -321,8 +321,8 @@ pub fn wake_text(
     }
     let use_files = cover_use_files || (agy && req.bytes is .None && body_bytes > AGY_STDOUT_CHARS)
     let needed = cover_needed
-    let search_cap_chars = cover_cap_chars
-    let search_cap_lines = cover_cap_lines
+    let search_cap_chars = if use_files { AGY_FILE_CHARS } else { cover_cap_chars }
+    let search_cap_lines = if use_files { AGY_FILE_LINES } else { cover_cap_lines }
     if output_cap is .Some(cap) {
         let around = frame.widest(if pending > 0 { short_nap.len() + 1 } else { 0 })
         needed = std.num.max(cover_needed, around + longest)
@@ -339,8 +339,11 @@ pub fn wake_text(
     } else {
         paginate(body.search.view_of(), search_cap_chars, search_cap_lines)
     }
+    let carried_search = if req.plan is .Some(want) { want[8..16].clone() } else { "00000000" }
     let search_digest = if body.search_error is .None && !search_parts.is_empty() {
         plan_digest(search_parts.view_of())[0..8].clone()
+    } else if body.search_error is .Some(_) && carried_search != "00000000" {
+        carried_search
     } else {
         "00000000"
     }

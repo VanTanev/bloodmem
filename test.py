@@ -1703,9 +1703,10 @@ check(r.returncode == 1 and not r.stdout and "--plan" in r.stderr, "missing --pl
 other_parts = read_pages("wake", "--bytes", "2200", store=dw)
 check(len(other_parts) >= 1 and run(*second, store=dw).stdout == parts[1], "concurrent wake clobbered earlier plan")
 
-# Search failure after part 1 must still deliver cover continuation with warning
+# Search failure after part 1 must still deliver cover continuation AND preserve original search digest
 focus_parts = read_pages("wake", "--for", "it's the week", "--bytes", "1500", store=dw)
 focus_p2 = printed_args(next_command(focus_parts[0]))
+orig_plan = focus_p2[focus_p2.index("--plan") + 1]
 with open(os.path.join(dw, "LOG.txt"), "r+b") as f:
     f.seek(3 * LOG_REC + 40)
     saved_bytes = f.read(2)
@@ -1713,6 +1714,25 @@ with open(os.path.join(dw, "LOG.txt"), "r+b") as f:
     f.write(b"\xff\xfe")
 r = run(*focus_p2, store=dw)
 check(r.returncode == 0 and mem_rows(r.stdout) and "failed" in r.stderr, "search failure after part 1 blocked cover continuation: " + r.stdout + r.stderr)
+if "Not awake yet. Run: " in r.stdout:
+    focus_p3 = printed_args(next_command(r.stdout))
+    check(focus_p3[focus_p3.index("--plan") + 1] == orig_plan, "transient search failure wiped carried search digest: %r vs %r" % (focus_p3, orig_plan))
+    with open(os.path.join(dw, "LOG.txt"), "r+b") as f:
+        f.seek(3 * LOG_REC + 40)
+        f.write(saved_bytes)
+        f.seek(5 * LOG_REC)
+        saved_row5 = f.read(LOG_REC)
+        f.seek(5 * LOG_REC)
+        f.write(pad_rec("#5 2026-01-01 changed search target week week week", LOG_REC))
+    shutil.rmtree(os.path.join(dw, ".search"), ignore_errors=True)
+    r3 = run(*focus_p3, store=dw)
+    check(r3.returncode == 1 and "no longer lines up" in r3.stderr, "changed search after transient failure was not rejected: " + r3.stdout + r3.stderr)
+    with open(os.path.join(dw, "LOG.txt"), "r+b") as f:
+        f.seek(5 * LOG_REC)
+        f.write(saved_row5)
+        f.seek(3 * LOG_REC + 40)
+        f.write(b"\xff\xfe")
+    shutil.rmtree(os.path.join(dw, ".search"), ignore_errors=True)
 r = run("wake", "--for", "week", store=dw)
 check(r.returncode == 0 and "You are awake." in r.stdout and "is unavailable" in r.stdout
       and "failed" in r.stderr and "recall --search week" in r.stderr, "failed focused search: " + r.stdout[-300:] + r.stderr)
