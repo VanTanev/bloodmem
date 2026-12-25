@@ -16,8 +16,9 @@ pub shareable extern service SqliteNative {
     /// Opens or creates SQLite DB at UTF-8 `path`, sets 2s busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
     fn open(path: [u8], mut out_db: u64) -> i32 = "bm_sqlite_open";
     /// Opens a private writable view of the existing DB at UTF-8 `path`: writes stay in memory and are lost on
-    /// close, and the file is never changed. Holds the file's SHARED lock until close. Fails on a locked file
-    /// and on a hot journal. Sets a 100ms busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
+    /// close, and the file is never changed. Holds the file's SHARED lock until close. Opens beside SHARED
+    /// and RESERVED locks; fails beside PENDING and EXCLUSIVE, on a hot journal, and on a WAL database.
+    /// Sets a 100ms busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
     fn open_overlay(path: [u8], mut out_db: u64) -> i32 = "bm_sqlite_open_overlay";
     /// Replaces the busy timeout of `db` with `ms`; returns SQLite rc.
     fn set_busy_timeout(db: u64, ms: i32) -> i32 = "bm_sqlite_set_busy_timeout";
@@ -362,8 +363,8 @@ priv fn parse_meta_n(s: Option<str>) -> u64 fails { SqliteError } {
     }
 }
 
-/// Returns whether the index holds at least one record and exactly the first records of the log, so
-/// that `sync` adds the missing tail and does not rebuild.
+/// Returns whether the index is non-empty, not longer than the log, and has the digest of the log
+/// record at its last indexed position. `sync` then adds the missing tail and does not rebuild.
 pub fn SearchIndex.is_log_prefix(idx: SearchIndex) -> bool needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
     let have = parse_meta_n(idx.meta("n")?)?
     if have == 0 || have > log_len(idx.dir)? {

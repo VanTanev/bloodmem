@@ -5,10 +5,8 @@ pub const QUERY_PROMPT: str = "Represent this sentence for searching relevant pa
 pub const EMBED_BATCH: u64 = 4
 pub const EMBED_BUDGET_NS: u64 = 2000000000
 pub const RECALL_HITS: u64 = 20
-/// Wait for another process's lock before a search leaves the sync to a later one.
 priv const SYNC_WAIT_MS: i32 = 100
-/// Total wait when only that process's work can spare this search a full rebuild.
-priv const LOCK_WAIT_MS: i32 = 2000
+priv const LOCK_WAIT_TOTAL_MS: i32 = 2000
 
 @derive(Copy, std.Eq, std.Show)
 pub enum SearchEngine {
@@ -170,10 +168,7 @@ priv fn embed_backlog(
     }
 }
 
-/// Embeds the missing vectors of an index that is lost after this search, if one batch is enough.
-/// Returns false when more are missing: a note without a vector ranks below the notes that have
-/// one, and the missing notes are the newest, so keywords alone find them better.
-priv fn complete_vectors(idx: SearchIndex, enc: BertEncoder) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+priv fn try_complete_vectors(idx: SearchIndex, enc: BertEncoder) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
     idx.ensure_model_tag(enc.tag)?
     if idx.missing_vec_ids(BERT_DIMS)?.len() > EMBED_BATCH {
         return false
@@ -277,13 +272,13 @@ priv fn run_search_on_index(
     if total > 0 {
         if load_encoder() is .Some(enc) {
             let dense_ok = try {
-                let usable = true
+                let vectors_ok = true
                 if !idx.persistent {
-                    usable = complete_vectors(idx, enc)?
+                    vectors_ok = try_complete_vectors(idx, enc)?
                 } else if backfill {
                     embed_backlog(idx, enc, EMBED_BUDGET_NS)?
                 }
-                usable && dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
+                vectors_ok && dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
             } catch {
                 AppError { .. } => false,
                 SqliteError { code, message } => {
@@ -328,9 +323,13 @@ priv fn run_search_on_index(
     }
 }
 
-/// Syncs the cache on disk. Fails `SQLITE_BUSY` after `SYNC_WAIT_MS` when another process holds the
-/// lock and the index only lacks the log's tail: an overlay adds that faster than a long wait.
-priv fn sync_or_yield(idx: SearchIndex) needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+@derive(Copy)
+priv enum SyncOutcome {
+    Synced,
+    LockedMissingTail,
+}
+
+priv fn sync_or_yield(idx: SearchIndex) -> SyncOutcome needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
     idx.set_busy_timeout(SYNC_WAIT_MS)
     let locked = try {
         let _ = idx.sync()?
@@ -344,13 +343,14 @@ priv fn sync_or_yield(idx: SearchIndex) needs { std.sys.Env, std.sys.Fs, SqliteN
         }
         AppError { message } => fail AppError { message: message },
     }
-    idx.set_busy_timeout(LOCK_WAIT_MS - SYNC_WAIT_MS)
+    idx.set_busy_timeout(LOCK_WAIT_TOTAL_MS - SYNC_WAIT_MS)
     if locked {
         if idx.is_log_prefix()? {
-            fail SqliteError { code: SQLITE_BUSY, message: "search index is locked by another process" }
+            return .LockedMissingTail
         }
         let _ = idx.sync()?
     }
+    .Synced
 }
 
 /// Searches `[0, total)` for the best-matching memories, excluding `skip`.
@@ -369,8 +369,10 @@ pub fn search_memories(
     let persistent_res: Option<SearchResult> = try {
         let idx = SearchIndex.open(d, false)?
         defer { SearchIndex.close(move idx) }
-        sync_or_yield(idx)?
-        .Some(run_search_on_index(idx, query, total, limit, skip, backfill)?)
+        match sync_or_yield(idx)? {
+            .Synced => .Some(run_search_on_index(idx, query, total, limit, skip, backfill)?),
+            .LockedMissingTail => .None,
+        }
     } catch {
         SqliteError { code, .. } => {
             if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {

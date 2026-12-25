@@ -1047,7 +1047,6 @@ if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
         os.chmod(os.path.dirname(db_), 0o755)
         os.chmod(db_, 0o644)
 
-    # A stale index that this process cannot write: its valid part is used, a damaged one is not.
     base_db = open(db_, "rb").read()
     idx_dir = os.path.dirname(db_)
     with sqlite3.connect(db_) as c_:
@@ -1089,7 +1088,6 @@ os.kill(os.getpid(), 9)
     with open(db_, "wb") as f:
         f.write(base_db)
 
-# another process holds the index: a search gives up on writing it long before the 2 s lock limit
 db_ = os.path.join(ds, ".search", "index.sqlite")
 run("recall", "other life 5", store=ds)
 run("note", "a memory the locked index lacks", store=ds)
@@ -1142,8 +1140,6 @@ if MODELS_ENV:
     n_vec = sqlite3.connect(os.path.join(dh, ".search", "index.sqlite")).execute(
         "SELECT count(*) FROM vec").fetchone()[0]
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))
-    # a locked index that lacks one batch of vectors answers like an unlocked one; with more
-    # missing, keywords alone rank the newest memories better
     question = "which memory names a background task without its package manager"
     for extra, engine in ((4, "hybrid"), (1, "keyword")):
         for k in range(extra):
@@ -1157,7 +1153,6 @@ if MODELS_ENV:
               "locked index with %d more memories: %s" % (extra, locked.stdout + locked.stderr))
         if engine == "hybrid":
             hybrid_locked = locked.stdout
-    # both runs above left the index alone, so drop the fifth memory to compare
     with open(os.path.join(dh, "LOG.txt"), "r+b") as f:
         f.truncate(os.path.getsize(f.name) - 320)
     r = run("recall", question, store=dh, models=MODELS_ENV)

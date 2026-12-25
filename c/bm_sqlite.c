@@ -260,30 +260,29 @@ int32_t bm_sqlite_set_busy_timeout(uint64_t db_raw, int32_t ms) {
 }
 
 /*
- * The "bm-overlay" VFS: a writable database over a file that never changes.
- *
- * Unwritten pages come from the file, written pages live in memory until close. The file is
- * opened read-only, so this works on a read-only store and beside a writer that holds RESERVED.
- * The file's SHARED lock, once taken, is kept until close: no other process can change the pages
- * below the overlay. The connection must use journal_mode=MEMORY, because xOpen refuses journal
- * files. That refusal also makes a hot journal (a writer died mid-commit, so the file may be torn)
- * fail the first read with SQLITE_CANTOPEN.
+ * The connection must use journal_mode=MEMORY, because xOpen refuses journal files. That refusal
+ * also makes a hot journal (a writer died mid-commit, so the file may be torn) fail the first read
+ * with SQLITE_CANTOPEN.
  */
 typedef struct {
     sqlite3_file base;
-    sqlite3_file *file; /* the real file, stored right after this struct */
-    uint8_t **pages;    /* written pages by page index; NULL: read the file */
+    sqlite3_file *file;
+    uint8_t **written_pages;
     sqlite3_int64 page_slots;
-    sqlite3_int64 end; /* end of the last written page */
-    int page_size;     /* 0 until the first write */
+    sqlite3_int64 written_end;
+    int page_size;
 } bm_overlay;
+
+static sqlite3_file *bm_file_after_overlay(bm_overlay *o) {
+    return (sqlite3_file *)(o + 1);
+}
 
 static int bm_overlay_close(sqlite3_file *f) {
     bm_overlay *o = (bm_overlay *)f;
     for (sqlite3_int64 i = 0; i < o->page_slots; i++) {
-        sqlite3_free(o->pages[i]);
+        sqlite3_free(o->written_pages[i]);
     }
-    sqlite3_free(o->pages);
+    sqlite3_free(o->written_pages);
     return o->file->pMethods->xClose(o->file);
 }
 
@@ -296,8 +295,8 @@ static int bm_overlay_read(sqlite3_file *f, void *dst, int len, sqlite3_int64 at
         if (offset + len > o->page_size) {
             return SQLITE_IOERR_READ;
         }
-        if (page < o->page_slots && o->pages[page]) {
-            memcpy(dst, o->pages[page] + offset, (size_t)len);
+        if (page < o->page_slots && o->written_pages[page]) {
+            memcpy(dst, o->written_pages[page] + offset, (size_t)len);
             return SQLITE_OK;
         }
     }
@@ -315,29 +314,28 @@ static int bm_overlay_write(sqlite3_file *f, const void *src, int len, sqlite3_i
     sqlite3_int64 page = at / len;
     if (page >= o->page_slots) {
         sqlite3_int64 slots = page + page / 2 + 64;
-        uint8_t **grown = sqlite3_realloc64(o->pages, (sqlite3_uint64)slots * sizeof(*grown));
+        uint8_t **grown = sqlite3_realloc64(o->written_pages, (sqlite3_uint64)slots * sizeof(*grown));
         if (!grown) {
             return SQLITE_IOERR_NOMEM;
         }
         memset(grown + o->page_slots, 0, (size_t)(slots - o->page_slots) * sizeof(*grown));
-        o->pages = grown;
+        o->written_pages = grown;
         o->page_slots = slots;
     }
-    if (!o->pages[page]) {
-        o->pages[page] = sqlite3_malloc(len);
-        if (!o->pages[page]) {
+    if (!o->written_pages[page]) {
+        o->written_pages[page] = sqlite3_malloc(len);
+        if (!o->written_pages[page]) {
             return SQLITE_IOERR_NOMEM;
         }
     }
-    memcpy(o->pages[page], src, (size_t)len);
-    if (at + len > o->end) {
-        o->end = at + len;
+    memcpy(o->written_pages[page], src, (size_t)len);
+    if (at + len > o->written_end) {
+        o->written_end = at + len;
     }
     return SQLITE_OK;
 }
 
-/* Only a vacuum or a journal playback shrinks a database; the overlay runs neither. */
-static int bm_overlay_truncate(sqlite3_file *f, sqlite3_int64 size) {
+static int bm_overlay_truncate_unsupported(sqlite3_file *f, sqlite3_int64 size) {
     (void)f;
     (void)size;
     return SQLITE_IOERR_TRUNCATE;
@@ -352,19 +350,18 @@ static int bm_overlay_sync(sqlite3_file *f, int flags) {
 static int bm_overlay_file_size(sqlite3_file *f, sqlite3_int64 *size) {
     bm_overlay *o = (bm_overlay *)f;
     int rc = o->file->pMethods->xFileSize(o->file, size);
-    if (rc == SQLITE_OK && o->end > *size) {
-        *size = o->end;
+    if (rc == SQLITE_OK && o->written_end > *size) {
+        *size = o->written_end;
     }
     return rc;
 }
 
-/* Locks above SHARED guard writes to the file, and there are none. */
-static int bm_overlay_lock(sqlite3_file *f, int level) {
+static int bm_overlay_take_only_shared_lock(sqlite3_file *f, int level) {
     bm_overlay *o = (bm_overlay *)f;
     return level == SQLITE_LOCK_SHARED ? o->file->pMethods->xLock(o->file, level) : SQLITE_OK;
 }
 
-static int bm_overlay_unlock(sqlite3_file *f, int level) {
+static int bm_overlay_keep_shared_lock(sqlite3_file *f, int level) {
     (void)f;
     (void)level;
     return SQLITE_OK;
@@ -393,15 +390,15 @@ static int bm_overlay_device(sqlite3_file *f) {
 }
 
 static const sqlite3_io_methods bm_overlay_methods = {
-    .iVersion = 1, /* no shared memory, so SQLite refuses a WAL database */
+    .iVersion = 1,
     .xClose = bm_overlay_close,
     .xRead = bm_overlay_read,
     .xWrite = bm_overlay_write,
-    .xTruncate = bm_overlay_truncate,
+    .xTruncate = bm_overlay_truncate_unsupported,
     .xSync = bm_overlay_sync,
     .xFileSize = bm_overlay_file_size,
-    .xLock = bm_overlay_lock,
-    .xUnlock = bm_overlay_unlock,
+    .xLock = bm_overlay_take_only_shared_lock,
+    .xUnlock = bm_overlay_keep_shared_lock,
     .xCheckReservedLock = bm_overlay_check_reserved,
     .xFileControl = bm_overlay_file_control,
     .xSectorSize = bm_overlay_sector_size,
@@ -423,7 +420,7 @@ static int bm_vfs_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *f, int 
     if (!(flags & SQLITE_OPEN_MAIN_DB)) {
         return SQLITE_CANTOPEN;
     }
-    o->file = (sqlite3_file *)(o + 1);
+    o->file = bm_file_after_overlay(o);
     int rc = real->xOpen(real, name, o->file, SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB, NULL);
     if (rc == SQLITE_OK) {
         o->base.pMethods = &bm_overlay_methods;

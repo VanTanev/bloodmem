@@ -417,26 +417,22 @@ test "a locked index is searched through an overlay that adds the tail and leave
             let holder = SearchIndex.open(d, false)?
             defer { SearchIndex.close(move holder) }
             assert(holder.sync()? == 40)
-            // Text that only the file has: a hit on it proves that the search did not rebuild from the log.
             holder.db.exec("UPDATE fts SET text='sentinel' WHERE rowid=7")?
             holder.db.exec("INSERT INTO vec VALUES (3, zeroblob(384))")?
             holder.set_meta("model", "tag-a")?
             let _ = log_append(d, test_entries(2, "zebra").view_of())?
             let before = std.sys.Fs.read(db_path)?
 
-            // RESERVED: another process is about to write.
             holder.db.exec("BEGIN IMMEDIATE")?
             assert(first_hit(d, "sentinel", 42)? == .Some(7))
             assert(first_hit(d, "zebra note 1", 42)? == .Some(41))
             holder.db.exec("ROLLBACK")?
 
-            // SHARED: another process reads, which blocks the commit but not the overlay.
             holder.db.exec("BEGIN DEFERRED")?
             assert(holder.meta("n")? == .Some("40"))
             assert(first_hit(d, "sentinel", 42)? == .Some(7))
             holder.db.exec("ROLLBACK")?
 
-            // The overlay's own writes read back, and end with it.
             {
                 let over = SearchIndex.open_overlay(d)?
                 defer { SearchIndex.close(move over) }
@@ -452,7 +448,6 @@ test "a locked index is searched through an overlay that adds the tail and leave
             assert(std.sys.Fs.read(db_path)? == before)
         }
 
-        // Without the lock, the next search syncs the file itself.
         assert(first_hit(d, "zebra note 1", 42)? == .Some(41))
         let idx = SearchIndex.open(d, false)?
         defer { SearchIndex.close(move idx) }
@@ -519,7 +514,6 @@ test "an overlay refuses a file whose writer died in the middle of a commit" {
         assert(!opened)
         assert(std.sys.Fs.read(dead_db)? == torn && std.sys.Fs.exists("$dead_db-journal")?)
 
-        // A process that may write rolls the journal back and uses the index.
         assert(first_hit(dead, "apple note 1", 3)? == .Some(1))
         assert(!std.sys.Fs.exists("$dead_db-journal")?)
     }
