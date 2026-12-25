@@ -555,7 +555,8 @@ pub fn run_compact(d: str, me: str, config: Config, c: Compactor, run: CompactRu
     }
     let lock = worker_lock_path(d)
     let mode = std.os.FlockMode.ExclusiveNonBlocking
-    // This check follows the release of the lock, so a note that found the lock taken is never missed.
+    // This check follows the release of the lock, so a successful run never misses a note that found it taken.
+    // After a failure, the next note or wake tries again.
     while pending_count(d, log_len(d)?)? > 0 {
         let failure = std.sys.Fs.with_lock(lock, mode) { drain_and_record(d, me, config, c, run) } catch {
             std.sys.IoError { kind, path } => {

@@ -2204,6 +2204,10 @@ def compact_refused(code, why):
     small = lab.run("wake", "--bytes", "1500")
     check(small.returncode == 0 and len(small.stdout.encode()) <= 1500, "%s: the notice broke --bytes" % code)
     lab.server.mode = "ok"
+    # The worker of the last wake can still hold the lock and end with the old refusal.
+    end = time.time() + 20
+    while "Working" in lab.run("compact", "--status").stdout and time.time() < end:
+        time.sleep(0.02)
     n = lab.note()
     check(n.stdout == "Saved as #2.\n" and lab.settle() and not lab.wrong(), "%s: the next note did not recover" % code)
     check("stopped" not in lab.run("wake").stdout, "%s: the notice stayed after recovery" % code)
