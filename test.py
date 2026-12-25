@@ -1093,6 +1093,8 @@ if MODELS_ENV:
     check(rp.returncode == 0 and 0 < p_vec < 500 and "hybrid search" in rp.stdout
           and "#0 " in rp.stdout and "The 20 best matches" in rp.stdout,
           "partial hybrid backfill (vecs=%d) applied floor prematurely:\n%s%s" % (p_vec, rp.stdout, rp.stderr))
+    check([l.split(" ")[0] for l in rp.stdout.splitlines()[:2]] == ["#0", "#1"],
+          "recent filler outranked keyword matches without a vector (vecs=%d):\n%s" % (p_vec, rp.stdout))
     shutil.rmtree(dp)
 
     # Substring preservation under hybrid search: "graph" matches GraphQL and must not rewrite to "grape"
