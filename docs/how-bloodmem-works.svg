@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="512" viewBox="0 0 920 512" role="img" aria-label="A scaled-down example with 16 memories and a 5-line wake cover. A wake prints three summaries that stand in for the 14 oldest memories, then the 2 newest memories in full. A search adds memories 2 and 5 in full." font-family="Arial, Liberation Sans, Helvetica, sans-serif">
+<rect x="0" y="0" width="920" height="512" rx="14" fill="#e2e8f0"/>
+<rect x="1" y="1" width="918" height="510" rx="13" fill="#ffffff"/>
+<text x="24" y="38" font-size="22" fill="#0f172a" font-weight="700">How BloodMem works</text>
+<text x="24" y="62" font-size="15" fill="#475569">A scaled-down example (16 memories, 5-line cover). A real wake prints 160 lines by default, whatever the log size.</text>
+<rect x="16" y="80" width="588" height="416" rx="10" fill="#e2e8f0"/>
+<rect x="17" y="81" width="586" height="414" rx="9" fill="#f8fafc"/>
+<text x="32" y="108" font-size="14" fill="#0f172a" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">TREE/</text>
+<text x="150" y="108" font-size="14" fill="#475569">one-line summaries that the agent writes</text>
+<text x="32" y="143" font-size="14" fill="#475569">summary of 8</text>
+<rect x="150" y="124" width="206" height="28" rx="4" fill="#057960"/>
+<text x="253" y="142.5" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle">#0-7</text>
+<rect x="358" y="124" width="206" height="28" rx="4" fill="#dbe3ec"/>
+<text x="32" y="177" font-size="14" fill="#475569">summary of 4</text>
+<rect x="150" y="158" width="102" height="28" rx="4" fill="#dbe3ec"/>
+<rect x="254" y="158" width="102" height="28" rx="4" fill="#dbe3ec"/>
+<rect x="358" y="158" width="102" height="28" rx="4" fill="#057960"/>
+<text x="409" y="176.5" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle">#8-11</text>
+<rect x="462" y="158" width="102" height="28" rx="4" fill="#dbe3ec"/>
+<text x="32" y="211" font-size="14" fill="#475569">summary of 2</text>
+<rect x="150" y="192" width="50" height="28" rx="4" fill="#dbe3ec"/>
+<rect x="202" y="192" width="50" height="28" rx="4" fill="#dbe3ec"/>
+<rect x="254" y="192" width="50" height="28" rx="4" fill="#dbe3ec"/>
+<rect x="306" y="192" width="50" height="28" rx="4" fill="#dbe3ec"/>
+<rect x="358" y="192" width="50" height="28" rx="4" fill="#dbe3ec"/>
+<rect x="410" y="192" width="50" height="28" rx="4" fill="#dbe3ec"/>
+<rect x="462" y="192" width="50" height="28" rx="4" fill="#057960"/>
+<text x="487" y="210.5" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle">#12-13</text>
+<rect x="514" y="192" width="50" height="28" rx="4" fill="#dbe3ec"/>
+<text x="32" y="253" font-size="14" fill="#475569">one memory</text>
+<rect x="150" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="162" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">0</text>
+<rect x="176" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="188" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">1</text>
+<rect x="202" y="234" width="24" height="28" rx="4" fill="#b45309"/>
+<text x="214" y="252.5" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle">2</text>
+<rect x="228" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="240" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">3</text>
+<rect x="254" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="266" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">4</text>
+<rect x="280" y="234" width="24" height="28" rx="4" fill="#b45309"/>
+<text x="292" y="252.5" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle">5</text>
+<rect x="306" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="318" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">6</text>
+<rect x="332" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="344" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">7</text>
+<rect x="358" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="370" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">8</text>
+<rect x="384" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="396" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">9</text>
+<rect x="410" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="422" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">10</text>
+<rect x="436" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="448" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">11</text>
+<rect x="462" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="474" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">12</text>
+<rect x="488" y="234" width="24" height="28" rx="4" fill="#dbe3ec"/>
+<text x="500" y="252.5" font-size="12" fill="#475569" font-weight="700" text-anchor="middle">13</text>
+<rect x="514" y="234" width="24" height="28" rx="4" fill="#057960"/>
+<text x="526" y="252.5" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle">14</text>
+<rect x="540" y="234" width="24" height="28" rx="4" fill="#057960"/>
+<text x="552" y="252.5" font-size="12" fill="#ffffff" font-weight="700" text-anchor="middle">15</text>
+<rect x="566" y="234" width="24" height="28" rx="4" fill="#94a3b8"/>
+<rect x="567.5" y="235.5" width="21" height="25" rx="3" fill="#ffffff"/>
+<text x="578" y="253.5" font-size="16" fill="#64748b" font-weight="700" text-anchor="middle">+</text>
+<text x="150" y="280" font-size="13" fill="#475569">oldest</text>
+<text x="564" y="280" font-size="13" fill="#475569" text-anchor="end">newest</text>
+<text x="32" y="304" font-size="14" fill="#0f172a" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">LOG.txt</text>
+<text x="150" y="304" font-size="14" fill="#475569">every memory as one line, in the order written, never edited</text>
+<rect x="32" y="322" width="556" height="1" fill="#e2e8f0"/>
+<rect x="32" y="338" width="14" height="14" rx="3" fill="#94a3b8"/>
+<rect x="33.5" y="339.5" width="11" height="11" rx="2" fill="#ffffff"/>
+<text x="56" y="350" font-size="14" fill="#0f172a" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">bmem note</text>
+<text x="172" y="350" font-size="14.5" fill="#0f172a">appends one line to the log.</text>
+<text x="172" y="370" font-size="14.5" fill="#0f172a">No command edits or deletes a line.</text>
+<rect x="32" y="388" width="14" height="14" rx="3" fill="#057960"/>
+<text x="56" y="400" font-size="14" fill="#0f172a" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">bmem wake</text>
+<text x="172" y="400" font-size="14.5" fill="#0f172a">prints the green blocks, oldest first: summaries for old</text>
+<text x="172" y="420" font-size="14.5" fill="#0f172a">memories, then the newest memories in full.</text>
+<rect x="32" y="438" width="14" height="14" rx="3" fill="#b45309"/>
+<text x="56" y="450" font-size="14" fill="#0f172a" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">bmem recall</text>
+<text x="172" y="450" font-size="14.5" fill="#0f172a">searches every line of the log and prints the best matches</text>
+<text x="172" y="470" font-size="14.5" fill="#0f172a">in full, also the ones that a summary stands in for.</text>
+<rect x="616" y="80" width="288" height="416" rx="10" fill="#e2e8f0"/>
+<rect x="617" y="81" width="286" height="414" rx="9" fill="#f8fafc"/>
+<text x="632" y="108" font-size="17" fill="#0f172a" font-weight="700">What the agent reads</text>
+<rect x="632" y="122" width="256" height="30" rx="6" fill="#0f172a"/>
+<text x="644" y="142" font-size="13" fill="#ffffff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">$ bmem wake --for 'ci token' </text>
+<rect x="632" y="170" width="12" height="12" rx="3" fill="#057960"/>
+<text x="652" y="181" font-size="14" fill="#057960" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">#0-7</text>
+<text x="716" y="181" font-size="14" fill="#0f172a">summary of 8 memories</text>
+<rect x="632" y="196" width="12" height="12" rx="3" fill="#057960"/>
+<text x="652" y="207" font-size="14" fill="#057960" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">#8-11</text>
+<text x="716" y="207" font-size="14" fill="#0f172a">summary of 4 memories</text>
+<rect x="632" y="222" width="12" height="12" rx="3" fill="#057960"/>
+<text x="652" y="233" font-size="14" fill="#057960" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">#12-13</text>
+<text x="716" y="233" font-size="14" fill="#0f172a">summary of 2 memories</text>
+<rect x="632" y="248" width="12" height="12" rx="3" fill="#057960"/>
+<text x="652" y="259" font-size="14" fill="#057960" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">#14</text>
+<text x="716" y="259" font-size="14" fill="#0f172a">the memory in full</text>
+<rect x="632" y="274" width="12" height="12" rx="3" fill="#057960"/>
+<text x="652" y="285" font-size="14" fill="#057960" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">#15</text>
+<text x="716" y="285" font-size="14" fill="#0f172a">the memory in full</text>
+<text x="632" y="312" font-size="13.5" fill="#475569">Memories that match your task:</text>
+<rect x="632" y="326" width="12" height="12" rx="3" fill="#b45309"/>
+<text x="652" y="337" font-size="14" fill="#b45309" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">#2</text>
+<text x="716" y="337" font-size="14" fill="#0f172a">the memory in full</text>
+<rect x="632" y="352" width="12" height="12" rx="3" fill="#b45309"/>
+<text x="652" y="363" font-size="14" fill="#b45309" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">#5</text>
+<text x="716" y="363" font-size="14" fill="#0f172a">the memory in full</text>
+<rect x="632" y="380" width="256" height="1" fill="#e2e8f0"/>
+<text x="632" y="406" font-size="13.5" fill="#0f172a" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">bmem wake</text>
+<text x="632" y="426" font-size="14" fill="#475569">the green lines alone, 160 of them</text>
+<text x="632" y="456" font-size="13.5" fill="#0f172a" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace">bmem wake --for &lt;task&gt;</text>
+<text x="632" y="476" font-size="14" fill="#475569">70 green lines, up to 20 matches</text>
+</svg>
