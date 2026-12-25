@@ -521,3 +521,142 @@ test "an overlay refuses a file whose writer died in the middle of a commit" {
         assert(!std.sys.Fs.exists("$dead_db-journal")?)
     }
 }
+
+test "typo correction picks the closest frequent word and spares identifiers" {
+    assert(!is_one_edit_apart("pgbouncer", "pgbouncer"))
+    assert(is_one_edit_apart("pgbuoncer", "pgbouncer"))
+    assert(is_one_edit_apart("pgbouncr", "pgbouncer"))
+    assert(is_one_edit_apart("pgbouncers", "pgbouncer"))
+    assert(is_one_edit_apart("pgbounzer", "pgbouncer"))
+    assert(!is_one_edit_apart("kitten", "mitted"))
+    assert(!is_one_edit_apart("abcd", "abcdefg"))
+
+    assert(is_correctable("cloudflre"))
+    assert(!is_correctable("boat"))
+    assert(!is_correctable("their"))
+    assert(!is_correctable("page7"))
+    assert(!is_correctable("диска"))
+
+    let vocab: Map<str, u64> = Map.new()
+    count_vocab("Deploy deploy DEPLOY depot depot their their", mut vocab)
+    count_vocab("cloudflare cloudflare tunnel tunnels tunnels rarely dalton dalton", mut vocab)
+    count_vocab("where where where where wheel wheel", mut vocab)
+    count_vocab("betaa betaa alpha alpha", mut vocab)
+    assert(best_correction("depoy", vocab) == .Some("deploy"))
+    assert(best_correction("depoo", vocab) == .Some("depot"))
+    assert(best_correction("tunnelz", vocab) == .Some("tunnels"))
+    assert(best_correction("rarley", vocab) is .None)
+    assert(best_correction("dplyo", vocab) is .None)
+    assert(best_correction("daytona", vocab) is .None)
+    assert(best_correction("cloudflre", vocab) == .Some("cloudflare"))
+    assert(best_correction("loudflare", vocab) == .Some("cloudflare"))
+    assert(best_correction("xeploy", vocab) is .None)
+    assert(best_correction("eploy", vocab) is .None)
+    assert(best_correction("wheer", vocab) == .Some("wheel"))
+    assert(best_correction("alpba", vocab) == .Some("alpha"))
+
+    let ties: Map<str, u64> = Map.new()
+    count_vocab("brake brake brave brave", mut ties)
+    assert(best_correction("brale", ties) == .Some("brake"))
+
+    let fixes: Map<str, str> = Map.new()
+    fixes.insert("depoy", "deploy")
+    fixes.insert("reacx", "reach")
+    assert(replace_words("Depoy, redepoy (DEPOY) depoy/run.sh acme/reacx.py naïve", fixes) == "deploy, redepoy (DEPOY) depoy/run.sh acme/reacx.py naïve")
+
+    let ident_terms = search_terms("where is acme/reacx.py")
+    assert(ident_terms.correctable_words().is_empty())
+    let ident_fixed = ident_terms.corrected(fixes)
+    assert(ident_fixed.cleaned == "where is acme/reacx.py")
+    assert(ident_fixed.idents == ["acme/reacx.py"])
+
+    let mixed_terms = search_terms("cloudflre acme/reacx.py")
+    assert(mixed_terms.correctable_words() == ["cloudflre"])
+    let mixed_fixes: Map<str, str> = Map.new()
+    mixed_fixes.insert("cloudflre", "cloudflare")
+    let mixed_fixed = mixed_terms.corrected(mixed_fixes)
+    assert(mixed_fixed.cleaned == "cloudflare acme/reacx.py")
+    assert(mixed_fixed.idents == ["acme/reacx.py"])
+
+    let many_idents = search_terms("x-0 x-1 x-2 x-3 x-4 x-5 x-6 x-7 x-8 x-9 x-10 x-11 x-12 x-13 x-14 x-15 acme/depoy.py")
+    assert(many_idents.correctable_words().is_empty())
+    let many_fixed = many_idents.corrected(fixes)
+    assert(many_fixed.cleaned.ends_with("acme/depoy.py"))
+    assert(many_fixed.words.contains("depoy") && !many_fixed.words.contains("deploy"))
+
+    let many_urls = search_terms("x-0 x-1 x-2 x-3 x-4 x-5 x-6 x-7 x-8 x-9 x-10 x-11 x-12 x-13 x-14 x-15 https://example.com/acme/depoy.py")
+    assert(many_urls.correctable_words().is_empty())
+    let many_url_fixed = many_urls.corrected(fixes)
+    assert(many_url_fixed.words.contains("depoy") && !many_url_fixed.words.contains("deploy"))
+    assert(!many_url_fixed.cleaned.contains("deploy"))
+}
+
+test "ranking weighs rare identifiers, prefers newer memories, and floors hybrid scores" {
+    assert(ident_bonus(1) >= ident_bonus(7))
+    assert(ident_bonus(7) > ident_bonus(30))
+    assert(ident_bonus(30) > ident_bonus(1000))
+
+    assert(recency_bonus(0, 100) == 0.0)
+    assert(recency_bonus(0, 0) == 0.0)
+    assert(recency_bonus(99, 100) > recency_bonus(50, 100))
+    assert(recency_bonus(50, 100) > recency_bonus(1, 100))
+
+    let hits: Vec<ScoredHit> = [
+        ScoredHit { id: 1, score: 0.7 },
+        ScoredHit { id: 5, score: 0.7 },
+        ScoredHit { id: 0, score: 1.6 },
+        ScoredHit { id: 9, score: 0.8 },
+    ]
+    hits.sort_by { a, b => hit_order(a, b) }
+    assert([h.id for h in hits] == [0, 9, 5, 1])
+    assert(count_above_hybrid_floor(hits.view_of()) == 2)
+    assert(count_above_hybrid_floor([ScoredHit { id: 3, score: 0.8 }, ScoredHit { id: 2, score: 0.5 }, ScoredHit { id: 1, score: 0.49 }]) == 2)
+    assert(count_above_hybrid_floor([ScoredHit { id: 3, score: 0.49 }, ScoredHit { id: 2, score: 0.48 }]) == 1)
+    assert(count_above_hybrid_floor([]) == 0)
+}
+
+test "search corrects a mistyped word, preserves substring matches, keeps keyword hits unfloored, and breaks ties newest first" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-typo-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let entries: Vec<PendingEntry> = [
+            PendingEntry { date: "2026-12-24", text: "pgbouncer runs in transaction mode" },
+            PendingEntry { date: "2026-12-24", text: "the harbor crane needs grease" },
+            PendingEntry { date: "2026-12-24", text: "GraphQL rollout schema runs on port 4000" },
+            PendingEntry { date: "2026-12-24", text: "green grape jam on toast" },
+            PendingEntry { date: "2026-12-24", text: "purple grape soda in fridge" },
+            PendingEntry { date: "2026-12-24", text: "the harbor crane needs grease" },
+            PendingEntry { date: "2026-12-24", text: "pgbouncer runs in transaction mode" },
+        ]
+        let _ = log_append(d, entries.view_of())?
+        {
+            let idx = SearchIndex.open(d, false)?
+            defer { SearchIndex.close(move idx) }
+            let _ = idx.sync()?
+            assert(idx.has_keyword("pgbouncer", 7)?)
+            assert(!idx.has_keyword("pgbuoncer", 7)?)
+            assert(!idx.has_keyword("", 7)?)
+            assert(!idx.has_keyword("pgbouncer", 0)?)
+            assert(idx.has_keyword("cranes", 7)?)
+            assert(!idx.has_keyword("crane", 1)?)
+        }
+        let typo = search_memories(d, "pgbuoncer", 7, 5, Set.new(), false)?
+        assert(typo.engine == SearchEngine.Keyword)
+        assert([h.id for h in typo.hits] == [6, 0])
+        assert(typo.literal_count == 0)
+        assert(search_memories(d, "pgbouncer", 7, 5, Set.new(), false)?.literal_count == 2)
+
+        let sub = search_memories(d, "graph", 7, 5, Set.new(), false)?
+        assert(sub.literal_count == 1)
+        assert(sub.hits.len() == 1 && sub.hits[0].id == 2)
+
+        let sub_multi = search_memories(d, "graph rollout", 7, 5, Set.new(), false)?
+        assert(sub_multi.hits.len() == 1 && sub_multi.hits[0].id == 2)
+
+        let weak = search_memories(d, "grease unrelated wording", 7, 5, Set.new(), false)?
+        assert(weak.hits.len() == 2 && weak.hits[0].id == 5 && weak.hits[1].id == 1)
+        assert(weak.hits[0].score < 0.5 && weak.hits[1].score < 0.5)
+    }
+}
