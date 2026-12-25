@@ -391,3 +391,136 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
         }
     }
 }
+
+priv fn test_entries(n: u64, word: str) -> Vec<PendingEntry> {
+    let out: Vec<PendingEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(PendingEntry { date: "2026-12-24", text: "$word note $i about indexing" })
+    }
+    out
+}
+
+priv fn first_hit(d: str, query: str, total: u64) -> Option<u64> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError, SqliteError } {
+    let res = search_memories(d, query, total, 5, Set.new(), false)?
+    if res.hits.is_empty() { .None } else { .Some(res.hits[0].id) }
+}
+
+test "a locked index is searched through an overlay that adds the tail and leaves the file alone" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let _ = log_append(d, test_entries(40, "apple").view_of())?
+        let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
+        {
+            let holder = SearchIndex.open(d, false)?
+            defer { SearchIndex.close(move holder) }
+            assert(holder.sync()? == 40)
+            // Text that only the file has: a hit on it proves that the search did not rebuild from the log.
+            holder.db.exec("UPDATE fts SET text='sentinel' WHERE rowid=7")?
+            holder.db.exec("INSERT INTO vec VALUES (3, zeroblob(384))")?
+            holder.set_meta("model", "tag-a")?
+            let _ = log_append(d, test_entries(2, "zebra").view_of())?
+            let before = std.sys.Fs.read(db_path)?
+
+            // RESERVED: another process is about to write.
+            holder.db.exec("BEGIN IMMEDIATE")?
+            assert(first_hit(d, "sentinel", 42)? == .Some(7))
+            assert(first_hit(d, "zebra note 1", 42)? == .Some(41))
+            holder.db.exec("ROLLBACK")?
+
+            // SHARED: another process reads, which blocks the commit but not the overlay.
+            holder.db.exec("BEGIN DEFERRED")?
+            assert(holder.meta("n")? == .Some("40"))
+            assert(first_hit(d, "sentinel", 42)? == .Some(7))
+            holder.db.exec("ROLLBACK")?
+
+            // The overlay's own writes read back, and end with it.
+            {
+                let over = SearchIndex.open_overlay(d)?
+                defer { SearchIndex.close(move over) }
+                assert(!over.persistent && over.is_log_prefix()?)
+                assert(over.sync()? == 42)
+                assert(over.meta("n")? == .Some("42"))
+                over.ensure_model_tag("tag-b")?
+                let st = over.db.prepare("SELECT count(*) FROM vec")?
+                defer { SqliteStmt.finalize(move st) }
+                assert(st.step() == SQLITE_ROW && st.col_i64(0) == 0)
+            }
+            assert(holder.meta("n")? == .Some("40") && holder.meta("model")? == .Some("tag-a"))
+            assert(std.sys.Fs.read(db_path)? == before)
+        }
+
+        // Without the lock, the next search syncs the file itself.
+        assert(first_hit(d, "zebra note 1", 42)? == .Some(41))
+        let idx = SearchIndex.open(d, false)?
+        defer { SearchIndex.close(move idx) }
+        assert(idx.meta("n")? == .Some("42"))
+    }
+}
+
+test "an index that is locked and belongs to another log is never searched" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let _ = log_append(d, test_entries(3, "apple").view_of())?
+        let holder = SearchIndex.open(d, false)?
+        defer { SearchIndex.close(move holder) }
+        assert(!holder.is_log_prefix()?)
+        assert(holder.sync()? == 3)
+        assert(holder.is_log_prefix()?)
+        std.sys.Fs.remove(log_path(d))?
+        let _ = log_append(d, test_entries(4, "zebra").view_of())?
+        assert(!holder.is_log_prefix()?)
+
+        holder.db.exec("BEGIN IMMEDIATE")?
+        assert(first_hit(d, "zebra note 2", 4)? == .Some(2))
+        assert(first_hit(d, "apple", 4)? is .None)
+        holder.db.exec("ROLLBACK")?
+        assert(holder.meta("n")? == .Some("3"))
+    }
+}
+
+test "an overlay refuses a file whose writer died in the middle of a commit" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let live = std.path.join(tmp.path(), "live")
+        let dead = std.path.join(tmp.path(), "dead")
+        for d in [live.clone(), dead.clone()] {
+            std.sys.Fs.make_dir_all(tree_dir(d))?
+            let _ = log_append(d, test_entries(3, "apple").view_of())?
+        }
+        let live_db = std.path.join(std.path.join(live, SEARCH_DIR), "index.sqlite")
+        let dead_db = std.path.join(std.path.join(dead, SEARCH_DIR), "index.sqlite")
+        std.sys.Fs.make_dir_all(std.path.join(dead, SEARCH_DIR))?
+        {
+            let writer = SearchIndex.open(live, false)?
+            defer { SearchIndex.close(move writer) }
+            assert(writer.sync()? == 3)
+            // A transaction larger than the page cache writes to the file before its commit. A copy
+            // of the file and its journal at that point is what a killed writer leaves behind.
+            writer.db.exec("PRAGMA cache_size=2; BEGIN IMMEDIATE; DELETE FROM fts; UPDATE meta SET v='2' WHERE k='n'")?
+            writer.db.exec("INSERT INTO meta VALUES ('bulk', randomblob(200000))")?
+            let _ = std.sys.Fs.copy_file(live_db, dead_db)?
+            let _ = std.sys.Fs.copy_file("$live_db-journal", "$dead_db-journal")?
+            writer.db.exec("ROLLBACK")?
+        }
+        let torn = std.sys.Fs.read(dead_db)?
+        let opened = try {
+            SearchIndex.close(move SearchIndex.open_overlay(dead)?)
+            true
+        } catch {
+            SqliteError { .. } => false
+        }
+        assert(!opened)
+        assert(std.sys.Fs.read(dead_db)? == torn && std.sys.Fs.exists("$dead_db-journal")?)
+
+        // A process that may write rolls the journal back and uses the index.
+        assert(first_hit(dead, "apple note 1", 3)? == .Some(1))
+        assert(!std.sys.Fs.exists("$dead_db-journal")?)
+    }
+}

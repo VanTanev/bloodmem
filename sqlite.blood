@@ -1,6 +1,7 @@
 namespace bloodmem;
 
 pub const SQLITE_OK: i32 = 0
+pub const SQLITE_BUSY: i32 = 5
 pub const SQLITE_CORRUPT: i32 = 11
 pub const SQLITE_NOTADB: i32 = 26
 pub const SQLITE_ROW: i32 = 100
@@ -14,6 +15,12 @@ pub const SQLITE_NULL_TYPE: i32 = 5
 pub shareable extern service SqliteNative {
     /// Opens or creates SQLite DB at UTF-8 `path`, sets 2s busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
     fn open(path: [u8], mut out_db: u64) -> i32 = "bm_sqlite_open";
+    /// Opens a private writable view of the existing DB at UTF-8 `path`: writes stay in memory and are lost on
+    /// close, and the file is never changed. Holds the file's SHARED lock until close. Fails on a locked file
+    /// and on a hot journal. Sets a 100ms busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
+    fn open_overlay(path: [u8], mut out_db: u64) -> i32 = "bm_sqlite_open_overlay";
+    /// Replaces the busy timeout of `db` with `ms`; returns SQLite rc.
+    fn set_busy_timeout(db: u64, ms: i32) -> i32 = "bm_sqlite_set_busy_timeout";
     /// Closes `db` via `sqlite3_close_v2` (consumes handle); returns SQLite rc.
     fn close(db: u64) -> i32 = "bm_sqlite_close";
     /// Executes UTF-8 SQL statement(s) on `db` (borrows `sql` during call); returns SQLite rc.
@@ -272,6 +279,24 @@ pub fn SearchIndex.open(d: str, memory: bool) -> SearchIndex needs { std.sys.Fs,
     SearchIndex { dir: d.clone(), db: move mem_db, persistent: false }
 }
 
+/// Opens the cache file as a private view for a caller that cannot write it: `sync` works, but its
+/// changes stay in memory and end with the handle. Fails when the file is locked against readers or
+/// its last writer died in the middle of a commit. Check `is_log_prefix` before use.
+pub fn SearchIndex.open_overlay(d: str) -> SearchIndex needs { SqliteNative } fails { SqliteError } {
+    let path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
+    let raw: u64 = 0
+    let rc = SqliteNative.open_overlay(std.bytes.of_str(path).view_of(), mut raw)
+    if rc != SQLITE_OK || raw == 0 {
+        fail SqliteError { code: rc, message: "sqlite overlay open failed ($rc) for $path" }
+    }
+    SearchIndex { dir: d.clone(), db: SqliteDb { raw: raw }, persistent: false }
+}
+
+/// Sets how long later statements wait for another process's lock before they fail `SQLITE_BUSY`.
+pub fn SearchIndex.set_busy_timeout(idx: SearchIndex, ms: i32) needs { SqliteNative } {
+    let _ = SqliteNative.set_busy_timeout(idx.db.raw, ms)
+}
+
 pub fn SearchIndex.close(move idx: SearchIndex) needs { SqliteNative } {
     let SearchIndex { dir: _, db, persistent: _ } = move idx
     SqliteDb.close(move db)
@@ -335,6 +360,17 @@ priv fn parse_meta_n(s: Option<str>) -> u64 fails { SqliteError } {
         std.Malformed { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "corrupt meta.n in search index: $v" },
         std.Overflow { .. } => fail SqliteError { code: SQLITE_CORRUPT, message: "overflow meta.n in search index: $v" },
     }
+}
+
+/// Returns whether the index holds at least one record and exactly the first records of the log, so
+/// that `sync` adds the missing tail and does not rebuild.
+pub fn SearchIndex.is_log_prefix(idx: SearchIndex) -> bool needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+    let have = parse_meta_n(idx.meta("n")?)?
+    if have == 0 || have > log_len(idx.dir)? {
+        return false
+    }
+    let digest = idx.meta("digest")? ?? ""
+    digest == record_digest(idx.dir, have - 1)?
 }
 
 /// Syncs the SQLite FTS5 index incrementally with `LOG.txt`.

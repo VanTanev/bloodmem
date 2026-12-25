@@ -5,6 +5,10 @@ pub const QUERY_PROMPT: str = "Represent this sentence for searching relevant pa
 pub const EMBED_BATCH: u64 = 4
 pub const EMBED_BUDGET_NS: u64 = 2000000000
 pub const RECALL_HITS: u64 = 20
+/// Wait for another process's lock before a search leaves the sync to a later one.
+priv const SYNC_WAIT_MS: i32 = 100
+/// Total wait when only that process's work can spare this search a full rebuild.
+priv const LOCK_WAIT_MS: i32 = 2000
 
 @derive(Copy, std.Eq, std.Show)
 pub enum SearchEngine {
@@ -166,6 +170,18 @@ priv fn embed_backlog(
     }
 }
 
+/// Embeds the missing vectors of an index that is lost after this search, if one batch is enough.
+/// Returns false when more are missing: a note without a vector ranks below the notes that have
+/// one, and the missing notes are the newest, so keywords alone find them better.
+priv fn complete_vectors(idx: SearchIndex, enc: BertEncoder) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+    idx.ensure_model_tag(enc.tag)?
+    if idx.missing_vec_ids(BERT_DIMS)?.len() > EMBED_BATCH {
+        return false
+    }
+    embed_backlog(idx, enc, EMBED_BUDGET_NS)?
+    true
+}
+
 priv fn dense_scan(
     idx: SearchIndex,
     enc: BertEncoder,
@@ -224,12 +240,11 @@ priv fn run_search_on_index(
     limit: u64,
     skip: Set<u64>,
     backfill: bool,
-) -> SearchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError, SqliteError } {
+) -> SearchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { SqliteError } {
     let terms = search_terms(query)
     let phrase_parts = std.text.split_whitespace(std.text.lower(terms.cleaned))
     let phrase = std.text.join(phrase_parts, " ")
 
-    let _ = idx.sync()?
     let scores: Map<u64, f64> = Map.new()
     let bm25_weight = if terms.idents.len() > 0 { 0.6 } else { 0.25 }
     let kw_hits = idx.keywords(terms.words.view_of(), total)?
@@ -262,10 +277,13 @@ priv fn run_search_on_index(
     if total > 0 {
         if load_encoder() is .Some(enc) {
             let dense_ok = try {
-                if backfill && idx.persistent {
+                let usable = true
+                if !idx.persistent {
+                    usable = complete_vectors(idx, enc)?
+                } else if backfill {
                     embed_backlog(idx, enc, EMBED_BUDGET_NS)?
                 }
-                dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
+                usable && dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
             } catch {
                 AppError { .. } => false,
                 SqliteError { code, message } => {
@@ -310,8 +328,35 @@ priv fn run_search_on_index(
     }
 }
 
+/// Syncs the cache on disk. Fails `SQLITE_BUSY` after `SYNC_WAIT_MS` when another process holds the
+/// lock and the index only lacks the log's tail: an overlay adds that faster than a long wait.
+priv fn sync_or_yield(idx: SearchIndex) needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+    idx.set_busy_timeout(SYNC_WAIT_MS)
+    let locked = try {
+        let _ = idx.sync()?
+        false
+    } catch {
+        SqliteError { code, message } => {
+            if code != SQLITE_BUSY {
+                fail SqliteError { code: code, message: message }
+            }
+            true
+        }
+        AppError { message } => fail AppError { message: message },
+    }
+    idx.set_busy_timeout(LOCK_WAIT_MS - SYNC_WAIT_MS)
+    if locked {
+        if idx.is_log_prefix()? {
+            fail SqliteError { code: SQLITE_BUSY, message: "search index is locked by another process" }
+        }
+        let _ = idx.sync()?
+    }
+}
+
 /// Searches `[0, total)` for the best-matching memories, excluding `skip`.
-/// Falls back to an in-memory SQLite index if the persistent cache fails mid-search.
+///
+/// Uses the cache on disk, else (read-only or locked) an overlay that adds the missing tail in
+/// memory, else (corrupt, unreadable, or not this log's index) a full rebuild in memory.
 pub fn search_memories(
     d: str,
     query: str,
@@ -320,13 +365,16 @@ pub fn search_memories(
     skip: Set<u64>,
     backfill: bool,
 ) -> SearchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError, SqliteError } {
+    let corrupt = false
     let persistent_res: Option<SearchResult> = try {
         let idx = SearchIndex.open(d, false)?
         defer { SearchIndex.close(move idx) }
+        sync_or_yield(idx)?
         .Some(run_search_on_index(idx, query, total, limit, skip, backfill)?)
     } catch {
         SqliteError { code, .. } => {
             if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
+                corrupt = true
                 let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
                 let _ = try {
                     std.sys.Fs.remove(db_path)?
@@ -342,7 +390,26 @@ pub fn search_memories(
     if persistent_res is .Some(res) {
         return res
     }
+    if !corrupt {
+        let overlay_res: Option<SearchResult> = try {
+            let idx = SearchIndex.open_overlay(d)?
+            defer { SearchIndex.close(move idx) }
+            if idx.is_log_prefix()? {
+                let _ = idx.sync()?
+                .Some(run_search_on_index(idx, query, total, limit, skip, false)?)
+            } else {
+                .None
+            }
+        } catch {
+            SqliteError { .. } => .None,
+            AppError { message } => fail AppError { message: message },
+        }
+        if overlay_res is .Some(res) {
+            return res
+        }
+    }
     let mem_idx = SearchIndex.open(d, true)?
     defer { SearchIndex.close(move mem_idx) }
+    let _ = mem_idx.sync()?
     run_search_on_index(mem_idx, query, total, limit, skip, false)?
 }

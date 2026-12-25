@@ -18,6 +18,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 
 # memo speaks UTF-8 on every pipe; text=True pipes here must too. Windows
 # defaults them to the ANSI code page, so rerun in UTF-8 mode.
@@ -1046,6 +1047,70 @@ if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
         os.chmod(os.path.dirname(db_), 0o755)
         os.chmod(db_, 0o644)
 
+    # A stale index that this process cannot write: its valid part is used, a damaged one is not.
+    base_db = open(db_, "rb").read()
+    idx_dir = os.path.dirname(db_)
+    with sqlite3.connect(db_) as c_:
+        c_.execute("UPDATE fts SET text='sentinelword' WHERE rowid=3")
+    c_.close()
+    stale_db = open(db_, "rb").read()
+    killed = subprocess.Popen([sys.executable, "-c", """
+import os, sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("PRAGMA cache_size=2")
+c.execute("BEGIN IMMEDIATE")
+c.execute("DELETE FROM fts")
+c.execute("INSERT INTO meta VALUES ('bulk', randomblob(200000))")
+os.kill(os.getpid(), 9)
+""", db_])
+    killed.wait()
+    check(os.path.getsize(db_ + "-journal") > 0, "killed writer left no journal")
+    for what, query, want in (("hot journal", "read-only index lacks", "read-only index lacks"),
+                              ("stale", "sentinelword", "#3 "),
+                              ("damaged", "read-only index lacks", "read-only index lacks")):
+        if what == "stale":
+            os.unlink(db_ + "-journal")
+            with open(db_, "wb") as f:
+                f.write(stale_db)
+        elif what == "damaged":
+            with open(db_, "wb") as f:
+                f.write(stale_db[:8192] + b"\xff" * (len(stale_db) - 8192))
+        kept = open(db_, "rb").read()
+        os.chmod(db_, 0o444)
+        os.chmod(idx_dir, 0o555)
+        try:
+            r = run("recall", "--search", query, store=ds)
+            check(r.returncode == 0 and r.stdout and want in r.stdout.splitlines()[0],
+                  "read-only index, %s: %s" % (what, r.stdout + r.stderr))
+            check(open(db_, "rb").read() == kept, "read-only index changed: " + what)
+        finally:
+            os.chmod(idx_dir, 0o755)
+            os.chmod(db_, 0o644)
+    with open(db_, "wb") as f:
+        f.write(base_db)
+
+# another process holds the index: a search gives up on writing it long before the 2 s lock limit
+db_ = os.path.join(ds, ".search", "index.sqlite")
+run("recall", "other life 5", store=ds)
+run("note", "a memory the locked index lacks", store=ds)
+holder = sqlite3.connect(db_, isolation_level=None)
+for begin in ("BEGIN DEFERRED", "BEGIN IMMEDIATE"):
+    holder.execute(begin)
+    holder.execute("SELECT count(*) FROM meta").fetchone()
+    t0_ = time.monotonic()
+    r = run("recall", "locked index lacks", store=ds)
+    took = time.monotonic() - t0_
+    holder.execute("ROLLBACK")
+    check(r.returncode == 0 and "locked index lacks" in r.stdout.splitlines()[0],
+          "locked index hid a new memory: " + r.stdout + r.stderr)
+    check(took < 1.9, "search waited %.1f s for a locked index" % took)
+holder.execute("BEGIN EXCLUSIVE")
+r = run("recall", "locked index lacks", store=ds)
+holder.execute("ROLLBACK")
+holder.close()
+check(r.returncode == 0 and "locked index lacks" in r.stdout.splitlines()[0],
+      "unreadable index stopped the search: " + r.stdout + r.stderr)
+
 shutil.rmtree(os.path.join(ds, ".search"))
 procs = [subprocess.Popen(memo + ["recall", "other life 3"], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -1077,6 +1142,26 @@ if MODELS_ENV:
     n_vec = sqlite3.connect(os.path.join(dh, ".search", "index.sqlite")).execute(
         "SELECT count(*) FROM vec").fetchone()[0]
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))
+    # a locked index that lacks one batch of vectors answers like an unlocked one; with more
+    # missing, keywords alone rank the newest memories better
+    question = "which memory names a background task without its package manager"
+    for extra, engine in ((4, "hybrid"), (1, "keyword")):
+        for k in range(extra):
+            run("note", "one more memory %d of %d, not embedded yet" % (k, extra), store=dh)
+        holder = sqlite3.connect(os.path.join(dh, ".search", "index.sqlite"), isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        locked = run("recall", question, store=dh, models=MODELS_ENV)
+        holder.execute("ROLLBACK")
+        holder.close()
+        check(locked.returncode == 0 and engine + " search" in locked.stdout,
+              "locked index with %d more memories: %s" % (extra, locked.stdout + locked.stderr))
+        if engine == "hybrid":
+            hybrid_locked = locked.stdout
+    # both runs above left the index alone, so drop the fifth memory to compare
+    with open(os.path.join(dh, "LOG.txt"), "r+b") as f:
+        f.truncate(os.path.getsize(f.name) - 320)
+    r = run("recall", question, store=dh, models=MODELS_ENV)
+    check(r.stdout == hybrid_locked, "locked hybrid search differs:\n" + hybrid_locked + r.stdout)
     shutil.rmtree(dh)
 
 # URL parsing in search queries
