@@ -2195,7 +2195,7 @@ def compact_refused(code, why):
     lab.note()
     lab.note()
     r = lab.run("compact")
-    check(r.returncode == 1 and why in r.stderr and "1 summary due" in r.stderr and "bmem compact" in r.stderr, "%s: %s" % (code, r.stderr))
+    check(r.returncode == 1 and why in r.stderr and re.search(r"1 summary due\. To try again, run: .*bmem.* compact$", r.stderr.rstrip()), "%s: %s" % (code, r.stderr))
     asked = len(lab.server.seen)
     check(asked <= 2, "%s: %d requests for one refusal" % (code, asked))
     w = lab.run("wake")
