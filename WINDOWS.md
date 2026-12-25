@@ -19,7 +19,7 @@ The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `bmem.exe`.
 
 ## Printed commands
 
-On Windows, `bmem.exe` prints every command in PowerShell syntax, with the text as one single-quoted argument.
+On Windows, `bmem.exe` prints every command in PowerShell syntax and pipes memory text over UTF-8 stdin so both Windows PowerShell 5.1 and PowerShell 7 preserve quotes, backslashes, and Unicode verbatim.
 Double each apostrophe inside the text:
 
 ```powershell

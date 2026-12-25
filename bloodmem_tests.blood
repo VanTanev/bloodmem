@@ -738,7 +738,7 @@ test "printed commands quote for POSIX shells and for PowerShell" {
     }
     assert(powershell_tool("C:/Users/ivan/it’s/bmem.exe", "C:\\Users\\ivan") == "& \"$$env:USERPROFILE\\it’s\\bmem.exe\"")
     assert(Shell.PowerShell.command(me, ["recall", "--regex", "deepseek|opencode"]) == "$me recall --regex 'deepseek|opencode'")
-    assert(Shell.PowerShell.handover(me, "note", "Keep the proxy's $$id `x` ’q’.") == "$me note 'Keep the proxy''s $$id `x` ’’q’’.'")
+    assert(Shell.PowerShell.handover(me, "note", "Keep the proxy's $$id `x` ’q’.") == "& { $$OutputEncoding = [Text.UTF8Encoding]::new($$false); 'Keep the proxy''s $$id `x` ’’q’’.' | $me note - }")
     assert(Shell.PowerShell.command(me, ["nap", "16-31", ""]) == "$me nap 16-31 ''")
 }
 

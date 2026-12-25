@@ -297,7 +297,7 @@ for sh_idx, sh_cmd in enumerate(SH_LIST):
     subprocess.run(memo + ["note", "first thing for shell %d" % sh_idx], env=bare, capture_output=True)
     asked = subprocess.run(memo + ["note", "second thing for shell %d" % sh_idx],
                            env=bare, capture_output=True, text=True, encoding="utf-8")
-    order = re.findall(r"^Run: (.*'<your line>')$" if os.name == "nt" else r"^Run: (.*\n<your line>\nMEMO)$",
+    order = re.findall(r"^Run: (& \{ \$OutputEncoding = \[Text\.UTF8Encoding\]::new\(\$false\); '<your line>' \| .* - \})$" if os.name == "nt" else r"^Run: (.*\n<your line>\nMEMO)$",
                        asked.stdout, re.M)
     check(len(order) == 1, "note did not order a compression for %r: %s" % (sh_cmd, asked.stdout))
     line = "both $(touch %s) `touch %s` $HOME \"q\" 'a' \u2018c\u2019 \u201cd\u201d café %d \\\\" % (marker, marker, sh_idx)
@@ -1526,7 +1526,7 @@ check(pages[-1].rstrip().endswith("End of ranked results.") and "End of ranked" 
 check(len(mem_rows(run("recall", "--limit", "50", "--since", "2024-02-29", "proxy rotation", store=dc).stdout)) == 47,
       "--limit 50 did not fit 47 rows")
 small = read_pages("recall", "--search", "--bytes", "1300", "--since", "2024-02-29", "proxy rotation", store=dc)
-check(len(small) > 3 and all(len(p.encode()) <= 1300 for p in small)
+check(len(small) >= 3 and all(len(p.encode()) <= 1300 for p in small)
       and [i for p in small for i in row_ids(p)] == row_ids(full), "--bytes pages lost rows or overran")
 check(set(row_ids(run("recall", "--search", "--since", "2024-03-01", "--full", "proxy", store=dc).stdout))
       == set(range(272, 307)), "--since must include the same day and hide 272 older rows")

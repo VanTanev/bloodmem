@@ -90,7 +90,7 @@ pub fn Shell.command(sh: Shell, me: str, args: [str]) -> str {
 pub fn Shell.handover(sh: Shell, me: str, sub: str, line: str) -> str {
     match sh {
         .Posix => "$me $sub - <<'MEMO'\n$line\nMEMO",
-        .PowerShell => "$me $sub ${powershell_single_quote(line)}",
+        .PowerShell => "& { $$OutputEncoding = [Text.UTF8Encoding]::new($$false); ${powershell_single_quote(line)} | $me $sub - }",
     }
 }
 
