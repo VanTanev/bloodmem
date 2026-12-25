@@ -696,13 +696,16 @@ pub fn decode_log_records(raw: [u8]) -> Vec<MemoryRecord> fails { AppError } {
     let out: Vec<MemoryRecord> = Vec.with_capacity(n)
     for i in 0..n {
         let start = i * LOG_REC
-        let end = start + LOG_REC
-        let rec_str = std.text.from_utf8_slice(raw[start..end]) catch {
-            std.Malformed { .. } => fail AppError { message: "LOG.txt contains invalid UTF-8." }
-        }
-        out.push(parse_log_line(rstrip_unicode(rec_str))?)
+        out.push(decode_log_record(raw[start..start + LOG_REC])?)
     }
     out
+}
+
+priv fn decode_log_record(raw: [u8]) -> MemoryRecord fails { AppError } {
+    let line = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail AppError { message: "LOG.txt contains invalid UTF-8." }
+    }
+    parse_log_line(rstrip_unicode(line))?
 }
 
 pub fn log_slice(d: str, lo: u64, hi: u64) -> Vec<MemoryRecord> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
@@ -839,7 +842,11 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sy
     if buf.len() < TREE_REC {
         return .None
     }
-    let text = buf.to_str() catch {
+    decode_tree_record(buf.view_of(), me, lo, hi)?
+}
+
+priv fn decode_tree_record(raw: [u8], me: str, lo: u64, hi: u64) -> Option<str> fails { AppError } {
+    let text = std.text.from_utf8_slice(raw) catch {
         std.Malformed { .. } => fail AppError {
             message: "The summary of #$lo-${hi - 1} is corrupt. Run: $me forget $lo-${hi - 1}",
         }
@@ -850,6 +857,154 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sy
     } else {
         .Some(trimmed)
     }
+}
+
+/// The largest grouped read: `WAKE_LINES` and `FOR_HITS` have no upper limit.
+pub const SPAN_BYTES: u64 = 1048576
+
+/// Search hits at most this many records apart share one read. The gap is at most 40 KiB, which
+/// a network store usually sends in less time than another round trip takes.
+pub const HIT_GAP_RECORDS: u64 = 128
+
+/// Neighbouring records of one file from one read. A record is there in full or absent.
+priv struct RecordSpan {
+    priv first: u64,
+    priv rec: u64,
+    priv raw: Vec<u8>,
+}
+
+/// Never fails: a failed read holds no records. Every caller then reads the record it needs
+/// on its own, so an error names the same record as without grouping, and an unreadable
+/// record that nobody needs stays unnoticed.
+priv fn read_span(fd: std.os.Fd, rec: u64, first: u64, count: u64) -> RecordSpan needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(count * rec)
+    let _ = std.sys.Fs.read_at(fd, first * rec, count * rec, mut buf) catch {
+        std.sys.IoError { .. } => 0
+    }
+    RecordSpan { first: first, rec: rec, raw: std.bytes.Bytes.into_vec(move buf) }
+}
+
+priv fn RecordSpan.get(s: RecordSpan, idx: u64) -> Option<[u8]> {
+    if idx < s.first || idx - s.first >= s.raw.len() / s.rec {
+        return .None
+    }
+    let start = (idx - s.first) * s.rec
+    .Some(s.raw.view_of()[start..start + s.rec])
+}
+
+/// Reads the memories `ids`, in the order of `ids`, with one open and one read per cluster of
+/// nearby records. Fails as `log_get` on each id in turn would.
+pub fn log_get_many(d: str, ids: [u64]) -> Vec<MemoryRecord> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let raws = read_log_clusters(d, ids)
+    let out: Vec<MemoryRecord> = Vec.with_capacity(ids.len())
+    for id in ids {
+        if raws.get_view(id) is .Some(raw) {
+            out.push(decode_log_record(raw.view_of())?)
+        } else {
+            out.push(log_get(d, id)?)
+        }
+    }
+    out
+}
+
+priv fn read_log_clusters(d: str, ids: [u64]) -> Map<u64, Vec<u8>> needs { std.sys.Fs } {
+    let raws: Map<u64, Vec<u8>> = Map.new()
+    let order: Vec<u64> = Vec.with_capacity(ids.len())
+    for id in ids {
+        order.push(id)
+    }
+    order.sort()
+    let fd = std.sys.Fs.open(log_path(d), std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => return raws
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let at: u64 = 0
+    while at < order.len() {
+        let first = order[at]
+        let end = at + 1
+        while end < order.len()
+            && order[end] - order[end - 1] <= HIT_GAP_RECORDS
+            && (order[end] + 1 - first) * LOG_REC <= SPAN_BYTES
+        {
+            end += 1
+        }
+        let span = read_span(fd, LOG_REC, first, order[end - 1] + 1 - first)
+        for k in at..end {
+            if span.get(order[k]) is .Some(raw) {
+                raws.insert(order[k], raw.to_vec())
+            }
+        }
+        at = end
+    }
+    raws
+}
+
+/// Reads the lines of a cover, oldest first. Neighbouring blocks of one size are neighbouring
+/// records of one file, so each such run costs one open and one read instead of one per block.
+/// A run is read when its first block is asked for, and each record is decoded when it is asked
+/// for, so failures come in the order of the blocks.
+pub struct CoverReader {
+    priv dir: str,
+    priv blocks: Vec<Block>,
+    /// The grouped read of `blocks[from..to]`.
+    priv span: RecordSpan,
+    priv from: u64,
+    priv to: u64,
+}
+
+pub fn CoverReader.new(d: str, blocks: [Block]) -> CoverReader {
+    let own: Vec<Block> = Vec.with_capacity(blocks.len())
+    for blk in blocks {
+        own.push(blk)
+    }
+    CoverReader { dir: d.clone(), blocks: own, span: RecordSpan { first: 0, rec: LOG_REC, raw: [] }, from: 0, to: 0 }
+}
+
+/// The memory at `blocks[i]`, a block of size 1. Fails as `log_get` would.
+pub fn CoverReader.memory(mut r: CoverReader, i: u64) -> MemoryRecord needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    r.fetch(i)
+    let id = r.blocks[i].lo
+    if r.span.get(id) is .Some(raw) {
+        decode_log_record(raw)?
+    } else {
+        log_get(r.dir, id)?
+    }
+}
+
+/// The summary of `blocks[i]`, a block of size 2 or more. Answers and fails as `tree_get` would.
+pub fn CoverReader.summary(mut r: CoverReader, me: str, i: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    r.fetch(i)
+    let blk = r.blocks[i]
+    if r.span.get(blk.lo / (blk.hi - blk.lo)) is .Some(raw) {
+        decode_tree_record(raw, me, blk.lo, blk.hi)?
+    } else {
+        tree_get(r.dir, me, blk.lo, blk.hi)?
+    }
+}
+
+priv fn CoverReader.fetch(mut r: CoverReader, i: u64) needs { std.sys.Fs } {
+    if r.from <= i && i < r.to {
+        return
+    }
+    let size = r.blocks[i].hi - r.blocks[i].lo
+    let (path, rec) = if size == 1 { (log_path(r.dir), LOG_REC) } else { (tree_path(r.dir, size), TREE_REC) }
+    let end = i + 1
+    while end < r.blocks.len()
+        && end - i < SPAN_BYTES / rec
+        && r.blocks[end].lo == r.blocks[end - 1].hi
+        && r.blocks[end].hi - r.blocks[end].lo == size
+    {
+        end += 1
+    }
+    let first = r.blocks[i].lo / size
+    r.from = i
+    r.to = end
+    r.span = RecordSpan { first: first, rec: rec, raw: [] }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch {
+        std.sys.IoError { .. } => return
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    r.span = read_span(fd, rec, first, end - i)
 }
 
 pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { AppError } {

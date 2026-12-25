@@ -866,6 +866,70 @@ check(r.returncode == 1 and "forget 0-1" in r.stderr,
       "corrupt summary must point at forget: " + r.stderr)
 shutil.rmtree(d5)
 
+# wake reads neighbouring records together: a damaged record is still reported alone, by the
+# first line that needs it, and a later one must not speak before an earlier one
+dg = tempfile.mkdtemp(prefix="optmem-grouped-")
+write_synthetic_store(dg, 2000)
+grouped_log = os.path.join(dg, "LOG.txt")
+healthy = run("wake", store=dg)
+shown_ids = [l.split(" ", 1)[0][1:] for l in healthy.stdout.splitlines() if re.match(r"#\d", l)]
+sums = [tuple(map(int, i.split("-"))) for i in shown_ids if "-" in i]
+singles = [int(i) for i in shown_ids if "-" not in i]
+check(healthy.returncode == 0 and len(shown_ids) == WAKE_LINES and len(singles) > 2,
+      "wake on a healthy store:\n" + healthy.stdout[-400:])
+size_ = max({b - a + 1 for a, b in sums}, key=lambda z: sum(b - a + 1 == z for a, b in sums))
+run_ = [(a, b) for a, b in sums if b - a + 1 == size_]
+check(len(run_) > 3, "expected neighbouring summaries of one size: %r" % sums)
+
+
+def damaged(path, *edits):
+    """`wake` on dg with each (offset, bytes) edit applied to path, then path restored."""
+    before = open(path, "rb").read()
+    with open(path, "r+b") as f:
+        for off, data in edits:
+            f.seek(off)
+            f.write(data)
+    r_ = run("wake", store=dg)
+    with open(path, "wb") as f:
+        f.write(before)
+    return r_
+
+
+tree_ = os.path.join(dg, "TREE", str(size_))
+(lo1, hi1), (lo2, hi2) = run_[1], run_[-1]
+off1, off2 = lo1 // size_ * TREE_REC, lo2 // size_ * TREE_REC
+blank = b" " * (TREE_REC - 1) + b"\n"
+r = damaged(tree_, (off2, b"\xff"))
+check(r.returncode == 1 and not r.stdout and "summary of #%d-%d is corrupt" % (lo2, hi2) in r.stderr
+      and "forget %d-%d" % (lo2, hi2) in r.stderr, "corrupt summary in a run: " + r.stderr)
+r = damaged(tree_, (off1, blank), (off2, b"\xff"))
+check(r.returncode == 1 and "summary of #%d-%d is blank" % (lo1, hi1) in r.stderr
+      and "forget %d-%d" % (lo1, hi1) in r.stderr, "blank summary before a corrupt one: " + r.stderr)
+r = damaged(grouped_log, (singles[-1] * LOG_REC, b"\xff"), (singles[1] * LOG_REC, b"x"))
+check(r.returncode == 1 and not r.stdout and "corrupt log record: x" in r.stderr,
+      "first corrupt memory must be the one reported: " + r.stderr)
+r = damaged(grouped_log, ((singles[0] - 1) * LOG_REC, b"\xff" * LOG_REC))
+check(r.returncode == 0 and r.stdout == healthy.stdout, "wake tripped over a memory it does not show: " + r.stderr)
+for keep in (off2 + 9, off2):
+    whole_ = open(tree_, "rb").read()
+    with open(tree_, "r+b") as f:
+        f.truncate(keep)
+    r = run("wake", store=dg)
+    check(r.returncode == 1 and "needs #%d-%d, which is not compressed yet" % (lo2, hi2) in r.stdout,
+          "short TREE file (%d bytes): %s%s" % (keep, r.stdout[:200], r.stderr))
+    with open(tree_, "wb") as f:
+        f.write(whole_)
+
+# more lines than one grouped read may hold
+write_synthetic_store(dg, 8000)
+with open(os.path.join(dg, "config"), "w", encoding="utf-8") as f:
+    f.write("WAKE_LINES = 7999\nPART_CHARS = 10000000\nPART_LINES = 10000\n")
+r = run("wake", store=dg)
+got = [l.split(" ", 1)[0] for l in r.stdout.splitlines() if l.startswith("#")]
+check(r.returncode == 0 and len(got) == 7999 and got[-1] == "#7999" and got[0] == "#0-1",
+      "wake over several grouped reads: %d lines %r %s" % (len(got), got[:1], r.stderr))
+shutil.rmtree(dg)
+
 # config command & re-init idempotency
 def fingerprint(path):
     out = {}

@@ -267,8 +267,7 @@ priv fn task_hits(
         ids.sort()
         let out: Vec<str> = Vec.with_capacity(ids.len() + 1)
         out.push("Memories that match your task, oldest first (${res.engine.as_label()} search):")
-        for id in ids {
-            let rec = log_get(d, id)?
+        for rec in log_get_many(d, ids.view_of())? {
             out.push("#${rec.id} ${rec.date} ${rec.text}")
         }
         out
@@ -387,13 +386,16 @@ priv fn cmd_wake(d: str, me: str, cfg: Config, args: [str]) -> u8 needs { std.sy
     }
     let lines: Vec<str> = []
     let shown: Set<u64> = Set.new()
-    for blk in cover(total, budget) {
+    let blocks = cover(total, budget)
+    let reader = CoverReader.new(d, blocks.view_of())
+    for i in 0..blocks.len() {
+        let blk = blocks[i]
         if blk.hi - blk.lo == 1 {
-            let rec = log_get(d, blk.lo)?
+            let rec = reader.memory(i)?
             lines.push("#${rec.id} ${rec.date} ${rec.text}")
             let _ = shown.insert(blk.lo)
         } else {
-            let s_opt = tree_get(d, me, blk.lo, blk.hi)?
+            let s_opt = reader.summary(me, i)?
             if s_opt is .None {
                 if next_nap(d, me, cfg, total, false)? is .Some(nap) {
                     write_stdout_line("Cannot wake: the memory context needs #${blk.lo}-${blk.hi - 1}, which is not compressed yet.\nDo the ${plural(pending_count(d, total)?, "compression")} below, then run $again again.\n")?
@@ -670,9 +672,12 @@ priv fn cmd_recall(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Cl
             write_stdout_line("No match.")?
             return
         }
-        let lines: Vec<str> = Vec.with_capacity(res.hits.len())
+        let ids: Vec<u64> = Vec.with_capacity(res.hits.len())
         for h in res.hits {
-            let rec = log_get(d, h.id)?
+            ids.push(h.id)
+        }
+        let lines: Vec<str> = Vec.with_capacity(ids.len())
+        for rec in log_get_many(d, ids.view_of())? {
             lines.push("#${rec.id} ${rec.date} ${rec.text}")
         }
         let head = if res.hits.len() == 1 {
