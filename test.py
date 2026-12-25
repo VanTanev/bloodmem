@@ -1158,6 +1158,7 @@ if MODELS_ENV:
     r = run("recall", question, store=dh, models=MODELS_ENV)
     check(r.stdout == hybrid_locked, "locked hybrid search differs:\n" + hybrid_locked + r.stdout)
     dm = tempfile.mkdtemp(prefix="optmem-memory-index-")
+    run("init", store=dm)
     run("note", "a task that has no index directory", store=dm)
     open(os.path.join(dm, ".search"), "w").close()
     r = run("recall", "task index", store=dm, models=MODELS_ENV)
