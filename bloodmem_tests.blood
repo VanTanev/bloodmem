@@ -343,6 +343,7 @@ test "SearchIndex.sync indexes across chunks and rolls back a failed rebuild" {
         for k in 0..n {
             entries.push(PendingEntry { date: "2026-12-24", text: "common note$k" })
         }
+        std.sys.Fs.write(log_path(d), [])?
         let _ = log_append(d, entries.view_of())?
         let good = std.sys.Fs.read(log_path(d))?
 
