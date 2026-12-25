@@ -292,33 +292,30 @@ if os.name == "nt":
     if not SH_LIST:
         SH_LIST = [["powershell", "-NoProfile", "-Command"]]
     bare = dict(fresh)
-subprocess.run(memo + ["note", "the first thing that happened"], env=bare, capture_output=True)
-asked = subprocess.run(memo + ["note", "the second thing that happened"],
-                       env=bare, capture_output=True, text=True, encoding="utf-8")
-order = re.findall(r"^Run: (.*'<your line>')$" if os.name == "nt" else r"^Run: (.*\n<your line>\nMEMO)$",
-                   asked.stdout, re.M)
-check(len(order) == 1, "note did not order a compression: " + asked.stdout)
 marker = os.path.join(fresh["HOME"], "ran")
-line = "both $(touch %s) `touch %s` $HOME \"q\" 'a' \u2018c\u2019 \u201cd\u201d \\\\ café" % (marker, marker)
-if os.name == "nt":
-    ps_line = line
-    for ch in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
-        ps_line = ps_line.replace(ch, ch + ch)
-    for sh_cmd in SH_LIST:
+for sh_idx, sh_cmd in enumerate(SH_LIST):
+    subprocess.run(memo + ["note", "first thing for shell %d" % sh_idx], env=bare, capture_output=True)
+    asked = subprocess.run(memo + ["note", "second thing for shell %d" % sh_idx],
+                           env=bare, capture_output=True, text=True, encoding="utf-8")
+    order = re.findall(r"^Run: (.*'<your line>')$" if os.name == "nt" else r"^Run: (.*\n<your line>\nMEMO)$",
+                       asked.stdout, re.M)
+    check(len(order) == 1, "note did not order a compression for %r: %s" % (sh_cmd, asked.stdout))
+    line = "both $(touch %s) `touch %s` $HOME \"q\" 'a' \u2018c\u2019 \u201cd\u201d café %d \\\\" % (marker, marker, sh_idx)
+    if os.name == "nt":
+        ps_line = line
+        for ch in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+            ps_line = ps_line.replace(ch, ch + ch)
         cmd_str = order[0].replace("<your line>", ps_line) if order else ""
-        obeyed = subprocess.run(sh_cmd + [cmd_str], env=bare, capture_output=True, text=True, encoding="utf-8")
-        check(obeyed.returncode == 0 and ("saved" in obeyed.stdout or "already settled" in obeyed.stdout),
-              "the order the tool printed does not run under %r: %r -> %s" % (sh_cmd, order, obeyed.stderr.strip()))
-else:
-    obeyed = subprocess.run(SH_LIST[0] + [order[0].replace("<your line>", line) if order else ""],
-                            env=bare, capture_output=True, text=True, encoding="utf-8")
+    else:
+        cmd_str = order[0].replace("<your line>", line) if order else ""
+    obeyed = subprocess.run(sh_cmd + [cmd_str], env=bare, capture_output=True, text=True, encoding="utf-8")
     check(obeyed.returncode == 0 and "saved" in obeyed.stdout,
-          "the order the tool printed does not run with nothing on PATH: %r -> %s"
-          % (order, obeyed.stderr.strip()))
-check(not os.path.exists(marker), "the printed order ran code from the line")
-with open(os.path.join(fresh["HOME"], ".bloodmem", "memory", "TREE", "2"), "rb") as f:
-    saved = f.read().decode().rstrip()
-check(saved == line, "the printed order changed the line: %r" % saved)
+          "the order the tool printed does not run under %r: %r -> %s" % (sh_cmd, order, obeyed.stderr.strip()))
+    check(not os.path.exists(marker), "the printed order ran code from the line")
+    with open(os.path.join(fresh["HOME"], ".bloodmem", "memory", "TREE", "2"), "rb") as f:
+        f.seek(sh_idx * TREE_REC)
+        saved = f.read(TREE_REC).decode().rstrip()
+    check(saved == line, "the printed order changed the line under %r: %r vs %r" % (sh_cmd, saved, line))
 
 # typo in config reports file and line
 badcfg = os.path.join(fresh["HOME"], ".bloodmem", "memory", "config")
@@ -1958,24 +1955,38 @@ with open(os.path.join(dr, "LOG.txt"), "wb") as f:
 r_mix = run("recall", "--search", "--since", "2026-06-01", "build 135923 and 135924", store=dr)
 check("No memory dated 2026-06-01 or later holds 135924 as written" in r_mix.stdout and len(mem_rows(r_mix.stdout)) == 6,
       "mixed numeric query failed SP8/SP9:\n" + r_mix.stdout)
-# SP2: adding 250 excluded older distractors before --since must not change lexical ranking
+# SP2: adding 250 excluded older distractors before --since must preserve FTS5 Porter/diacritics and ranking
 d_clean = tempfile.mkdtemp(prefix="bloodmem-sp2-clean-")
 d_dirty = tempfile.mkdtemp(prefix="bloodmem-sp2-dirty-")
 for dp in (d_clean, d_dirty):
     os.makedirs(os.path.join(dp, "TREE"))
 with open(os.path.join(d_clean, "LOG.txt"), "wb") as f:
-    f.write(pad_rec("#0 2026-06-01 alpha common words filler filler filler", LOG_REC))
+    f.write(pad_rec("#0 2026-06-01 alpha café running common words filler filler", LOG_REC))
     f.write(pad_rec("#1 2026-06-02 beta rare words", LOG_REC))
 with open(os.path.join(d_dirty, "LOG.txt"), "wb") as f:
     for i in range(250):
         f.write(pad_rec("#%d 2026-01-01 beta beta distractor %d" % (i, i), LOG_REC))
-    f.write(pad_rec("#250 2026-06-01 alpha common words filler filler filler", LOG_REC))
+    f.write(pad_rec("#250 2026-06-01 alpha café running common words filler filler", LOG_REC))
     f.write(pad_rec("#251 2026-06-02 beta rare words", LOG_REC))
 r_c = run("recall", "--search", "--since", "2026-06-01", "alpha beta", store=d_clean)
 r_d = run("recall", "--search", "--since", "2026-06-01", "alpha beta", store=d_dirty)
 top_c = [l.split(" ", 2)[2] for l in mem_rows(r_c.stdout)]
 top_d = [l.split(" ", 2)[2] for l in mem_rows(r_d.stdout)]
 check(top_c == top_d and len(top_c) == 2, "older distractors shifted --since BM25 order: %r vs %r" % (top_c, top_d))
+r_dia = run("recall", "--search", "--since", "2026-06-01", "cafe run", store=d_dirty)
+check(len(mem_rows(r_dia.stdout)) == 1 and "café" in r_dia.stdout,
+      "--since lost FTS5 Porter/diacritic matching:\n" + r_dia.stdout)
+# S2 invalid regex keeps --since; S4 missing --plan fails before reading stdin; S5 empty --full uses handoff in Antigravity
+r_badre = run("recall", "--regex", "--since", "2026-06-01", "[unclosed", store=d_clean)
+check(r_badre.returncode == 1 and "--since 2026-06-01" in r_badre.stderr,
+      "invalid regex recovery dropped --since:\n" + r_badre.stderr)
+r_early = subprocess.run(memo + ["wake", "--for", "-", "2", "10"], input="", capture_output=True, text=True,
+                         env=make_env(store=os.path.join(dr, "missing-store")), timeout=5)
+check(r_early.returncode == 1 and "--plan" in r_early.stderr, "missing --plan did not fail before store/stdin: " + r_early.stderr)
+long_miss = "missingterm " * 750
+r_ag_full = run("recall", "--search", "--full", long_miss, store=d_clean, antigravity=True)
+check(r_ag_full.returncode == 0 and len(r_ag_full.stdout.encode()) <= AGY_STDOUT_CHARS
+      and read_handoff(r_ag_full.stdout, "recall") is not None, "long empty --full bypassed Antigravity handoff")
 shutil.rmtree(d_clean)
 shutil.rmtree(d_dirty)
 shutil.rmtree(dr)

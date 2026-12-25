@@ -322,18 +322,7 @@ priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.E
     write_stdout_line(std.text.join(out, "\n"))?
 }
 
-priv fn cmd_recall(d: str, me: str, cfg: Config, req: RecallRequest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
-    if req.full {
-        let listing = run_listing(d, me, req)?
-        let _ = listing.start()?
-        if listing.ids.is_empty() {
-            write_stdout_line(listing.empty_result())?
-            return
-        }
-        emit_full_recall(d, me, listing)?
-        return
-    }
-    let text = recall_text(d, me, cfg, req)?
+priv fn emit_recall_text(me: str, req: RecallRequest, text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     if in_antigravity() && text.len() > AGY_STDOUT_CHARS {
         let path = write_handoff("bloodmem-recall-", "$text\n") catch {
             AppError { message } => {
@@ -351,6 +340,21 @@ priv fn cmd_recall(d: str, me: str, cfg: Config, req: RecallRequest) needs { std
         return
     }
     write_stdout_line(text)?
+}
+
+priv fn cmd_recall(d: str, me: str, cfg: Config, req: RecallRequest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
+    if req.full {
+        let listing = run_listing(d, me, req)?
+        let _ = listing.start()?
+        if listing.ids.is_empty() {
+            emit_recall_text(me, req, listing.empty_result())?
+            return
+        }
+        emit_full_recall(d, me, listing)?
+        return
+    }
+    let text = recall_text(d, me, cfg, req)?
+    emit_recall_text(me, req, text)?
 }
 
 priv fn cmd_zoom(d: str, me: str, blk: Block) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {

@@ -114,7 +114,7 @@ priv fn task_lines(
     out
 }
 
-priv fn wake_command(me: str, task: Option<str>, sensitive: bool, bytes: Option<u64>) -> str {
+pub fn wake_command(me: str, task: Option<str>, sensitive: bool, bytes: Option<u64>) -> str {
     let args: Vec<str> = ["wake"]
     if task is .Some(t) {
         let shown = if sensitive || is_sensitive_query(t) { "<the same task>" } else { t }
@@ -265,17 +265,51 @@ pub fn wake_text(
         return WakeOutput { text: text, warning: .None, handoff: .None }
     }
     let body = build_body(d, me, config, total, task, is_sens, k, again)?
-    let longest: u64 = 0
-    let body_bytes: u64 = 0
+    let cover_longest: u64 = 0
+    let cover_bytes: u64 = 0
     for l in body.cover {
-        body_bytes += l.len() + 1
-        longest = std.num.max(longest, l.len() + 1)
+        cover_bytes += l.len() + 1
+        cover_longest = std.num.max(cover_longest, l.len() + 1)
     }
+    let search_longest: u64 = 0
+    let search_bytes: u64 = 0
     for l in body.search {
-        body_bytes += l.len() + 1
-        longest = std.num.max(longest, l.len() + 1)
+        search_bytes += l.len() + 1
+        search_longest = std.num.max(search_longest, l.len() + 1)
     }
+    let body_bytes = cover_bytes + search_bytes
+    let longest = std.num.max(cover_longest, search_longest)
     let line_count = body.cover.len() + body.search.len()
+    let pending = pending_count(d, total)?
+    let short_nap = "\n${plural(pending, "compression")} pending. Run: $me nap"
+    let agy = in_antigravity()
+    let output_cap: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, config.part_chars)) } else { .None }
+    let cover_frame = WakeFrame {
+        again: again.clone(),
+        plan: "0000000000000000",
+        total: total,
+        line_count: body.cover.len() + config.for_hits + 2,
+        body_bytes: cover_bytes + (config.for_hits + 2) * (config.entry_chars + 40),
+        cover_lines: body.cover.len(),
+        parts: 1,
+    }
+    let cover_use_files = agy && req.bytes is .None && cover_bytes > AGY_STDOUT_CHARS
+    let cover_row_cap = config.part_chars
+    let cover_needed: u64 = 0
+    if output_cap is .Some(cap) {
+        let around = cover_frame.widest(if pending > 0 { short_nap.len() + 1 } else { 0 })
+        cover_needed = around + cover_longest
+        if cap >= cover_needed {
+            cover_row_cap = cap - around
+        } else {
+            cover_use_files = true
+        }
+    }
+    let cover_cap_chars = if cover_use_files { AGY_FILE_CHARS } else { cover_row_cap }
+    let cover_cap_lines = if cover_use_files { AGY_FILE_LINES } else { config.part_lines }
+    let cover_parts = paginate(body.cover.view_of(), cover_cap_chars, cover_cap_lines)
+    let cover_digest = plan_digest(cover_parts.view_of())
+
     let frame = WakeFrame {
         again: again.clone(),
         plan: "0000000000000000",
@@ -285,31 +319,36 @@ pub fn wake_text(
         cover_lines: body.cover.len(),
         parts: 1,
     }
-    let pending = pending_count(d, total)?
-    let short_nap = "\n${plural(pending, "compression")} pending. Run: $me nap"
-    let agy = in_antigravity()
-    let output_cap: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, config.part_chars)) } else { .None }
-    let use_files = agy && req.bytes is .None && body_bytes > AGY_STDOUT_CHARS
-    let row_cap = config.part_chars
-    let needed: u64 = 0
+    let use_files = cover_use_files || (agy && req.bytes is .None && body_bytes > AGY_STDOUT_CHARS)
+    let needed = cover_needed
+    let search_cap_chars = cover_cap_chars
+    let search_cap_lines = cover_cap_lines
     if output_cap is .Some(cap) {
         let around = frame.widest(if pending > 0 { short_nap.len() + 1 } else { 0 })
-        needed = around + longest
-        if cap >= needed {
-            row_cap = cap - around
+        needed = std.num.max(cover_needed, around + longest)
+        if cap >= around + search_longest {
+            search_cap_chars = cap - around
         } else {
             use_files = true
+            search_cap_chars = AGY_FILE_CHARS
+            search_cap_lines = AGY_FILE_LINES
         }
     }
-    let part_cap_chars = if use_files { AGY_FILE_CHARS } else { row_cap }
-    let part_cap_lines = if use_files { AGY_FILE_LINES } else { config.part_lines }
-    let cover_parts = paginate(body.cover.view_of(), part_cap_chars, part_cap_lines)
-    let digest = plan_digest(cover_parts.view_of())
+    let search_parts: Vec<Vec<str>> = if body.search.is_empty() {
+        []
+    } else {
+        paginate(body.search.view_of(), search_cap_chars, search_cap_lines)
+    }
+    let search_digest = if body.search_error is .None && !search_parts.is_empty() {
+        plan_digest(search_parts.view_of())[0..8].clone()
+    } else {
+        "00000000"
+    }
+    let digest = "${cover_digest[0..8]}$search_digest"
     let parts = move cover_parts
-    if !body.search.is_empty() {
-        let search_parts = paginate(body.search.view_of(), part_cap_chars, part_cap_lines)
+    if !search_parts.is_empty() {
         let merged_last = false
-        if !parts.is_empty() && !search_parts.is_empty() {
+        if !parts.is_empty() {
             let last_idx = parts.len() - 1
             let last_bytes: u64 = 0
             for l in parts[last_idx] {
@@ -319,7 +358,9 @@ pub fn wake_text(
             for l in search_parts[0] {
                 s0_bytes += l.len() + 1
             }
-            if parts[last_idx].len() + search_parts[0].len() <= part_cap_lines && last_bytes + s0_bytes <= part_cap_chars {
+            let merge_cap_chars = std.num.min(cover_cap_chars, search_cap_chars)
+            let merge_cap_lines = std.num.min(cover_cap_lines, search_cap_lines)
+            if parts[last_idx].len() + search_parts[0].len() <= merge_cap_lines && last_bytes + s0_bytes <= merge_cap_chars {
                 for l in search_parts[0] {
                     parts[last_idx].push(l.clone())
                 }
@@ -338,7 +379,9 @@ pub fn wake_text(
     let warning: Option<str> = .None
     if k > 1 {
         if req.plan is .Some(want) {
-            if want != digest {
+            let cover_ok = want[0..8] == cover_digest[0..8]
+            let search_ok = body.search_error is .Some(_) || want[8..16] == "00000000" || want[8..16] == search_digest
+            if !cover_ok || !search_ok {
                 fail AppError { message: "The memory context changed after part 1 was printed, so part $k no longer lines up with it. Start again at part 1. Run: $again" }
             }
         } else if req.total is .Some(_) {

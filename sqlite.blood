@@ -457,67 +457,51 @@ pub fn SearchIndex.has_keyword(idx: SearchIndex, word: str, scope: IdScope) -> b
 }
 
 priv const KEYWORD_CANDIDATES: u64 = 200
-priv const BM25_K1: f64 = 1.2
-priv const BM25_B: f64 = 0.75
 
-priv struct ScopedDoc {
-    id: u64,
-    doc_len: u64,
-    tfs: Vec<u64>,
-}
-
-priv fn scoped_keywords(idx: SearchIndex, words: [str], scope: IdScope) -> Vec<ScoredHit> needs { SqliteNative } fails { SqliteError } {
-    let q_idx: Map<str, u64> = Map.new()
-    let q_count: u64 = 0
-    for w in words {
-        let lw = std.text.lower(w)
-        if !q_idx.contains(lw) {
-            q_idx.insert(lw, q_count)
-            q_count += 1
-        }
-    }
-    if q_count == 0 {
-        return []
-    }
-    let df: Vec<u64> = Vec.with_capacity(q_count)
-    for _ in 0..q_count {
-        df.push(0)
-    }
-    let docs: Vec<ScopedDoc> = []
-    let total_docs: u64 = 0
-    let total_len: u64 = 0
-    let st = idx.db.prepare("SELECT rowid, text FROM fts WHERE rowid<?")?
+priv fn run_fts_keywords(db: SqliteDb, expr: str, total: u64) -> Vec<ScoredHit> needs { SqliteNative } fails { SqliteError } {
+    let out: Vec<ScoredHit> = []
+    let st = db.prepare("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? ORDER BY rank LIMIT $KEYWORD_CANDIDATES")?
     defer { SqliteStmt.finalize(move st) }
-    st.bind_i64(1, scope.total.to_i64())?
-    while true {
+    st.bind_str(1, expr)?
+    st.bind_i64(2, total.to_i64())?
+    while out.len() < KEYWORD_CANDIDATES {
         let rc = st.step()
         if rc == SQLITE_ROW {
-            let id = checked_rowid(st.col_i64(0), scope.total)?
+            let id = checked_rowid(st.col_i64(0), total)?
+            let s = -st.col_f64(1)
+            out.push(ScoredHit { id: id, score: s })
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            fail db_errmsg(db.raw, rc)
+        }
+    }
+    out
+}
+
+priv fn scoped_keywords(idx: SearchIndex, expr: str, scope: IdScope) -> Vec<ScoredHit> needs { SqliteNative } fails { SqliteError } {
+    let mem = open_and_init(":memory:")?
+    defer { SqliteDb.close(move mem) }
+    mem.exec("BEGIN")?
+    let read_st = idx.db.prepare("SELECT rowid, text FROM fts WHERE rowid<?")?
+    defer { SqliteStmt.finalize(move read_st) }
+    read_st.bind_i64(1, scope.total.to_i64())?
+    let ins_st = mem.prepare("INSERT INTO fts(rowid, text) VALUES(?, ?)")?
+    defer { SqliteStmt.finalize(move ins_st) }
+    while true {
+        let rc = read_st.step()
+        if rc == SQLITE_ROW {
+            let id = checked_rowid(read_st.col_i64(0), scope.total)?
             if !scope.contains(id) {
                 continue
             }
-            let text = st.col_str(1)?
-            let toks = find_words(text)
-            total_docs += 1
-            total_len += toks.len()
-            let tfs: Vec<u64> = Vec.with_capacity(q_count)
-            for _ in 0..q_count {
-                tfs.push(0)
-            }
-            let matched = false
-            let doc_len = toks.len()
-            for tok in move toks {
-                let lt = std.text.lower(tok)
-                if (try q_idx.get(lt)) is .Ok(qi) {
-                    if tfs[qi] == 0 {
-                        df[qi] += 1
-                    }
-                    tfs[qi] += 1
-                    matched = true
-                }
-            }
-            if matched {
-                docs.push(ScopedDoc { id: id, doc_len: doc_len, tfs: tfs })
+            let text = read_st.col_str(1)?
+            ins_st.reset()
+            ins_st.bind_i64(1, id.to_i64())?
+            ins_st.bind_str(2, text)?
+            let irc = ins_st.step()
+            if irc != SQLITE_DONE {
+                fail db_errmsg(mem.raw, irc)
             }
         } else if rc == SQLITE_DONE {
             break
@@ -525,79 +509,23 @@ priv fn scoped_keywords(idx: SearchIndex, words: [str], scope: IdScope) -> Vec<S
             fail db_errmsg(idx.db.raw, rc)
         }
     }
-    if docs.is_empty() || total_docs == 0 {
-        return []
-    }
-    let avgdl = if total_len == 0 { 1.0 } else { total_len.to_f64() / total_docs.to_f64() }
-    let n_f = total_docs.to_f64()
-    let idfs: Vec<f64> = Vec.with_capacity(q_count)
-    for qi in 0..q_count {
-        let df_f = df[qi].to_f64()
-        let idf = std.f64.ln(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5))
-        idfs.push(if idf > 0.0 { idf } else { 0.0 })
-    }
-    let scored: Vec<ScoredHit> = Vec.with_capacity(docs.len())
-    for doc in docs {
-        let dl_norm = 1.0 - BM25_B + BM25_B * (doc.doc_len.to_f64() / avgdl)
-        let s: f64 = 0.0
-        for qi in 0..q_count {
-            let tf = doc.tfs[qi]
-            if tf > 0 {
-                let tf_f = tf.to_f64()
-                s += idfs[qi] * (tf_f * (BM25_K1 + 1.0)) / (tf_f + BM25_K1 * dl_norm)
-            }
-        }
-        if s > 0.0 {
-            scored.push(ScoredHit { id: doc.id, score: s })
-        }
-    }
-    scored.sort_by { a, b =>
-        if a.score > b.score {
-            std.Ordering.Less
-        } else if a.score < b.score {
-            std.Ordering.Greater
-        } else if a.id > b.id {
-            std.Ordering.Less
-        } else if a.id < b.id {
-            std.Ordering.Greater
-        } else {
-            std.Ordering.Equal
-        }
-    }
-    let take = std.num.min(scored.len(), KEYWORD_CANDIDATES)
-    scored.slice(0, take)
+    mem.exec("COMMIT")?
+    run_fts_keywords(mem, expr, scope.total)?
 }
 
 pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], scope: IdScope) -> Vec<ScoredHit> needs { SqliteNative } fails { SqliteError } {
     if words.len() == 0 || scope.len() == 0 {
         return []
     }
-    if scope.is_filtered() {
-        return scoped_keywords(idx, words, scope)?
-    }
-    let out: Vec<ScoredHit> = []
     let quoted: Vec<str> = Vec.with_capacity(words.len())
     for w in words {
         quoted.push(fts_quote(w))
     }
     let expr = std.text.join(quoted, " OR ")
-    let st = idx.db.prepare("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? ORDER BY rank LIMIT $KEYWORD_CANDIDATES")?
-    defer { SqliteStmt.finalize(move st) }
-    st.bind_str(1, expr)?
-    st.bind_i64(2, scope.total.to_i64())?
-    while out.len() < KEYWORD_CANDIDATES {
-        let rc = st.step()
-        if rc == SQLITE_ROW {
-            let id = checked_rowid(st.col_i64(0), scope.total)?
-            let s = -st.col_f64(1)
-            out.push(ScoredHit { id: id, score: s })
-        } else if rc == SQLITE_DONE {
-            break
-        } else {
-            fail db_errmsg(idx.db.raw, rc)
-        }
+    if scope.is_filtered() {
+        return scoped_keywords(idx, expr, scope)?
     }
-    out
+    run_fts_keywords(idx.db, expr, scope.total)?
 }
 
 pub fn SearchIndex.literal(idx: SearchIndex, needle: str, scope: IdScope) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {

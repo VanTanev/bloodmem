@@ -5,7 +5,7 @@ pub enum CompiledRecallRegex {
     Pcre { matcher: regex.PcreMatcher },
 }
 
-pub fn compile_recall_regex(pattern: str, me: str) -> CompiledRecallRegex fails { AppError } {
+pub fn compile_recall_regex(pattern: str, me: str, since: Option<str>) -> CompiledRecallRegex fails { AppError } {
     let ci_pat = "(?i)$pattern"
     let lin = try {
         regex.Matcher.compile(ci_pat, regex.CompileOptions {
@@ -21,7 +21,7 @@ pub fn compile_recall_regex(pattern: str, me: str) -> CompiledRecallRegex fails 
         need_captures: false,
     }) catch {
         regex.Refused { .. } => fail AppError {
-            message: "${echo_input(pattern)} is not a valid regex. To match it as plain text, escape it. Run: ${exact_phrase_command(me, pattern, .None, is_sensitive_query(pattern))}",
+            message: "${echo_input(pattern)} is not a valid regex. To match it as plain text, escape it. Run: ${exact_phrase_command(me, pattern, since, is_sensitive_query(pattern))}",
         }
     }
     CompiledRecallRegex.Pcre { matcher: pcre }
@@ -462,8 +462,8 @@ priv fn date_scope(d: str, total: u64, since: Option<str>) -> IdScope needs { st
     IdScope.without(total, move hidden)
 }
 
-priv fn regex_ids(d: str, scope: IdScope, pattern: str, me: str) -> Vec<u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let pat = compile_recall_regex(pattern, me)?
+priv fn regex_ids(d: str, scope: IdScope, pattern: str, me: str, since: Option<str>) -> Vec<u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let pat = compile_recall_regex(pattern, me, since)?
     let ids: Vec<u64> = []
     let pos: u64 = 0
     while pos < scope.total {
@@ -510,7 +510,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
     let all_numbers_unmatched = false
     let literal_count: u64 = 0
     if req.mode == RecallMode.Regex {
-        ids = regex_ids(d, scope, req.query, me)?
+        ids = regex_ids(d, scope, req.query, me, req.since)?
     } else {
         let backfill = req.page is .None
         let res = search_memories(d, req.query, scope, std.u64.MAX, Set.new(), backfill) catch {

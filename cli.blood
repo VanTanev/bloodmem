@@ -115,7 +115,7 @@ pub fn command_table() -> Vec<CommandSpec> {
                 "The matches for TASK are the best ones by rank, listed oldest first, so their order says nothing about rank.",
                 "Read every part until you see \"You are awake.\" If a tool cuts the output, start again at part 1 with --bytes 7500.",
             ],
-            examples: [["wake"], ["wake", "--for", "proxy rotation"], ["wake", "--for", "proxy rotation", "--bytes", "7500", "2", "296"]],
+            examples: [["wake"], ["wake", "--for", "proxy rotation"], ["wake", "--for", "proxy rotation", "--bytes", "7500", "--plan", "0123456789abcdef", "2", "296"]],
             status: "0 when the requested part, or the file that holds it, was delivered. A failed search for TASK only warns on stderr. 1 for invalid input, a missing compression, or failed work.",
             needs_args: false,
             takes_text: false,
@@ -540,7 +540,13 @@ priv fn parse_wake(spec: CommandSpec, p: ParsedArgs, me: str) -> WakeRequest fai
         }
         total = .Some(n)
     }
-    WakeRequest { task: task, sensitive: sensitive, bytes: count_value(spec, p, "--bytes", me)?, plan: plan, part: part, total: total }
+    let bytes = count_value(spec, p, "--bytes", me)?
+    if part > 1 && total is .Some(_) && plan is .None {
+        fail AppError {
+            message: "Part $part needs the --plan digest that part 1 printed so BloodMem can verify continuity. Start again at part 1. Run: ${wake_command(me, task, sensitive, bytes)}",
+        }
+    }
+    WakeRequest { task: task, sensitive: sensitive, bytes: bytes, plan: plan, part: part, total: total }
 }
 
 priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest fails { AppError } {
@@ -556,6 +562,14 @@ priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest
     if query.trim().is_empty() {
         fail AppError { message: "recall needs words or a pattern. Run: ${spec.example(me)}" }
     }
+    let since = p.values.get_cloned("--since")
+    if since is .Some(date) {
+        if !is_calendar_date(date) {
+            fail AppError {
+                message: "--since must be a real date as YYYY-MM-DD, not ${echo_input(date)}. Run: $me recall --since 2026-12-01 ${host_shell().quote("proxy rotation")}",
+            }
+        }
+    }
     let sensitive = is_sensitive_query(query)
     let mode = RecallMode.Search
     if p.has("--regex") {
@@ -564,10 +578,10 @@ priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest
                 message: "--regex takes exactly one pattern, but got ${p.operands.len()}. Quote the pattern. Run: ${command_line(me, spec.examples[1].view_of())}",
             }
         }
-        compile_recall_regex(query, me)?
+        compile_recall_regex(query, me, since)?
         mode = RecallMode.Regex
     } else if !p.has("--search") && looks_like_regex(query) {
-        if (try compile_recall_regex(query, me)).is_ok() {
+        if (try compile_recall_regex(query, me, since)).is_ok() {
             mode = RecallMode.Regex
         }
     }
@@ -578,14 +592,6 @@ priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest
         }
         if query.is_empty() {
             fail AppError { message: "recall needs words or a pattern. Run: ${spec.example(me)}" }
-        }
-    }
-    let since = p.values.get_cloned("--since")
-    if since is .Some(date) {
-        if !is_calendar_date(date) {
-            fail AppError {
-                message: "--since must be a real date as YYYY-MM-DD, not ${echo_input(date)}. Run: $me recall --since 2026-12-01 ${host_shell().quote("proxy rotation")}",
-            }
         }
     }
     let req = RecallRequest {
