@@ -229,3 +229,36 @@ jobs:
             --target "${{ github.sha }}" \
             --title "BloodMem $TAG" \
             --generate-notes
+      - name: Checkout VanTanev/homebrew-tap
+        if: github.repository == 'VanTanev/bloodmem'
+        uses: actions/checkout@v4
+        with:
+          repository: VanTanev/homebrew-tap
+          ref: main
+          path: homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          persist-credentials: true
+      - name: Update VanTanev/homebrew-tap formula
+        if: github.repository == 'VanTanev/bloodmem'
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          awk '/^class Bloodmem < Formula/,0' release-assets/bloodmem.rb > homebrew-tap/Formula/bloodmem.rb
+          if [ ! -s homebrew-tap/Formula/bloodmem.rb ]; then
+            echo "Error: generated Formula/bloodmem.rb is empty" >&2
+            exit 1
+          fi
+          if grep -qE '__[A-Z0-9_]+__' homebrew-tap/Formula/bloodmem.rb; then
+            echo "Error: unreplaced placeholder in Formula/bloodmem.rb" >&2
+            exit 1
+          fi
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- Formula/bloodmem.rb; then
+            echo "Formula/bloodmem.rb already up to date for $TAG"
+            exit 0
+          fi
+          git add Formula/bloodmem.rb
+          git commit -m "bloodmem $TAG"
+          git push origin main
