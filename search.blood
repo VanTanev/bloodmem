@@ -6,6 +6,16 @@ pub const EMBED_BATCH: u64 = 4
 pub const EMBED_BUDGET_NS: u64 = 2000000000
 pub const RECALL_HITS: u64 = 20
 
+priv const RARE_IDENT_HITS: u64 = 50
+priv const BM25_WEIGHT: f64 = 0.25
+priv const BM25_WEIGHT_RARE_IDENT: f64 = 0.50
+priv const IDENT_BONUS: f64 = 0.30
+priv const IDENT_IDF_PIVOT: f64 = 15.0
+priv const IDENT_IDF_SMOOTH: f64 = 7.5
+priv const RECENCY_BONUS: f64 = 0.10
+priv const HYBRID_FLOOR_SCORE: f64 = 0.50
+priv const HYBRID_FLOOR_OF_BEST: f64 = 0.50
+
 @derive(Copy, std.Eq, std.Show)
 pub enum SearchEngine {
     Keyword,
@@ -114,6 +124,88 @@ priv fn apply_ranked(hits: [ScoredHit], weight: f64, step: f64, mut scores: Map<
     }
 }
 
+priv fn ident_bonus(doc_freq: u64) -> f64 {
+    IDENT_BONUS * std.num.min(1.0, IDENT_IDF_PIVOT / (doc_freq.to_f64() + IDENT_IDF_SMOOTH))
+}
+
+priv fn recency_bonus(id: u64, total: u64) -> f64 {
+    if total == 0 {
+        return 0.0
+    }
+    let frac = id.to_f64() / total.to_f64()
+    RECENCY_BONUS * frac * frac * frac
+}
+
+priv fn hit_order(a: ScoredHit, b: ScoredHit) -> Ordering {
+    if a.score > b.score {
+        Ordering.Less
+    } else if a.score < b.score {
+        Ordering.Greater
+    } else if a.id > b.id {
+        Ordering.Less
+    } else if a.id < b.id {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn count_above_hybrid_floor(ranked: [ScoredHit]) -> u64 {
+    if ranked.len() == 0 {
+        return 0
+    }
+    let cut = std.num.max(HYBRID_FLOOR_SCORE, ranked[0].score * HYBRID_FLOOR_OF_BEST)
+    let n: u64 = 1
+    while n < ranked.len() && ranked[n].score >= cut {
+        n += 1
+    }
+    n
+}
+
+priv const VOCAB_CHUNK: u64 = 4096
+
+priv fn find_typo_fixes(
+    idx: SearchIndex,
+    words: [str],
+    total: u64,
+) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+    let fixes: Map<str, str> = Map.new()
+    if total == 0 {
+        return fixes
+    }
+    let not_keywords: Vec<str> = []
+    for w in words {
+        if !idx.has_keyword(w, total)? {
+            not_keywords.push(w.clone())
+        }
+    }
+    let substring_hits = idx.literals(not_keywords.view_of(), total)?
+    let unknown: Vec<str> = []
+    for k in 0..not_keywords.len() {
+        if substring_hits[k].is_empty() {
+            unknown.push(not_keywords[k].clone())
+        }
+    }
+    if unknown.is_empty() {
+        return fixes
+    }
+    let vocab: Map<str, u64> = Map.new()
+    let pos: u64 = 0
+    while pos < total {
+        let hi = std.num.min(total, pos + VOCAB_CHUNK)
+        for rec in log_slice(idx.dir, pos, hi)? {
+            count_vocab(rec.text, mut vocab)
+        }
+        pos = hi
+    }
+    for w in unknown {
+        if best_correction(w, vocab) is .Some(fix) {
+            fixes.insert(w.clone(), fix.clone())
+        }
+    }
+    fixes
+}
+
 priv fn dot_i8_simd(mat: [i8], base: u64, qv: [i8], dims: u64) -> i32 {
     let acc0 = std.simd.i32x8.splat(0)
     let acc1 = std.simd.i32x8.splat(0)
@@ -166,6 +258,12 @@ priv fn embed_backlog(
     }
 }
 
+@derive(Copy)
+priv struct DenseCoverage {
+    scored_any: bool,
+    complete: bool,
+}
+
 priv fn dense_scan(
     idx: SearchIndex,
     enc: BertEncoder,
@@ -173,11 +271,18 @@ priv fn dense_scan(
     total: u64,
     skip: Set<u64>,
     mut scores: Map<u64, f64>,
-) -> bool needs { SqliteNative } fails { SqliteError } {
+) -> DenseCoverage needs { SqliteNative } fails { SqliteError } {
     let table = idx.load_vectors(total, BERT_DIMS)?
     let n = table.ids.len()
-    if n == 0 {
-        return false
+    let has_eligible = for row in 0..n {
+        if !skip.contains(table.ids[row]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_eligible {
+        return DenseCoverage { scored_any: false, complete: false }
     }
     let q_vec = enc.embed_one("${QUERY_PROMPT}${query}")
     let qv = q_vec.view_of()
@@ -196,25 +301,32 @@ priv fn dense_scan(
             cand.push(ScoredHit { id: id, score: cos })
         }
     }
-    cand.sort_by { a, b =>
-        if a.score > b.score {
-            Ordering.Less
-        } else if a.score < b.score {
-            Ordering.Greater
-        } else if a.id < b.id {
-            Ordering.Less
-        } else if a.id > b.id {
-            Ordering.Greater
-        } else {
-            Ordering.Equal
-        }
-    }
+    cand.sort_by { a, b => hit_order(a, b) }
     let top_n = std.num.min(cand.len(), 100)
     for rank in 0..top_n {
         let c = cand[rank]
         add_score(mut scores, c.id, c.score + 0.05 / (11.0 + rank.to_f64()))
     }
-    true
+    DenseCoverage { scored_any: true, complete: n == total }
+}
+
+priv fn phrase_if_usable(cleaned: str) -> Option<str> {
+    let phrase_parts = std.text.split_whitespace(std.text.lower(cleaned))
+    let phrase = std.text.join(phrase_parts, " ")
+    let phrase_toks = find_words(phrase)
+    let all_stop = !phrase_toks.is_empty()
+    for t in phrase_toks {
+        if !is_stopword(t) {
+            all_stop = false
+            break
+        }
+    }
+    let phrase_chars = count_chars(phrase)
+    if phrase_chars > 2 && phrase_chars <= 80 && !all_stop {
+        .Some(phrase)
+    } else {
+        .None
+    }
 }
 
 priv fn run_search_on_index(
@@ -225,60 +337,74 @@ priv fn run_search_on_index(
     skip: Set<u64>,
     backfill: bool,
 ) -> SearchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError, SqliteError } {
-    let terms = search_terms(query)
-    let phrase_parts = std.text.split_whitespace(std.text.lower(terms.cleaned))
-    let phrase = std.text.join(phrase_parts, " ")
-
     let _ = idx.sync()?
+    let typed = search_terms(query)
+    let orig_cleaned = typed.cleaned.clone()
+    let correctable = typed.correctable_words()
+    let fixes = find_typo_fixes(idx, correctable.view_of(), total)?
+    let query_rewritten = !fixes.is_empty()
+    let terms = if query_rewritten { typed.corrected(fixes) } else { typed }
+
     let scores: Map<u64, f64> = Map.new()
-    let bm25_weight = if terms.idents.len() > 0 { 0.6 } else { 0.25 }
+    let needles = terms.idents.clone()
+    if phrase_if_usable(orig_cleaned) is .Some(orig_phrase) {
+        needles.push(orig_phrase)
+    }
+    let needle_hits = idx.literals(needles.view_of(), total)?
+    let ident_hits = needle_hits.view_of()[0..terms.idents.len()]
+    let orig_phrase_hits = needle_hits.view_of()[terms.idents.len()..needles.len()]
+    let has_rare_ident = false
+    for hits in ident_hits {
+        if hits.len() > 0 && hits.len() <= RARE_IDENT_HITS {
+            has_rare_ident = true
+        }
+    }
+    let bm25_weight = if has_rare_ident { BM25_WEIGHT_RARE_IDENT } else { BM25_WEIGHT }
     let kw_hits = idx.keywords(terms.words.view_of(), total)?
     apply_ranked(kw_hits.view_of(), bm25_weight, 0.15, mut scores)
 
-    let phrase_toks = find_words(phrase)
-    let all_stop = !phrase_toks.is_empty()
-    for t in phrase_toks {
-        if !is_stopword(t) {
-            all_stop = false
-            break
-        }
-    }
-    let phrase_chars = count_chars(phrase)
-    let needles = terms.idents.clone()
-    if phrase_chars > 2 && phrase_chars <= 80 && !all_stop {
-        needles.push(phrase)
-    }
     let literal_count: u64 = 0
-    let literal_ids = idx.literals(needles.view_of(), total)?
-    for k in 0..literal_ids.len() {
-        let is_phrase = k == terms.idents.len()
-        if is_phrase {
-            literal_count = literal_ids[k].len()
+    for hits in ident_hits {
+        let bonus = ident_bonus(hits.len())
+        for id in hits {
+            add_score(mut scores, id, bonus)
         }
-        for id in literal_ids[k] {
-            add_score(mut scores, id, if is_phrase { 0.5 } else { 0.3 })
+    }
+    for hits in orig_phrase_hits {
+        literal_count = hits.len()
+        for id in hits {
+            add_score(mut scores, id, 0.5)
+        }
+    }
+    if query_rewritten && literal_count == 0 {
+        if phrase_if_usable(terms.cleaned) is .Some(fixed_phrase) {
+            for id in idx.literals([fixed_phrase], total)?[0] {
+                add_score(mut scores, id, 0.5)
+            }
         }
     }
 
     let engine = SearchEngine.Keyword
+    let full_dense = false
     if total > 0 {
         if load_encoder() is .Some(enc) {
-            let dense_ok = try {
+            let cov = try {
                 if backfill && idx.persistent {
                     embed_backlog(idx, enc, EMBED_BUDGET_NS)?
                 }
                 dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
             } catch {
-                AppError { .. } => false,
+                AppError { .. } => DenseCoverage { scored_any: false, complete: false },
                 SqliteError { code, message } => {
                     if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
                         fail SqliteError { code: code, message: message }
                     }
-                    false
+                    DenseCoverage { scored_any: false, complete: false }
                 }
             }
-            if dense_ok {
+            if cov.scored_any {
                 engine = SearchEngine.Hybrid
+                full_dense = cov.complete
             }
         }
     }
@@ -289,22 +415,15 @@ priv fn run_search_on_index(
             continue
         }
         let s = scores.get(k) catch { NotFound { .. } => 0.0 }
-        ranked.push(ScoredHit { id: k, score: s })
+        ranked.push(ScoredHit { id: k, score: s + recency_bonus(k, total) })
     }
-    ranked.sort_by { a, b =>
-        if a.score > b.score {
-            Ordering.Less
-        } else if a.score < b.score {
-            Ordering.Greater
-        } else if a.id > b.id {
-            Ordering.Less
-        } else if a.id < b.id {
-            Ordering.Greater
-        } else {
-            Ordering.Equal
-        }
+    ranked.sort_by { a, b => hit_order(a, b) }
+    let kept = if engine == SearchEngine.Hybrid && full_dense {
+        count_above_hybrid_floor(ranked.view_of())
+    } else {
+        ranked.len()
     }
-    let take = std.num.min(ranked.len(), limit)
+    let take = std.num.min(kept, limit)
     SearchResult {
         hits: ranked.slice(0, take),
         engine: engine,
