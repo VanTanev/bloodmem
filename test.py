@@ -1157,6 +1157,13 @@ if MODELS_ENV:
         f.truncate(os.path.getsize(f.name) - 320)
     r = run("recall", question, store=dh, models=MODELS_ENV)
     check(r.stdout == hybrid_locked, "locked hybrid search differs:\n" + hybrid_locked + r.stdout)
+    dm = tempfile.mkdtemp(prefix="optmem-memory-index-")
+    run("note", "a task that has no index directory", store=dm)
+    open(os.path.join(dm, ".search"), "w").close()
+    r = run("recall", "task index", store=dm, models=MODELS_ENV)
+    check(r.returncode == 0 and r.stdout.startswith("#0 ") and "keyword search" in r.stdout,
+          "a rebuild in memory must stay on keywords: " + r.stdout + r.stderr)
+    shutil.rmtree(dm)
     shutil.rmtree(dh)
 
 # URL parsing in search queries

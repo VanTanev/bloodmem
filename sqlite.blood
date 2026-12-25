@@ -20,7 +20,7 @@ pub shareable extern service SqliteNative {
     /// and RESERVED locks; fails beside PENDING and EXCLUSIVE, on a hot journal, and on a WAL database.
     /// Sets a 100ms busy timeout, writes non-zero handle to `out_db`; returns SQLite rc.
     fn open_overlay(path: [u8], mut out_db: u64) -> i32 = "bm_sqlite_open_overlay";
-    /// Replaces the busy timeout of `db` with `ms`; returns SQLite rc.
+    /// Replaces the busy timeout of `db` with `ms` (borrows `db` during call); returns SQLite rc.
     fn set_busy_timeout(db: u64, ms: i32) -> i32 = "bm_sqlite_set_busy_timeout";
     /// Closes `db` via `sqlite3_close_v2` (consumes handle); returns SQLite rc.
     fn close(db: u64) -> i32 = "bm_sqlite_close";

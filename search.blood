@@ -141,11 +141,12 @@ priv fn embed_backlog(
     idx: SearchIndex,
     enc: BertEncoder,
     budget_ns: u64,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+    max_missing: u64,
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
     idx.ensure_model_tag(enc.tag)?
     let missing = idx.missing_vec_ids(BERT_DIMS)?
-    if missing.len() == 0 {
-        return
+    if missing.len() > max_missing {
+        return false
     }
     let t0 = std.sys.Clock.now()
     let pos: u64 = 0
@@ -166,14 +167,6 @@ priv fn embed_backlog(
         }
         pos = hi
     }
-}
-
-priv fn try_complete_vectors(idx: SearchIndex, enc: BertEncoder) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
-    idx.ensure_model_tag(enc.tag)?
-    if idx.missing_vec_ids(BERT_DIMS)?.len() > EMBED_BATCH {
-        return false
-    }
-    embed_backlog(idx, enc, EMBED_BUDGET_NS)?
     true
 }
 
@@ -228,13 +221,20 @@ priv fn dense_scan(
     true
 }
 
+@derive(Copy)
+priv enum VectorFill {
+    Skip,
+    Backlog,
+    AtMostOneBatch,
+}
+
 priv fn run_search_on_index(
     idx: SearchIndex,
     query: str,
     total: u64,
     limit: u64,
     skip: Set<u64>,
-    backfill: bool,
+    fill: VectorFill,
 ) -> SearchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { SqliteError } {
     let terms = search_terms(query)
     let phrase_parts = std.text.split_whitespace(std.text.lower(terms.cleaned))
@@ -272,11 +272,10 @@ priv fn run_search_on_index(
     if total > 0 {
         if load_encoder() is .Some(enc) {
             let dense_ok = try {
-                let vectors_ok = true
-                if !idx.persistent {
-                    vectors_ok = try_complete_vectors(idx, enc)?
-                } else if backfill {
-                    embed_backlog(idx, enc, EMBED_BUDGET_NS)?
+                let vectors_ok = match fill {
+                    .Skip => true,
+                    .Backlog => embed_backlog(idx, enc, EMBED_BUDGET_NS, std.u64.MAX)?,
+                    .AtMostOneBatch => embed_backlog(idx, enc, EMBED_BUDGET_NS, EMBED_BATCH)?,
                 }
                 vectors_ok && dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
             } catch {
@@ -369,8 +368,9 @@ pub fn search_memories(
     let persistent_res: Option<SearchResult> = try {
         let idx = SearchIndex.open(d, false)?
         defer { SearchIndex.close(move idx) }
+        let fill = if backfill && idx.persistent { VectorFill.Backlog } else { VectorFill.Skip }
         match sync_or_yield(idx)? {
-            .Synced => .Some(run_search_on_index(idx, query, total, limit, skip, backfill)?),
+            .Synced => .Some(run_search_on_index(idx, query, total, limit, skip, fill)?),
             .LockedMissingTail => .None,
         }
     } catch {
@@ -398,7 +398,7 @@ pub fn search_memories(
             defer { SearchIndex.close(move idx) }
             if idx.is_log_prefix()? {
                 let _ = idx.sync()?
-                .Some(run_search_on_index(idx, query, total, limit, skip, false)?)
+                .Some(run_search_on_index(idx, query, total, limit, skip, .AtMostOneBatch)?)
             } else {
                 .None
             }
@@ -413,5 +413,5 @@ pub fn search_memories(
     let mem_idx = SearchIndex.open(d, true)?
     defer { SearchIndex.close(move mem_idx) }
     let _ = mem_idx.sync()?
-    run_search_on_index(mem_idx, query, total, limit, skip, false)?
+    run_search_on_index(mem_idx, query, total, limit, skip, .Skip)?
 }

@@ -22,6 +22,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Corrupt cache files, including negative FTS/vector rowids, out-of-range vector IDs, or wrong-length vector blobs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
    A cache that a search may read but not write (read-only, or locked by another process for more than 100 ms) is opened through the `bm-overlay` VFS in `c/bm_sqlite.c`: the missing log tail is added to pages in memory, the file never changes, and its SHARED lock is held until close.
    The overlay is used only when `is_log_prefix` holds (`meta.n` is within the log and the digest of that record matches), and it refuses a file with a hot journal or in WAL mode.
+   Corruption that only the overlay finds does not delete the file, because another process may hold its lock: the current call rebuilds in `:memory:`, and the next search that can write the cache and reads the damage deletes it.
    Everything else falls back to a full rebuild in `:memory:`: no cache yet, a cache that belongs to another log, a hot journal on a read-only store, a corrupt cache, and an EXCLUSIVE lock, which hides the file and is waited on for 2 s first.
    Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `bmem wake` from waking a session.
 5. **WordPiece and BERT numerical parity.**
