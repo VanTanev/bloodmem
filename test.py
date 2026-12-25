@@ -1163,6 +1163,7 @@ if MODELS_ENV:
 
     # Partial-backfill regression: unembedded older keyword matches survive while newest rows embed
     dp = tempfile.mkdtemp(prefix="optmem-partial-hybrid-")
+    run("init", store=dp)
     with open(os.path.join(dp, "seed.txt"), "w", encoding="utf-8") as f:
         f.write("2026-01-01 quokka enclosure gate needs the zirconium hinge replaced\n")
         f.write("2026-01-02 quokka gate hinge inspection scheduled before spring\n")
@@ -1179,6 +1180,7 @@ if MODELS_ENV:
 
     # Substring preservation under hybrid search: "graph" matches GraphQL and must not rewrite to "grape"
     dg = tempfile.mkdtemp(prefix="optmem-sub-hybrid-")
+    run("init", store=dg)
     run("note", "GraphQL outage broke schema traffic on port 4000", store=dg)
     run("note", "green grape harvest started early in autumn", store=dg)
     run("note", "purple grape varieties stored in cellar", store=dg)

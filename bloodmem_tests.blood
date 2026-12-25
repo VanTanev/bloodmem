@@ -521,6 +521,7 @@ test "search corrects a mistyped word, preserves substring matches, keeps keywor
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
         let d = tmp.path()
         std.sys.Fs.make_dir_all(tree_dir(d))?
+        std.sys.Fs.write(log_path(d), [])?
         let entries: Vec<PendingEntry> = [
             PendingEntry { date: "2026-12-24", text: "pgbouncer runs in transaction mode" },
             PendingEntry { date: "2026-12-24", text: "the harbor crane needs grease" },
