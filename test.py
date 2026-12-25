@@ -542,7 +542,6 @@ r = run("zoom", "0-18446744073709551615")
 check(r.returncode == 1 and "is not a block" in r.stderr,
       "zoom u64.MAX must fail cleanly, not trap: " + r.stderr)
 
-# a lost summary file is reported, never compressed again by accident
 def check_lost(r, code, name, store, what):
     text = r.stdout + r.stderr
     check(r.returncode == code and "%s, a file of finished summaries, is missing from %s." % (name, store) in text
@@ -612,7 +611,6 @@ check("Nothing left to compress." in r.stdout and tree_bytes(dl) == full,
       "the rebuild after a restart failed: " + r.stdout + r.stderr)
 shutil.rmtree(dl)
 
-# no summaries above the missing file: a level that was never reached
 dl = tempfile.mkdtemp(prefix="optmem-unreached-")
 write_synthetic_store(dl, 400)
 os.remove(os.path.join(dl, "TREE", "256"))

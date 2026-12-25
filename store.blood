@@ -949,7 +949,6 @@ pub fn parse_block_id(s: str) -> Block fails { AppError } {
 }
 
 /// The smallest block size whose `TREE` file is missing while a larger size has summaries.
-/// Levels fill in ascending order and `forget` keeps the files, so such a file was lost.
 pub fn lost_level(d: str) -> Option<u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let total = log_len(d)?
     let size: u64 = 1
