@@ -34,6 +34,7 @@ pub struct PageCursor {
 pub struct RecallRequest {
     pub mode: RecallMode,
     pub query: str,
+    pub sensitive: bool,
     pub limit: Option<u64>,
     pub bytes: Option<u64>,
     pub since: Option<str>,
@@ -43,13 +44,16 @@ pub struct RecallRequest {
 
 pub struct WakeRequest {
     pub task: Option<str>,
+    pub sensitive: bool,
     pub bytes: Option<u64>,
+    pub plan: Option<str>,
     pub part: u64,
     pub total: Option<u64>,
 }
 
+@derive(Copy)
 pub struct ConfigChange {
-    pub name: str,
+    pub knob: Knob,
     pub value: Option<u64>,
 }
 
@@ -98,11 +102,12 @@ pub fn command_table() -> Vec<CommandSpec> {
         },
         CommandSpec {
             name: "wake",
-            synopsis: ["wake [--for TASK] [--bytes N] [PART [T]]"],
+            synopsis: ["wake [--for TASK] [--bytes N] [--plan DIGEST] [PART [T]]"],
             summary: "read your memory, first in every session",
             options: [
                 value_option("--for", "TASK", "a shorter cover plus the memories that match TASK; - reads TASK from stdin, at most $STDIN_MAX bytes"),
                 value_option("--bytes", "N", "print at most N bytes per part, headers included; a positive whole number"),
+                value_option("--plan", "DIGEST", "page-plan digest printed by part 1; verifies part continuations against drift"),
             ],
             details: [
                 "PART  the part to print, from 1. The default is 1.",
@@ -510,6 +515,13 @@ priv fn parse_wake(spec: CommandSpec, p: ParsedArgs, me: str) -> WakeRequest fai
         fail AppError { message: "wake takes at most a part and a memory count, but got ${p.operands.len()} operands. Quote the task. Run: $me wake --for ${host_shell().quote("proxy rotation")}" }
     }
     let task = p.values.get_cloned("--for")
+    let sensitive = if task is .Some(t) { is_sensitive_query(t) } else { false }
+    let plan = p.values.get_cloned("--plan")
+    if plan is .Some(raw) {
+        if raw.len() != CURSOR_DIGEST_LEN || !is_lower_hex(raw) {
+            fail AppError { message: "${echo_input(raw)} is not a wake plan digest. Copy the whole command that part 1 printed, or start again. Run: $me wake" }
+        }
+    }
     let part: u64 = 1
     let total: Option<u64> = .None
     if p.operands.get_view(0) is .Some(raw) {
@@ -528,7 +540,7 @@ priv fn parse_wake(spec: CommandSpec, p: ParsedArgs, me: str) -> WakeRequest fai
         }
         total = .Some(n)
     }
-    WakeRequest { task: task, bytes: count_value(spec, p, "--bytes", me)?, part: part, total: total }
+    WakeRequest { task: task, sensitive: sensitive, bytes: count_value(spec, p, "--bytes", me)?, plan: plan, part: part, total: total }
 }
 
 priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest fails { AppError } {
@@ -544,6 +556,7 @@ priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest
     if query.trim().is_empty() {
         fail AppError { message: "recall needs words or a pattern. Run: ${spec.example(me)}" }
     }
+    let sensitive = is_sensitive_query(query)
     let mode = RecallMode.Search
     if p.has("--regex") {
         if p.operands.len() != 1 {
@@ -560,6 +573,9 @@ priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest
     }
     if mode == RecallMode.Search {
         query = one_line(query)
+        if is_sensitive_query(query) {
+            sensitive = true
+        }
         if query.is_empty() {
             fail AppError { message: "recall needs words or a pattern. Run: ${spec.example(me)}" }
         }
@@ -575,6 +591,7 @@ priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest
     let req = RecallRequest {
         mode: mode,
         query: query,
+        sensitive: sensitive,
         limit: count_value(spec, p, "--limit", me)?,
         bytes: count_value(spec, p, "--bytes", me)?,
         since: since,
@@ -602,21 +619,21 @@ priv fn parse_config(p: ParsedArgs, me: str) -> Vec<ConfigChange> fails { AppErr
             }
         }
         let name = std.text.ascii_upper_str(a[0..eq].trim())
-        if !is_valid_knob(name) {
+        let .Some(knob) = Knob.from_name(name) else {
             fail AppError { message: "${echo_input(a[0..eq])} is not a size. Names: ${knob_names_csv()}. Run: $me config" }
         }
-        if !seen.insert(name.clone()) {
-            fail AppError { message: "$name is given twice. Give it once. Run: $me config" }
+        if !seen.insert(knob.as_name()) {
+            fail AppError { message: "${knob.as_name()} is given twice. Give it once. Run: $me config" }
         }
         let raw = a[eq + 1..a.len()].trim()
         let value: Option<u64> = if raw.is_empty() {
             .None
         } else {
-            .Some(validate_knob(name, raw, "") catch {
+            .Some(validate_knob(knob, raw, "") catch {
                 AppError { message } => fail AppError { message: "$message Run: $me config" }
             })
         }
-        out.push(ConfigChange { name: name, value: value })
+        out.push(ConfigChange { knob: knob, value: value })
     }
     out
 }
@@ -735,7 +752,7 @@ pub fn read_text_operand(arg: str, config: Config) -> str needs { std.sys.Stdio 
     text
 }
 
-pub fn read_task(raw: str, me: str) -> str needs { std.sys.Stdio } fails { AppError } {
+pub fn read_task(raw: str, me: str) -> (str, bool) needs { std.sys.Stdio } fails { AppError } {
     let example = "Run: $me wake --for ${host_shell().quote("proxy rotation")}"
     let text = raw.clone()
     if raw == "-" {
@@ -744,9 +761,10 @@ pub fn read_task(raw: str, me: str) -> str needs { std.sys.Stdio } fails { AppEr
         }
         text = piped
     }
+    let sensitive = is_sensitive_query(text)
     let task = one_line(text)
     if task.is_empty() {
         fail AppError { message: "The task on stdin is empty. $example" }
     }
-    task
+    (task, sensitive || is_sensitive_query(task))
 }

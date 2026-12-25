@@ -137,8 +137,16 @@ priv fn cmd_init(d: str, me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
 }
 
 priv fn cmd_wake(d: str, me: str, cfg: Config, req: WakeRequest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
-    let task: Option<str> = if req.task is .Some(raw) { .Some(read_task(raw, me)?) } else { .None }
-    let out = wake_text(d, me, cfg, req, task)?
+    let task: Option<str> = .None
+    let sensitive = req.sensitive
+    if req.task is .Some(raw) {
+        let (t, s) = read_task(raw, me)?
+        task = .Some(t)
+        if s {
+            sensitive = true
+        }
+    }
+    let out = wake_text(d, me, cfg, req, task, sensitive)?
     write_stdout_line(out.text) catch {
         AppError { message } => {
             if out.handoff is .Some(path) {
@@ -190,6 +198,25 @@ priv fn cmd_next_nap(d: str, me: str, cfg: Config) needs { std.sys.Env, std.sys.
 priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, raw: str, check_only: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let total = log_len(d)?
     let id = "${blk.lo}-${blk.hi - 1}"
+    if check_only {
+        let text = checked_line(raw, me, "nap --check $id", cfg)?
+        let todo = pending_blocks(d, total, 1)?
+        let .Some(first) = todo.get_cloned(0) else {
+            write_stdout_line("The line fits (${text.len()} of ${cfg.entry_chars} bytes), and nothing is left to compress: 0 pending. Nothing was saved.")?
+            return
+        }
+        if blk != first {
+            if blk.hi > total || (tree_get(d, me, blk.lo, blk.hi)? is .None) {
+                fail AppError {
+                    message: "Wrong block: $id. Blocks are built in order; the next is ${first.lo}-${first.hi - 1}. Run: $me nap",
+                }
+            }
+            write_stdout_line("The line fits (${text.len()} of ${cfg.entry_chars} bytes), and $id is already settled. Nothing was saved.")?
+            return
+        }
+        write_stdout_line("The line fits $id: ${text.len()} of ${cfg.entry_chars} bytes. Nothing was saved.")?
+        return
+    }
     let todo = pending_blocks(d, total, 1)?
     let .Some(first) = todo.get_cloned(0) else {
         write_stdout_line("Nothing left to compress: 0 pending. Nothing was saved.")?
@@ -202,15 +229,8 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, raw: str, check_only: 
             }
         }
         write_stdout_line("$id is already settled. Nothing was saved.")?
-        if check_only {
-            return
-        }
     } else {
-        let text = checked_line(raw, me, if check_only { "nap --check $id" } else { "nap $id" }, cfg)?
-        if check_only {
-            write_stdout_line("The line fits $id: ${text.len()} of ${cfg.entry_chars} bytes. Nothing was saved.")?
-            return
-        }
+        let text = checked_line(raw, me, "nap $id", cfg)?
         if !tree_put(d, blk.lo, blk.hi, text)? {
             write_stdout_line("$id was settled or forgotten meanwhile. Nothing was saved.")?
         } else {
@@ -237,18 +257,19 @@ priv fn cmd_config(d: str, me: str, changes: [ConfigChange]) needs { std.sys.Env
     let report: Vec<str> = []
     let is_changed = false
     for change in changes {
-        let old = over.get_cloned(change.name)
-        let was = old ?? default_knob(change.name)
-        let now = change.value ?? default_knob(change.name)
+        let name = change.knob.as_name()
+        let old = over.get_cloned(name)
+        let was = old ?? change.knob.default_value()
+        let now = change.value ?? change.knob.default_value()
         if old != change.value {
             is_changed = true
         }
         if change.value is .Some(v) {
-            over.insert(change.name.clone(), v)
+            over.insert(name.clone(), v)
         } else {
-            let _ = over.remove(change.name)
+            let _ = over.remove(name)
         }
-        report.push(if was == now { "Unchanged ${change.name}: $now." } else { "Changed ${change.name}: $was to $now." })
+        report.push(if was == now { "Unchanged $name: $now." } else { "Changed $name: $was to $now." })
     }
     if changes.len() > 0 {
         let cfg = config_from_overrides(over)
@@ -302,12 +323,22 @@ priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.E
 }
 
 priv fn cmd_recall(d: str, me: str, cfg: Config, req: RecallRequest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
+    if req.full {
+        let listing = run_listing(d, me, req)?
+        let _ = listing.start()?
+        if listing.ids.is_empty() {
+            write_stdout_line(listing.empty_result())?
+            return
+        }
+        emit_full_recall(d, me, listing)?
+        return
+    }
     let text = recall_text(d, me, cfg, req)?
     if in_antigravity() && text.len() > AGY_STDOUT_CHARS {
         let path = write_handoff("bloodmem-recall-", "$text\n") catch {
             AppError { message } => {
                 let page: Option<str> = if req.page is .Some(c) { .Some(c.to_str()) } else { .None }
-                fail AppError { message: "$message\nTo print pages instead, run: ${req.with_bytes(7500).command(me, page)}" }
+                fail AppError { message: "$message\nTo print pages instead, run: ${req.with_bytes(HANDOFF_FALLBACK_BYTES).command(me, page)}" }
             }
         }
         let lines = text.split("\n")

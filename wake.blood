@@ -21,13 +21,14 @@ priv fn paginate(lines: [str], cap_chars: u64, cap_lines: u64) -> Vec<Vec<str>> 
 }
 
 priv struct WakeBody {
-    lines: Vec<str>,
-    cover_lines: u64,
+    cover: Vec<str>,
+    search: Vec<str>,
     search_error: Option<str>,
 }
 
 pub struct WakeFrame {
     pub again: str,
+    pub plan: str,
     pub total: u64,
     pub line_count: u64,
     pub body_bytes: u64,
@@ -36,7 +37,7 @@ pub struct WakeFrame {
 }
 
 priv fn WakeFrame.next_line(f: WakeFrame, k: u64) -> str {
-    "Not awake yet. Run: ${f.again} ${k + 1} ${f.total}"
+    "Not awake yet. Run: ${f.again} --plan ${f.plan} ${k + 1} ${f.total}"
 }
 
 pub fn WakeFrame.head(f: WakeFrame, k: u64, first: u64, last: u64) -> str {
@@ -49,7 +50,7 @@ pub fn WakeFrame.head(f: WakeFrame, k: u64, first: u64, last: u64) -> str {
 
 pub fn WakeFrame.foot(f: WakeFrame, k: u64, first: u64, last: u64) -> str {
     if k < f.parts {
-        return "Part $k of ${f.parts}, lines $first-$last of ${f.line_count}.\n${f.next_line(k)}"
+        return "Part $k of ${f.parts}, lines $first-$last of ${f.line_count}, ${f.body_bytes} bytes in all.\n${f.next_line(k)}"
     }
     "You are awake."
 }
@@ -58,6 +59,7 @@ pub fn WakeFrame.widest(f: WakeFrame, last_extra: u64) -> u64 {
     let n = f.line_count
     let wide = WakeFrame {
         again: f.again.clone(),
+        plan: "0000000000000000",
         total: f.total,
         line_count: n,
         body_bytes: f.body_bytes,
@@ -75,12 +77,24 @@ priv fn task_lines(
     cfg: Config,
     total: u64,
     task: str,
+    sensitive: bool,
     shown: Set<u64>,
     k: u64,
 ) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError, SqliteError } {
+    let place = redact(pretty_path(d))
+    let is_sens = sensitive || is_sensitive_query(task)
+    let shown_q = if is_sens { REDACTED } else { echo_input(task) }
     let res = search_memories(d, task, IdScope.all(total), cfg.for_hits, shown, k == 1)?
+    let eng = search_engine_label(res.engine, res.full_dense)
     if res.hits.is_empty() {
-        return ["Memories that match your task: 0 of the ${res.searched_count} that the cover does not show word for word."]
+        let next = if is_sens {
+            topic_search_command(me, "proxy rotation", .None, .None, false)
+        } else {
+            topic_search_command(me, task, .None, .None, false)
+        }
+        return [
+            "Memories that match your task ($eng): 0 of the ${res.searched_count} in $place outside the cover for \"$shown_q\", all dates. To search again, run: $next",
+        ]
     }
     let ids = [h.id for h in res.hits]
     ids.sort()
@@ -91,19 +105,19 @@ priv fn task_lines(
     }
     let more = ""
     if res.eligible_count > ids.len() {
-        more = " For more, run: ${topic_search_command(me, task, .Some(50))}"
+        more = " For more, run: ${topic_search_command(me, task, .Some(50), .None, is_sens)}"
     }
-    let out: Vec<str> = ["Memories that match your task, oldest first (${res.engine.as_label()} search): $count.$more"]
+    let out: Vec<str> = ["Memories that match your task, oldest first ($eng): $count.$more"]
     for id in ids {
         out.push(log_get(d, id)?.shown())
     }
     out
 }
 
-priv fn wake_command(me: str, task: Option<str>, bytes: Option<u64>) -> str {
+priv fn wake_command(me: str, task: Option<str>, sensitive: bool, bytes: Option<u64>) -> str {
     let args: Vec<str> = ["wake"]
     if task is .Some(t) {
-        let shown = if is_sensitive_query(t) { "<the same task>" } else { t }
+        let shown = if sensitive || is_sensitive_query(t) { "<the same task>" } else { t }
         if shown.starts_with("-") {
             args.push("--for=$shown")
         } else {
@@ -124,15 +138,16 @@ priv fn build_body(
     cfg: Config,
     total: u64,
     task: Option<str>,
+    sensitive: bool,
     k: u64,
     again: str,
 ) -> WakeBody needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError } {
     let budget = if task is .Some(_) { cfg.for_lines - cfg.for_hits } else { cfg.wake_lines }
-    let lines: Vec<str> = []
+    let cover_rows: Vec<str> = []
     let shown: Set<u64> = Set.new()
     for blk in cover(total, budget) {
         if blk.hi - blk.lo == 1 {
-            lines.push(log_get(d, blk.lo)?.shown())
+            cover_rows.push(log_get(d, blk.lo)?.shown())
             let _ = shown.insert(blk.lo)
             continue
         }
@@ -149,13 +164,13 @@ priv fn build_body(
         let .Some(summary) = found else {
             fail AppError { message: "The summary of #$id is blank. ${repair_order(me, blk.lo, blk.hi)}" }
         }
-        lines.push("#$id ${redact(summary)}")
+        cover_rows.push("#$id ${redact(summary)}")
     }
-    let cover_lines = lines.len()
+    let search_rows: Vec<str> = []
     let search_error: Option<str> = .None
     if task is .Some(t) {
         if shown.len() < total {
-            let found = try { task_lines(d, me, cfg, total, t, shown, k)? } catch {
+            let found = try { task_lines(d, me, cfg, total, t, sensitive, shown, k)? } catch {
                 AppError { message } => {
                     search_error = .Some(message)
                     Vec.new<str>()
@@ -166,12 +181,22 @@ priv fn build_body(
                 }
             }
             if search_error is .Some(_) {
-                lines.push("The search for your task is unavailable. The cover above is complete without it.")
+                search_rows.push("The search for your task is unavailable. The cover above is complete without it.")
             }
-            lines.append_move(move found)
+            search_rows.append_move(move found)
+        } else {
+            let place = redact(pretty_path(d))
+            let is_sens = sensitive || is_sensitive_query(t)
+            let shown_q = if is_sens { REDACTED } else { echo_input(t) }
+            let next = if is_sens {
+                topic_search_command(me, "proxy rotation", .None, .None, false)
+            } else {
+                topic_search_command(me, t, .None, .None, false)
+            }
+            search_rows.push("Memories that match your task (all in cover): 0 of 0 outside the cover in $place for \"$shown_q\", all dates. To search directly, run: $next")
         }
     }
-    WakeBody { lines: lines, cover_lines: cover_lines, search_error: search_error }
+    WakeBody { cover: cover_rows, search: search_rows, search_error: search_error }
 }
 
 pub struct WakeOutput {
@@ -189,50 +214,20 @@ priv fn plan_digest(parts: [Vec<str>]) -> str {
         }
         buf.push_byte(12u8)
     }
-    hex_sha1(buf.view_of())
+    fingerprint_hex(buf.view_of())
 }
 
-priv fn plan_key(total: u64, task: Option<str>, bytes: Option<u64>) -> str {
-    let limit = if bytes is .Some(n) { "$n" } else { "none" }
-    let topic = if task is .Some(t) { "for $t" } else { "bare" }
-    let buf = std.bytes.of_str("$total\n$limit\n$topic")
-    hex_sha1(buf.view_of())
-}
-
-priv fn plan_path(d: str, key: str) -> str {
-    std.path.join(std.path.join(d, SEARCH_DIR), "wake-${key[0..2]}")
-}
-
-priv const HANDOFF_FALLBACK_BYTES: u64 = 7500
-
-priv fn save_plan(d: str, key: str, plan: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.make_dir_all(std.path.join(d, SEARCH_DIR))?
-        std.sys.Fs.write(plan_path(d, key), std.bytes.of_str("$key $plan\n"))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn saved_plan(d: str, key: str) -> Option<str> needs { std.sys.Fs } {
-    let line = std.sys.Fs.read_text(plan_path(d, key)) catch {
-        std.sys.IoError { .. } => return .None,
-        std.Malformed { .. } => return .None,
-    }
-    let fields = std.text.split_whitespace(line)
-    if fields.len() == 2 && fields[0] == key { .Some(fields[1].clone()) } else { .None }
-}
+pub const HANDOFF_FALLBACK_BYTES: u64 = 7500
 
 priv fn handoff_note(path: str, text: str, frame: WakeFrame, k: u64, rows: u64) -> str {
     "Not awake yet. Part $k of ${frame.parts} (${plural(rows, "line")}, ${plural(frame.total, "memory")}, ${text.len() + 1} bytes) was written to:\n  $path\nRead the entire file with read_file before doing anything else."
 }
 
-priv fn too_small(me: str, task: Option<str>, cap: u64, needed: u64, config: Config) -> AppError {
+priv fn too_small(me: str, task: Option<str>, sensitive: bool, cap: u64, needed: u64, config: Config) -> AppError {
     if needed > config.part_chars {
         return AppError { message: "PART_CHARS=${config.part_chars} is too small for --bytes: this wake needs at least $needed bytes. Run: $me config PART_CHARS=$needed" }
     }
-    AppError { message: "--bytes $cap is too small: this wake needs at least $needed bytes. Run: ${wake_command(me, task, .Some(needed))}" }
+    AppError { message: "--bytes $cap is too small: this wake needs at least $needed bytes. Run: ${wake_command(me, task, sensitive, .Some(needed))}" }
 }
 
 pub fn wake_text(
@@ -241,6 +236,7 @@ pub fn wake_text(
     config: Config,
     req: WakeRequest,
     task: Option<str>,
+    sensitive: bool,
 ) -> WakeOutput needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError } {
     let now = log_len(d)?
     let k = req.part
@@ -253,7 +249,8 @@ pub fn wake_text(
             message: "FOR_HITS (${config.for_hits}) must be smaller than FOR_LINES (${config.for_lines}). Run: $me config FOR_LINES= FOR_HITS=",
         }
     }
-    let again = wake_command(me, task, req.bytes)
+    let is_sens = req.sensitive || sensitive
+    let again = wake_command(me, task, is_sens, req.bytes)
     if total == 0 {
         if k > 1 {
             fail AppError { message: "No part $k: the memory has 1 part. Run: $again" }
@@ -262,24 +259,30 @@ pub fn wake_text(
         if req.bytes is .Some(n) {
             let cap = std.num.min(n, config.part_chars)
             if text.len() + 1 > cap {
-                fail too_small(me, task, cap, text.len() + 1, config)
+                fail too_small(me, task, is_sens, cap, text.len() + 1, config)
             }
         }
         return WakeOutput { text: text, warning: .None, handoff: .None }
     }
-    let body = build_body(d, me, config, total, task, k, again)?
+    let body = build_body(d, me, config, total, task, is_sens, k, again)?
     let longest: u64 = 0
     let body_bytes: u64 = 0
-    for l in body.lines {
+    for l in body.cover {
         body_bytes += l.len() + 1
         longest = std.num.max(longest, l.len() + 1)
     }
+    for l in body.search {
+        body_bytes += l.len() + 1
+        longest = std.num.max(longest, l.len() + 1)
+    }
+    let line_count = body.cover.len() + body.search.len()
     let frame = WakeFrame {
         again: again.clone(),
+        plan: "0000000000000000",
         total: total,
-        line_count: body.lines.len(),
+        line_count: line_count,
         body_bytes: body_bytes,
-        cover_lines: body.cover_lines,
+        cover_lines: body.cover.len(),
         parts: 1,
     }
     let pending = pending_count(d, total)?
@@ -298,24 +301,49 @@ pub fn wake_text(
             use_files = true
         }
     }
-    let parts = if use_files {
-        paginate(body.lines.view_of(), AGY_FILE_CHARS, AGY_FILE_LINES)
-    } else {
-        paginate(body.lines.view_of(), row_cap, config.part_lines)
+    let part_cap_chars = if use_files { AGY_FILE_CHARS } else { row_cap }
+    let part_cap_lines = if use_files { AGY_FILE_LINES } else { config.part_lines }
+    let cover_parts = paginate(body.cover.view_of(), part_cap_chars, part_cap_lines)
+    let digest = plan_digest(cover_parts.view_of())
+    let parts = move cover_parts
+    if !body.search.is_empty() {
+        let search_parts = paginate(body.search.view_of(), part_cap_chars, part_cap_lines)
+        let merged_last = false
+        if !parts.is_empty() && !search_parts.is_empty() {
+            let last_idx = parts.len() - 1
+            let last_bytes: u64 = 0
+            for l in parts[last_idx] {
+                last_bytes += l.len() + 1
+            }
+            let s0_bytes: u64 = 0
+            for l in search_parts[0] {
+                s0_bytes += l.len() + 1
+            }
+            if parts[last_idx].len() + search_parts[0].len() <= part_cap_lines && last_bytes + s0_bytes <= part_cap_chars {
+                for l in search_parts[0] {
+                    parts[last_idx].push(l.clone())
+                }
+                for si in 1..search_parts.len() {
+                    parts.push(search_parts[si].clone())
+                }
+                merged_last = true
+            }
+        }
+        if !merged_last {
+            parts.append_move(move search_parts)
+        }
     }
     frame.parts = parts.len()
+    frame.plan = digest.clone()
     let warning: Option<str> = .None
-    let key = plan_key(total, task, req.bytes)
     if k > 1 {
-        if saved_plan(d, key) is .Some(plan) {
-            if plan != plan_digest(parts.view_of()) {
+        if req.plan is .Some(want) {
+            if want != digest {
                 fail AppError { message: "The memory context changed after part 1 was printed, so part $k no longer lines up with it. Start again at part 1. Run: $again" }
             }
         } else if req.total is .Some(_) {
-            warning = .Some("Could not check that part $k continues the part 1 you read. If a line number is missing, start again. Run: $again")
+            fail AppError { message: "Part $k needs the --plan digest that part 1 printed so BloodMem can verify continuity. Start again at part 1. Run: $again" }
         }
-    } else if parts.len() > 1 {
-        let _ = save_plan(d, key, plan_digest(parts.view_of()))
     }
     if k > parts.len() {
         fail AppError { message: "No part $k: the memory has ${plural(parts.len(), "part")}. Run: $again" }
@@ -334,20 +362,20 @@ pub fn wake_text(
         }
     }
     if body.search_error is .Some(message) {
-        warning = .Some("Search for your task failed: $message\nThe memory cover was delivered without it. To search again, run: ${topic_search_command(me, task ?? "<topic words>", .None)}")
+        warning = .Some("Search for your task failed: $message\nThe memory cover was delivered without it. To search again, run: ${topic_search_command(me, task ?? "<topic words>", .None, .None, is_sens)}")
     }
     if use_files || (agy && text.len() > AGY_STDOUT_CHARS) {
         let path = write_handoff("bloodmem-wake-", "$text\n") catch {
             AppError { message } => {
                 let size = std.num.max(HANDOFF_FALLBACK_BYTES, needed)
-                fail AppError { message: "$message\nTo print the parts instead, run: ${wake_command(me, task, .Some(size))}" }
+                fail AppError { message: "$message\nTo print the parts instead, run: ${wake_command(me, task, is_sens, .Some(size))}" }
             }
         }
         let note = handoff_note(path, text, frame, k, rows)
         if output_cap is .Some(cap) {
             if note.len() + 1 > cap {
                 let _ = drop_handoff(path)
-                fail too_small(me, task, cap, needed, config)
+                fail too_small(me, task, is_sens, cap, needed, config)
             }
         }
         return WakeOutput { text: note, warning: warning, handoff: .Some(path) }

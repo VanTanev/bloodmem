@@ -470,15 +470,70 @@ pub fn check_memory_text(raw: str, config: Config) -> str fails { AppError } {
     text
 }
 
-pub fn is_valid_knob(name: str) -> bool {
+@derive(Copy, std.Eq, std.Show)
+pub enum Knob {
+    WakeLines,
+    ForLines,
+    ForHits,
+    EntryChars,
+    PartChars,
+    PartLines,
+}
+
+pub fn Knob.from_name(name: str) -> Option<Knob> {
     match name {
-        "WAKE_LINES" | "FOR_LINES" | "FOR_HITS" | "ENTRY_CHARS" | "PART_CHARS" | "PART_LINES" => true,
-        _ => false,
+        "WAKE_LINES" => .Some(Knob.WakeLines),
+        "FOR_LINES" => .Some(Knob.ForLines),
+        "FOR_HITS" => .Some(Knob.ForHits),
+        "ENTRY_CHARS" => .Some(Knob.EntryChars),
+        "PART_CHARS" => .Some(Knob.PartChars),
+        "PART_LINES" => .Some(Knob.PartLines),
+        _ => .None,
+    }
+}
+
+pub fn Knob.as_name(k: Knob) -> str {
+    match k {
+        .WakeLines => "WAKE_LINES",
+        .ForLines => "FOR_LINES",
+        .ForHits => "FOR_HITS",
+        .EntryChars => "ENTRY_CHARS",
+        .PartChars => "PART_CHARS",
+        .PartLines => "PART_LINES",
+    }
+}
+
+pub fn Knob.default_value(k: Knob) -> u64 {
+    match k {
+        .WakeLines => DEFAULT_WAKE_LINES,
+        .ForLines => DEFAULT_FOR_LINES,
+        .ForHits => DEFAULT_FOR_HITS,
+        .EntryChars => DEFAULT_ENTRY_CHARS,
+        .PartChars => DEFAULT_PART_CHARS,
+        .PartLines => DEFAULT_PART_LINES,
     }
 }
 
 pub fn knob_names_csv() -> str {
     "WAKE_LINES, FOR_LINES, FOR_HITS, ENTRY_CHARS, PART_CHARS, PART_LINES"
+}
+
+pub fn fingerprint_hex(bytes: [u8]) -> str {
+    let h1: u64 = 2166136261u64
+    let h2: u64 = 33554467u64
+    for i in 0..bytes.len() {
+        let b = bytes[i].to_u64()
+        h1 = (h1 * 257u64 + b + 1u64) % 4294967291u64
+        h2 = (h2 * 65537u64 + b + 17u64) % 4294967279u64
+    }
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out = ""
+    for part in [h1, h2] {
+        for shift in [28u64, 24u64, 20u64, 16u64, 12u64, 8u64, 4u64, 0u64] {
+            out.push(digits[(part >> shift) & 15u64])
+        }
+    }
+    out
 }
 
 pub fn is_ascii_digits(s: str) -> bool {
@@ -489,17 +544,6 @@ pub fn is_ascii_digits(s: str) -> bool {
         }
     }
     !s.is_empty()
-}
-
-pub fn default_knob(name: str) -> u64 {
-    match name {
-        "WAKE_LINES" => DEFAULT_WAKE_LINES,
-        "FOR_LINES" => DEFAULT_FOR_LINES,
-        "FOR_HITS" => DEFAULT_FOR_HITS,
-        "ENTRY_CHARS" => DEFAULT_ENTRY_CHARS,
-        "PART_CHARS" => DEFAULT_PART_CHARS,
-        _ => DEFAULT_PART_LINES,
-    }
 }
 
 pub fn parse_positive_u64(s: str) -> Option<u64> {
@@ -516,15 +560,15 @@ pub fn parse_positive_u64(s: str) -> Option<u64> {
     .Some(v)
 }
 
-pub fn validate_knob(k: str, v: str, where_prefix: str) -> u64 fails { AppError } {
+pub fn validate_knob(k: Knob, v: str, where_prefix: str) -> u64 fails { AppError } {
     let parsed = parse_positive_u64(v)
     let .Some(val) = parsed else {
         fail AppError {
-            message: "${where_prefix}${k} must be a positive whole number, not '${echo_input(v)}'.",
+            message: "${where_prefix}${k.as_name()} must be a positive whole number, not '${echo_input(v)}'.",
         }
     }
     let top = std.num.min(TREE_REC - 8, LOG_REC - 40)
-    if k == "ENTRY_CHARS" && val > top {
+    if k == Knob.EntryChars && val > top {
         fail AppError {
             message: "${where_prefix}ENTRY_CHARS is at most $top: a memory has to fit the fixed-width records.",
         }
@@ -559,13 +603,13 @@ pub fn read_overrides(d: str) -> Map<str, u64> needs { std.sys.Env, std.sys.Fs }
         let v = line[eq_pos + 1..line.len()].trim()
         let line_no = idx + 1
         let where_prefix = "$pretty_p line $line_no: "
-        if !is_valid_knob(k) {
+        let .Some(knob) = Knob.from_name(k) else {
             fail AppError {
                 message: "${where_prefix}${echo_input(k)} is not a size. Delete the line, or name one of: ${knob_names_csv()}.",
             }
         }
-        let val = validate_knob(k, v, where_prefix)?
-        out.insert(k, val)
+        let val = validate_knob(knob, v, where_prefix)?
+        out.insert(knob.as_name(), val)
     }
     out
 }
@@ -974,16 +1018,22 @@ pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<LevelSuffix> needs { std.sys.E
         let gone = tree_suffixes(d, lo, hi)?
         for level in gone {
             let p = tree_path(d, level.size)
+            let target = level.lo / level.size * TREE_REC
             let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite) catch {
                 std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
             }
-            let trunc_res = try {
-                std.sys.Fs.truncate(fd, level.lo / level.size * TREE_REC)?
-                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            defer { std.sys.Fs.close_quiet(move fd) }
+            let fd_st = std.sys.Fs.stat_fd(fd) catch {
+                std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
             }
-            std.sys.Fs.close_quiet(move fd)
-            if trunc_res is .Err(e) {
-                fail io_app_error(e, p)
+            if fd_st.len < target || fd_st.len % TREE_REC != 0 {
+                fail AppError { message: "${redact(pretty_path(p))} changed size (${fd_st.len} bytes) before truncation." }
+            }
+            std.sys.Fs.truncate(fd, target) catch {
+                std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+            }
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch {
+                std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
             }
         }
         gone

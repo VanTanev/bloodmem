@@ -32,6 +32,13 @@ pub fn SearchEngine.as_label(e: SearchEngine) -> str {
     }
 }
 
+pub fn search_engine_label(engine: SearchEngine, full_dense: bool) -> str {
+    match engine {
+        .Keyword => "keyword search",
+        .Hybrid => if full_dense { "hybrid search" } else { "partial hybrid search" },
+    }
+}
+
 pub struct SearchResult {
     pub hits: Vec<ScoredHit>,
     pub engine: SearchEngine,
@@ -41,6 +48,7 @@ pub struct SearchResult {
     pub full_dense: bool,
     pub best_score: Option<f64>,
     pub unmatched_numbers: Vec<str>,
+    pub all_numbers_unmatched: bool,
 }
 
 pub fn SearchResult.is_weak(res: SearchResult) -> bool {
@@ -209,18 +217,20 @@ priv fn is_numbered(ident: str) -> bool {
     false
 }
 
-priv fn unmatched_numbers(idents: [str], hits: [Vec<u64>]) -> Vec<str> {
+priv fn unmatched_numbers(idents: [str], hits: [Vec<u64>]) -> (Vec<str>, bool) {
     let out: Vec<str> = []
+    let any_matched = false
     for i in 0..idents.len() {
         if !is_numbered(idents[i]) {
             continue
         }
         if !hits[i].is_empty() {
-            return []
+            any_matched = true
+        } else {
+            out.push(idents[i].clone())
         }
-        out.push(idents[i].clone())
     }
-    out
+    (out, !any_matched && !out.is_empty())
 }
 
 priv const VOCAB_CHUNK: u64 = 4096
@@ -508,6 +518,7 @@ priv fn run_search_on_index(
         promote_adjacent_newer_ties(mut ranked, kept)
     }
     let take = std.num.min(kept, limit)
+    let (missing_nums, all_nums_missing) = unmatched_numbers(terms.idents.view_of(), ident_hits.view_of())
     SearchResult {
         hits: ranked.slice(0, take),
         engine: engine,
@@ -516,7 +527,8 @@ priv fn run_search_on_index(
         searched_count: searched,
         full_dense: full_dense,
         best_score: best_score,
-        unmatched_numbers: unmatched_numbers(terms.idents.view_of(), ident_hits.view_of()),
+        unmatched_numbers: missing_nums,
+        all_numbers_unmatched: all_nums_missing,
     }
 }
 

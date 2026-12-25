@@ -504,12 +504,17 @@ test "a near-tied later neighbor moves up, and an unrelated hit between the two 
     }
 }
 
-test "a query is unmatched only when no memory holds any number that it names" {
-    assert(unmatched_numbers(["135923", "arktype"], [[], [4]]) == ["135923"])
-    assert(unmatched_numbers(["135923", "todd-12"], [[], [4]]) == [])
-    assert(unmatched_numbers(["135923", "todd-12"], [[], []]) == ["135923", "todd-12"])
-    assert(unmatched_numbers(["post-helm", "2026-12-01"], [[], []]) == [])
-    assert(unmatched_numbers([], []) == [])
+test "unmatched numbers report every missing ID while capping only when none match" {
+    let (u1, all1) = unmatched_numbers(["135923", "arktype"], [[], [4]])
+    assert(u1 == ["135923"] && all1)
+    let (u2, all2) = unmatched_numbers(["135923", "todd-12"], [[], [4]])
+    assert(u2 == ["135923"] && !all2)
+    let (u3, all3) = unmatched_numbers(["135923", "todd-12"], [[], []])
+    assert(u3 == ["135923", "todd-12"] && all3)
+    let (u4, all4) = unmatched_numbers(["post-helm", "2026-12-01"], [[], []])
+    assert(u4 == [] && !all4)
+    let (u5, all5) = unmatched_numbers([], [])
+    assert(u5 == [] && !all5)
 }
 
 test "a keyword match without a vector is credited, and no other memory is" {
@@ -578,6 +583,7 @@ priv fn listing_fixture(mode: RecallMode, n: u64, limit: Option<u64>) -> Listing
     let req = RecallRequest {
         mode: mode,
         query: "proxy rotation",
+        sensitive: false,
         limit: limit,
         bytes: .None,
         since: .None,
@@ -597,6 +603,7 @@ priv fn listing_fixture(mode: RecallMode, n: u64, limit: Option<u64>) -> Listing
         is_weak: false,
         literal_count: 30,
         unmatched_numbers: [],
+        all_numbers_unmatched: false,
         digest: digest,
     }
 }
@@ -624,6 +631,7 @@ test "only a complete hybrid search below the floor is weak" {
             full_dense: full_dense,
             best_score: .Some(best),
             unmatched_numbers: [],
+            all_numbers_unmatched: false,
         }
         assert(res.is_weak() == want)
     }

@@ -30,7 +30,14 @@ pub fn drop_handoff(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-pub fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+pub linear struct HandoffWriter {
+    pub path: str,
+    fd: std.os.Fd,
+    pub lines: u64,
+    pub bytes: u64,
+}
+
+pub fn HandoffWriter.open(prefix: str) -> HandoffWriter needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let base = temp_dir_base()
     if redact(base) != base {
         fail AppError {
@@ -39,22 +46,13 @@ pub fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys
     }
     let (pid, seed0) = std.sys.Fs.temp_seed(prefix)
     let seed = seed0
-    let body = std.bytes.of_str(text)
     for attempt in 0..64 {
         let name = "${prefix}${pid}_${seed}_${attempt}.txt"
         let full = std.path.join(base, name)
         let os_p = std.path.OsPath.from_str(full)
         let opened = try { std.sys.Fs.open_mode_os(os_p, std.sys.OpenHow.CreateNew, 384u32)? }
         match move opened {
-            .Ok(fd) => {
-                let wr = try { std.sys.Fs.write_all(fd, body.view_of())? }
-                std.sys.Fs.close_quiet(move fd)
-                if wr is .Err(e) {
-                    let _ = drop_handoff(full)
-                    fail io_app_error(e, full)
-                }
-                return full
-            }
+            .Ok(fd) => return HandoffWriter { path: full, fd: move fd, lines: 0, bytes: 0 },
             .Err(e) => {
                 if e.kind == std.sys.IoKind.Exists {
                     seed = seed + 1
@@ -65,4 +63,36 @@ pub fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys
         }
     }
     fail AppError { message: "Could not create temporary handoff file in $base." }
+}
+
+pub fn HandoffWriter.write_line(mut w: HandoffWriter, line: str) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let chunk = std.bytes.of_str("$line\n")
+    std.sys.Fs.write_all(w.fd, chunk.view_of()) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, w.path)
+    }
+    w.lines += 1
+    w.bytes += chunk.len()
+}
+
+pub fn HandoffWriter.finish(move w: HandoffWriter) -> (str, u64, u64) needs { std.sys.Fs } {
+    let HandoffWriter { path, fd, lines, bytes } = move w
+    std.sys.Fs.close_quiet(move fd)
+    (path, lines, bytes)
+}
+
+pub fn HandoffWriter.abort(move w: HandoffWriter) needs { std.sys.Fs } {
+    let HandoffWriter { path, fd, lines: _, bytes: _ } = move w
+    std.sys.Fs.close_quiet(move fd)
+    let _ = drop_handoff(path)
+}
+
+pub fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let w = HandoffWriter.open(prefix)?
+    errdefer { HandoffWriter.abort(move w) }
+    let body = std.bytes.of_str(text)
+    std.sys.Fs.write_all(w.fd, body.view_of()) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, w.path)
+    }
+    let (path, _, _) = HandoffWriter.finish(move w)
+    path
 }
