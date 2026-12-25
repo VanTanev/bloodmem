@@ -13,7 +13,7 @@ priv const IDENT_BONUS: f64 = 0.30
 priv const IDENT_IDF_PIVOT: f64 = 15.0
 priv const IDENT_IDF_SMOOTH: f64 = 7.5
 priv const RECENCY_BONUS: f64 = 0.10
-priv const HYBRID_FLOOR_SCORE: f64 = 0.50
+priv const HYBRID_FLOOR_SCORE: f64 = 0.55
 priv const HYBRID_FLOOR_OF_BEST: f64 = 0.50
 
 @derive(Copy, std.Eq, std.Show)

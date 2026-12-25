@@ -480,8 +480,8 @@ test "ranking weighs rare identifiers, prefers newer memories, and floors hybrid
     hits.sort_by { a, b => hit_order(a, b) }
     assert([h.id for h in hits] == [0, 9, 5, 1])
     assert(count_above_hybrid_floor(hits.view_of()) == 2)
-    assert(count_above_hybrid_floor([ScoredHit { id: 3, score: 0.8 }, ScoredHit { id: 2, score: 0.5 }, ScoredHit { id: 1, score: 0.49 }]) == 2)
-    assert(count_above_hybrid_floor([ScoredHit { id: 3, score: 0.49 }, ScoredHit { id: 2, score: 0.48 }]) == 1)
+    assert(count_above_hybrid_floor([ScoredHit { id: 3, score: 0.8 }, ScoredHit { id: 2, score: 0.55 }, ScoredHit { id: 1, score: 0.54 }]) == 2)
+    assert(count_above_hybrid_floor([ScoredHit { id: 3, score: 0.54 }, ScoredHit { id: 2, score: 0.53 }]) == 1)
     assert(count_above_hybrid_floor([]) == 0)
 }
 
@@ -580,9 +580,9 @@ priv fn fixture_rows(l: Listing, offset: u64) -> Vec<str> {
 test "only a complete hybrid search below the floor is weak" {
     let cases: [(f64, bool, bool); 6] = [
         (0.0, true, true),
-        (0.4999, true, true),
-        (0.5, true, false),
-        (0.5001, true, false),
+        (0.5499, true, true),
+        (0.55, true, false),
+        (0.5501, true, false),
         (0.1, false, false),
         (0.5, false, false),
     ]
