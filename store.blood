@@ -798,13 +798,12 @@ priv fn log_append_inner(
         let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite) catch {
             std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
         }
-        let write_res = try {
+        defer { std.sys.Fs.close_quiet(move fd) }
+        try {
             let _ = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, payload.view_of())?
             std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-        }
-        std.sys.Fs.close_quiet(move fd)
-        if write_res is .Err(e) {
-            fail io_app_error(e, p)
+        } catch {
+            std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
         }
         base
     } catch {
@@ -871,6 +870,7 @@ pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env
     let size = hi - lo
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
+        require_log(d, "bmem")?
         let p = tree_path(d, size)
         repair_file(p, TREE_REC)?
         if record_count(p, TREE_REC)? != lo / size {

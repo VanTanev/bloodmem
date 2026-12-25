@@ -227,6 +227,22 @@ with tempfile.TemporaryDirectory() as parent:
         check_no_log(subprocess.CompletedProcess(c, p.returncode, out, err), store, ["TREE"],
                      c[0] + " after the log vanished,")
 
+    if os.name != "nt":
+        import fcntl
+        for c in (["note", "x"], ["nap", "0-1", "x"], ["forget", "0-1"]):
+            store = os.path.join(parent, "locked-" + c[0])
+            write_synthetic_store(store, 2, fill_tree=False)
+            with open(os.path.join(store, ".lock"), "w") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                p = subprocess.Popen(memo + c, env=make_env(store=store), stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, encoding="utf-8")
+                time.sleep(0.3)
+                os.remove(os.path.join(store, "LOG.txt"))
+            out, err = p.communicate()
+            check_no_log(subprocess.CompletedProcess(c, p.returncode, out, err), store, [".lock", "TREE"],
+                         c[0] + " after the log vanished behind the lock,")
+            check(not os.listdir(os.path.join(store, "TREE")), c[0] + " wrote a summary without a log")
+
 with tempfile.TemporaryDirectory() as parent:
     store = os.path.join(parent, "bloodmem path é")
     entry = "lavender grows beside the gate"
