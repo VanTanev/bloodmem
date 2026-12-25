@@ -235,12 +235,6 @@ priv fn run_search_on_index(
     let kw_hits = idx.keywords(terms.words.view_of(), total)?
     apply_ranked(kw_hits.view_of(), bm25_weight, 0.15, mut scores)
 
-    let literal_count: u64 = 0
-    for ident in terms.idents {
-        for id in idx.literal(ident, total)? {
-            add_score(mut scores, id, 0.3)
-        }
-    }
     let phrase_toks = find_words(phrase)
     let all_stop = !phrase_toks.is_empty()
     for t in phrase_toks {
@@ -250,11 +244,19 @@ priv fn run_search_on_index(
         }
     }
     let phrase_chars = count_chars(phrase)
+    let needles = terms.idents.clone()
     if phrase_chars > 2 && phrase_chars <= 80 && !all_stop {
-        let lit_hits = idx.literal(phrase, total)?
-        literal_count = lit_hits.len()
-        for id in lit_hits {
-            add_score(mut scores, id, 0.5)
+        needles.push(phrase)
+    }
+    let literal_count: u64 = 0
+    let literal_ids = idx.literals(needles.view_of(), total)?
+    for k in 0..literal_ids.len() {
+        let is_phrase = k == terms.idents.len()
+        if is_phrase {
+            literal_count = literal_ids[k].len()
+        }
+        for id in literal_ids[k] {
+            add_score(mut scores, id, if is_phrase { 0.5 } else { 0.3 })
         }
     }
 

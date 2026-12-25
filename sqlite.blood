@@ -179,6 +179,17 @@ pub fn SqliteStmt.col_str(st: SqliteStmt, col: i32) -> str needs { SqliteNative 
     }
 }
 
+/// Copies the raw bytes of text column `col` to the start of `buf`, which grows when it is too
+/// short, and returns their count.
+priv fn SqliteStmt.col_text_into(st: SqliteStmt, col: i32, mut buf: Vec<u8>) -> u64 needs { SqliteNative } {
+    let n = SqliteNative.col_bytes(st.raw, col)
+    buf.reserve(n)
+    while buf.len() < n {
+        buf.push(0u8)
+    }
+    SqliteNative.col_text_copy(st.raw, col, mut buf.items.slice_mut(0, n))
+}
+
 pub fn SqliteStmt.col_blob(st: SqliteStmt, col: i32) -> Vec<u8> needs { SqliteNative } {
     let n = SqliteNative.col_bytes(st.raw, col)
     let buf: Vec<u8> = Vec.with_capacity(n)
@@ -432,26 +443,126 @@ pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], total: u64) -> Vec<S
     out
 }
 
-pub fn SearchIndex.literal(idx: SearchIndex, needle: str, total: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
-    let out: Vec<u64> = []
-    if needle.is_empty() || total == 0 {
-        return out
+/// The part of `needle` whose words FTS5 finds in every text that holds `needle`, or `.None`
+/// when that part has no ASCII word worth looking up.
+///
+/// `unicode61` ends a token at every ASCII byte that is not a letter or digit, and folds and
+/// stems each token on its own. The part of `needle` from its first to its last such byte
+/// therefore gives the same run of tokens in any text around it. The words outside that part can
+/// be pieces of longer words in the text, which stem to something else.
+priv fn inner_words(needle: str) -> Option<str> {
+    let lo = needle.len()
+    let hi: u64 = 0
+    let word_start: u64 = 0
+    let has_word = false
+    let worth_it = false
+    for i in 0..needle.len() {
+        let b = needle.byte(i)
+        if b == 0u8 {
+            // FTS5 reads a query only up to its first NUL.
+            return .None
+        }
+        if std.text.is_ascii_alnum(b) {
+            continue
+        }
+        if lo < i && i >= word_start + 2 && !is_stopword(needle[word_start..i].clone()) {
+            has_word = true
+        }
+        word_start = i + 1
+        if b < 128u8 {
+            lo = std.num.min(lo, i)
+            hi = i
+            // A word counts only once the part reaches past it.
+            worth_it = has_word
+        }
     }
-    let st = idx.db.prepare("SELECT rowid FROM fts WHERE rowid<? AND instr(lower(text), ?)>0")?
+    if worth_it { .Some(needle[lo..hi + 1].clone()) } else { .None }
+}
+
+/// For each needle, the ids below `total` whose indexed text holds it, ASCII case ignored.
+/// Needles must be lowercase.
+pub fn SearchIndex.literals(idx: SearchIndex, needles: [str], total: u64) -> Vec<Vec<u64>> needs { SqliteNative } fails { SqliteError } {
+    let out: Vec<Vec<u64>> = Vec.with_capacity(needles.len())
+    let to_scan: Vec<u64> = []
+    for k in 0..needles.len() {
+        let ids: Option<Vec<u64>> = .None
+        if inner_words(needles[k]) is .Some(words) {
+            ids = literal_among(idx, needles[k], words, total)?
+        }
+        if ids is .None {
+            to_scan.push(k)
+        }
+        out.push(ids ?? [])
+    }
+    if to_scan.len() > 0 {
+        literal_scan(idx, needles, to_scan.view_of(), total, mut out)?
+    }
+    out
+}
+
+/// Checks `needle` only against the rows that hold `words`, its `inner_words`. Returns `.None` when
+/// so many rows hold them that `literal_scan` is faster: a row costs about eight times as much here.
+priv fn literal_among(idx: SearchIndex, needle: str, words: str, total: u64) -> Option<Vec<u64>> needs { SqliteNative } fails { SqliteError } {
+    let out: Vec<u64> = []
+    let st = idx.db.prepare("SELECT rowid, instr(lower(text), ?)>0 FROM fts WHERE fts MATCH ? AND rowid<?")?
     defer { SqliteStmt.finalize(move st) }
-    st.bind_i64(1, total.to_i64())?
-    st.bind_str(2, needle)?
+    st.bind_str(1, needle)?
+    let esc = words.replace("\"", "\"\"")
+    st.bind_str(2, "\"$esc\"")?
+    st.bind_i64(3, total.to_i64())?
+    let rows_left = 16 + total / 8
     while true {
         let rc = st.step()
         if rc == SQLITE_ROW {
-            out.push(checked_rowid(st.col_i64(0), total)?)
+            if rows_left == 0 {
+                return .None
+            }
+            rows_left -= 1
+            if st.col_i64(1) != 0 {
+                out.push(checked_rowid(st.col_i64(0), total)?)
+            }
         } else if rc == SQLITE_DONE {
             break
         } else {
             fail db_errmsg(idx.db.raw, rc)
         }
     }
-    out
+    .Some(out)
+}
+
+/// Checks `needles[k]`, for each `k` in `which`, against every row in one pass, into `out[k]`.
+/// Reads `fts_content`, the table where FTS5 keeps the text: going through `fts` costs more per row.
+priv fn literal_scan(idx: SearchIndex, needles: [str], which: [u64], total: u64, mut out: Vec<Vec<u64>>) needs { SqliteNative } fails { SqliteError } {
+    let filters: Vec<regex.FastIcasePair> = Vec.with_capacity(which.len())
+    for k in which {
+        let needle: [u8] = needles[k]
+        filters.push(regex.fast_icase_pair_new(needle))
+    }
+    let st = idx.db.prepare("SELECT id, c0 FROM fts_content WHERE id<?")?
+    defer { SqliteStmt.finalize(move st) }
+    st.bind_i64(1, total.to_i64())?
+    let buf: Vec<u8> = []
+    while true {
+        let rc = st.step()
+        if rc == SQLITE_ROW {
+            let n = st.col_text_into(1, mut buf)
+            let text = buf.view_of()[0..n]
+            for j in 0..which.len() {
+                let needle: [u8] = needles[which[j]]
+                if needle.len() > n {
+                    continue
+                }
+                let starts = n - needle.len() + 1
+                if regex.fast_icase_find_from(text, 0, starts, needle, filters[j]) < starts {
+                    out[which[j]].push(checked_rowid(st.col_i64(0), total)?)
+                }
+            }
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            fail db_errmsg(idx.db.raw, rc)
+        }
+    }
 }
 
 pub fn SearchIndex.ensure_model_tag(idx: SearchIndex, model_tag: str) needs { SqliteNative } fails { SqliteError } {

@@ -362,6 +362,11 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             idx.db.exec("INSERT INTO fts(rowid, text) VALUES (-1, 'poison pgbouncer row')")?
             let bad_fts = try { idx.keywords(["pgbouncer"], 3)? }
             assert(match bad_fts { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            // Both ways to find a literal reject it too: through the words of the index, and by scanning
+            for needle in ["poison pgbouncer row", "poison"] {
+                let bad_lit = try { idx.literals([needle.clone()], 3)? }
+                assert(match bad_lit { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            }
         }
 
         // search_memories deletes the poisoned index.sqlite and falls back cleanly to :memory:
@@ -376,8 +381,8 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             defer { SearchIndex.close(move idx2) }
             assert(idx2.persistent)
             assert(idx2.sync()? == 3)
-            let lit = idx2.literal("gallery-dl", 3)?
-            assert(lit.len() == 1 && lit[0] == 1)
+            let lit = idx2.literals(["gallery-dl"], 3)?
+            assert(lit[0].len() == 1 && lit[0][0] == 1)
         }
 
         // In-memory fallback works identically
@@ -389,5 +394,81 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             let kw_mem = mem.keywords(["musl"], 3)?
             assert(kw_mem.len() == 1 && kw_mem[0].id == 2)
         }
+    }
+}
+
+/// The definition that `SearchIndex.literals` must match: test the needle against every row.
+priv fn literal_by_plain_scan(idx: SearchIndex, needle: str) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
+    let out: Vec<u64> = []
+    let st = idx.db.prepare("SELECT rowid FROM fts WHERE instr(lower(text), ?)>0")?
+    defer { SqliteStmt.finalize(move st) }
+    st.bind_str(1, needle)?
+    while st.step() == SQLITE_ROW {
+        out.push(st.col_i64(0).to_u64())
+    }
+    out
+}
+
+priv fn next_random(mut state: u64, below: u64) -> u64 {
+    state = (state * 1103515245 + 12345) % 2147483648
+    (state / 65536) % below
+}
+
+test "literal search through FTS5 words finds the same rows as a plain scan" {
+    // Pieces that sit on either side of a token boundary, a stem, a fold or a case rule
+    let pieces: [str; 42] = [
+        "run", "runs", "Running", "runner", "relational", "ponies", "FOO", "foo", "bar", "the", "of", "a", "x", "7", "42", "2024",
+        " ", " ", " ", "_", "-", "/", ".", "#", "\"", "'", "*", "\0", "\t",
+        "\u{e9}", "\u{c9}", "e\u{301}", "\u{301}", "\u{df}", "\u{130}", "\u{212a}", "\u{65e5}\u{672c}", "\u{d55c}", "\u{e000}",
+        "\u{a0}", "\u{2014}", "\u{1f600}",
+    ]
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-literal-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let idx = SearchIndex.open(tmp.path(), true)?
+        defer { SearchIndex.close(move idx) }
+
+        let rows: u64 = 150
+        let seed: u64 = 1
+        let texts: Vec<str> = []
+        let ins = idx.db.prepare("INSERT INTO fts(rowid, text) VALUES (?,?)")?
+        defer { SqliteStmt.finalize(move ins) }
+        for id in 0..rows {
+            let text = ""
+            for _ in 0..4 + next_random(mut seed, 24) {
+                text.push(pieces[next_random(mut seed, pieces.len())])
+            }
+            text.push(" in every row")
+            let _ = ins.reset()
+            ins.bind_i64(1, id.to_i64())?
+            ins.bind_str(2, text)?
+            assert(ins.step() == SQLITE_DONE)
+            texts.push(text)
+        }
+
+        let through_words: u64 = 0
+        for _ in 0..500 {
+            let text = texts[next_random(mut seed, rows)]
+            let from = text.floor_char_boundary(next_random(mut seed, text.len()))
+            let to = text.floor_char_boundary(std.num.min(text.len(), from + 1 + next_random(mut seed, 50)))
+            if from == to {
+                continue
+            }
+            let needle = std.text.lower(text[from..to].clone())
+            let expected = literal_by_plain_scan(idx, needle)?
+            let found = idx.literals([needle.clone(), "foo", needle.clone()], rows)?
+            assert(found[0] == expected)
+            assert(found[2] == expected)
+            if inner_words(needle) is .Some(words) {
+                if literal_among(idx, needle, words, rows)? is .Some(among) {
+                    assert(among == expected)
+                    through_words += 1
+                }
+            }
+        }
+        assert(through_words > 30)
+        // A word in every row narrows nothing, so the scan takes over
+        assert(literal_among(idx, "in every row", " every ", rows)? is .None)
+        assert(idx.literals(["in every row"], rows)?[0].len() == rows)
     }
 }
