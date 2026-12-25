@@ -1077,6 +1077,20 @@ if MODELS_ENV:
     n_vec = sqlite3.connect(os.path.join(dh, ".search", "index.sqlite")).execute(
         "SELECT count(*) FROM vec").fetchone()[0]
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))
+    # damaged vectors: this call answers by keywords and drops the cache, the next one rebuilds it
+    db_h = os.path.join(dh, ".search", "index.sqlite")
+    for damage in ("UPDATE vec SET id = -1 WHERE id = 1", "UPDATE vec SET id = 999 WHERE id = 1",
+                   "UPDATE vec SET v = X'00' WHERE id = 1"):
+        con = sqlite3.connect(db_h)
+        con.execute(damage)
+        con.commit()
+        con.close()
+        r = run("recall", "uv missing from cron PATH", store=dh, models=MODELS_ENV)
+        check(r.returncode == 0 and "keyword search" in r.stdout and not os.path.exists(db_h),
+              "damaged vectors not rejected (%s): %s%s" % (damage, r.stdout, r.stderr))
+        r = run("recall", "uv missing from cron PATH", store=dh, models=MODELS_ENV)
+        check(r.returncode == 0 and "hybrid search" in r.stdout,
+              "index not rebuilt after damage (%s): %s%s" % (damage, r.stdout, r.stderr))
     shutil.rmtree(dh)
 
 # URL parsing in search queries

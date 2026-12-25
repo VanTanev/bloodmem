@@ -18,7 +18,9 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Any regex compile failure or backtracking budget exhaustion refuses the write rather than silently accepting a potential secret.
 4. **Disposable search cache and non-blocking wake.**
    `.search/index.sqlite` syncs incrementally from `LOG.txt` by record count and last-record SHA-1 digest, re-reading `log_len` inside `BEGIN IMMEDIATE`.
-   Vector table validation runs inside a single `BEGIN DEFERRED` snapshot against live `meta.n` so concurrent sessions advancing the index never trigger false corruption.
+   One transaction covers the whole sync, which reads the log 2,048 records at a time, so any error or crash leaves the previous index.
+   The digest is read before the records, so a log replaced or cut short during a sync forces a rebuild on the next one.
+   One pass over the vector table validates and scores it inside a single `BEGIN DEFERRED` snapshot against live `meta.n` so concurrent sessions advancing the index never trigger false corruption.
    Corrupt cache files, including negative FTS/vector rowids, out-of-range vector IDs, or wrong-length vector blobs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
    Read-only or locked cache directories fall back to `:memory:`.
    Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `bmem wake` from waking a session.
@@ -32,7 +34,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
 ## Verification layers
 
 - **Contracts (`requires` and `ensures`)** guard dyadic cover bounds and record padding alignment.
-- **Native Blood tests (`bloodmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `dyn_quantize_u8`, `layer_norm_inplace`, `matmul_q8` SIMD vs scalar reference, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
+- **Native Blood tests (`bloodmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `dyn_quantize_u8`, `layer_norm_inplace`, `matmul_q8` SIMD vs scalar reference, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild across chunks, rollback of a failed rebuild, dense top-100 selection vs a full sort, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
 - **Black-box CLI suite (`python3 test.py --bin target/bmem`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, `~/.bloodmem` and `~/.optmem` fallback precedence, symlinked `PATH` tool path (skipping directories and non-executable files), stdout write failure exit status, multibyte stdin truncation, Unicode/spaces paths, and real-model hybrid search when `BLOODMEM_MODELS` or `OPTMEM_MODELS` is set.
 - **Generator checks** (`python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`) verify both generated Blood files match their pinned upstream definitions (`gen_unicode_bert.py` pins Unicode `16.0.0`, requiring Python 3.14+).
 

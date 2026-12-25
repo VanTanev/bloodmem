@@ -258,17 +258,131 @@ test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm ma
     }
 
     // SIMD int8 dense dot product vs exact scalar reference (67 dims covers SIMD + scalar tail)
-    let dmat: Vec<i8> = Vec.with_capacity(67)
+    let dmat: Vec<u8> = Vec.with_capacity(67)
     let dqv: Vec<i8> = Vec.with_capacity(67)
     let expected_dot: i32 = 0
     for d in 0..67 {
         let a = (((d * 41 + 5) % 255).to_i32() - 127).to_i8()
         let c = (((d * 53 + 11) % 255).to_i32() - 127).to_i8()
-        dmat.push(a)
+        dmat.push(a.to_u8())
         dqv.push(c)
         expected_dot += a.to_i32() * c.to_i32()
     }
     assert(dot_i8_simd(dmat.view_of(), 0, dqv.view_of(), 67) == expected_dot)
+}
+
+priv fn scan_ids(idx: SearchIndex, total: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
+    let ids: Vec<u64> = []
+    let _ = idx.scan_vectors(BERT_DIMS) { id, _ =>
+        if id < total {
+            ids.push(id)
+        }
+    }?
+    ids
+}
+
+priv fn scan_is_corrupt(idx: SearchIndex) -> bool needs { SqliteNative } {
+    let res = try { idx.scan_vectors(BERT_DIMS) { _, _ => () }? }
+    match res {
+        .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT,
+        .Ok(_) => false,
+    }
+}
+
+test "TopDots keeps the same hits in the same order as a full sort" {
+    // Few distinct dots make ties common, also across the cut at DENSE_TOP. Offering in
+    // ascending, descending and mixed ID order covers the scan and the newest-first backfill.
+    let n: u64 = 3000
+    for spread in [1u64, 7, 40, 5000] {
+        for stride in [1u64, n - 1, 1009] {
+            let top = TopDots.new()
+            let all: Vec<DotHit> = []
+            for k in 0..n {
+                let id = k * stride % n
+                let dot = (id * 7919 % spread).to_i32() - (spread / 4).to_i32() + 1
+                top.offer(id, dot)
+                if dot > 0 {
+                    all.push(DotHit { id: id, dot: dot })
+                }
+            }
+            top.trim()
+            all.sort_by { a, b =>
+                if a.dot != b.dot {
+                    if a.dot > b.dot { Ordering.Less } else { Ordering.Greater }
+                } else if a.id < b.id {
+                    Ordering.Less
+                } else {
+                    Ordering.Greater
+                }
+            }
+            assert(top.hits.len() == std.num.min(all.len(), DENSE_TOP))
+            for k in 0..top.hits.len() {
+                assert(top.hits[k].id == all[k].id && top.hits[k].dot == all[k].dot)
+            }
+        }
+    }
+
+    // Fewer than DENSE_TOP hits, and none at all
+    let few = TopDots.new()
+    few.offer(4, 0)
+    few.offer(5, -3)
+    few.trim()
+    assert(few.hits.is_empty())
+    few.offer(9, 2)
+    few.offer(3, 2)
+    few.offer(1, 1)
+    few.trim()
+    assert(few.hits.len() == 3 && few.hits[0].id == 3 && few.hits[1].id == 9 && few.hits[2].id == 1)
+}
+
+test "SearchIndex.sync indexes across chunks and rolls back a failed rebuild" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-chunk-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let n = 2 * SYNC_CHUNK + 1
+        let entries: Vec<PendingEntry> = Vec.with_capacity(n)
+        for k in 0..n {
+            entries.push(PendingEntry { date: "2026-12-24", text: "common note$k" })
+        }
+        let _ = log_append(d, entries.view_of())?
+        let good = std.sys.Fs.read(log_path(d))?
+
+        let idx = SearchIndex.open(d, false)?
+        defer { SearchIndex.close(move idx) }
+        assert(idx.sync()? == n)
+        // The first and last record of each chunk
+        for id in [0u64, SYNC_CHUNK - 1, SYNC_CHUNK, 2 * SYNC_CHUNK - 1, 2 * SYNC_CHUNK] {
+            let hits = idx.keywords(["note$id"], n)?
+            assert(hits.len() == 1 && hits[0].id == id)
+        }
+        assert(idx.literal("common", n)?.len() == n)
+
+        // A record in the second chunk that cannot be decoded: the old index stays whole
+        let bad = good.clone()
+        bad[(SYNC_CHUNK + 5) * LOG_REC] = 255u8
+        bad[(n - 1) * LOG_REC + LOG_REC - 2] = 33u8
+        std.sys.Fs.write(log_path(d), bad)?
+        let rolled_back = try {
+            let _ = idx.sync()?
+            false
+        } catch {
+            AppError { .. } => true,
+            SqliteError { .. } => false,
+        }
+        assert(rolled_back)
+        assert(idx.literal("common", n)?.len() == n)
+        assert(idx.meta("n")? == .Some("$n"))
+
+        // The connection is out of the transaction and the next sync works
+        std.sys.Fs.write(log_path(d), good)?
+        assert(idx.sync()? == n)
+
+        // A log that lost its tail reports fewer records than asked for
+        idx.db.exec("DELETE FROM fts")?
+        assert(index_records(idx, SYNC_CHUNK, n + 3)? == n - SYNC_CHUNK)
+    }
 }
 
 test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrupt rowid handling" {
@@ -300,7 +414,7 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
         assert(id2 == 2)
         assert(log_len(d)? == 3)
 
-        // Persistent SQLite FTS5 sync, newest-first missing_vec_ids, and corrupt rowid detection
+        // Persistent SQLite FTS5 sync, newest-first missing vector IDs, and corrupt rowid detection
         let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
         {
             let idx = SearchIndex.open(d, false)?
@@ -310,40 +424,64 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             let kw = idx.keywords(["pgbouncer"], 3)?
             assert(kw.len() == 1 && kw[0].id == 0)
 
-            // missing_vec_ids returns newest-first [2, 1, 0]
-            let miss = idx.missing_vec_ids(BERT_DIMS)?
+            // An index without vectors visits nothing and returns every ID newest first
+            assert(!idx.has_vectors()?)
+            assert(scan_ids(idx, 3)?.is_empty())
+            let miss = idx.scan_vectors(BERT_DIMS) { _, _ => () }?
             assert(miss.len() == 3 && miss[0] == 2 && miss[1] == 1 && miss[2] == 0)
 
             // Regression M1: a concurrent process advancing meta.n and embedding id=3 must NOT be treated as corrupt
-            let valid_vec: Vec<i8> = Vec.with_capacity(BERT_DIMS)
-            for _ in 0..BERT_DIMS {
-                valid_vec.push(1i8)
-            }
+            let valid_vec: Vec<u8> = Vec.filled(BERT_DIMS, 1u8)
             idx.set_meta("n", "4")?
             idx.insert_vectors([3u64], valid_vec.view_of(), BERT_DIMS)?
-            let miss_conc = idx.missing_vec_ids(BERT_DIMS)?
+            let miss_conc = idx.scan_vectors(BERT_DIMS) { _, _ => () }?
             assert(miss_conc.len() == 3 && miss_conc[0] == 2 && miss_conc[1] == 1 && miss_conc[2] == 0)
+            assert(idx.has_vectors()?)
+
+            // The scan visits stored rows in ID order, whatever the insertion order, with their own bytes
+            let first_vec: Vec<u8> = Vec.filled(BERT_DIMS, 255u8)
+            idx.insert_vectors([0u64], first_vec.view_of(), BERT_DIMS)?
+            let seen = scan_ids(idx, 4)?
+            assert(seen.len() == 2 && seen[0] == 0 && seen[1] == 3)
+            let miss_gap = idx.scan_vectors(BERT_DIMS) { id, row =>
+                assert(row.len() == BERT_DIMS)
+                let want = if id == 0 { 255u8 } else { 1u8 }
+                assert(row[0] == want && row[BERT_DIMS - 1] == want)
+            }?
+            assert(miss_gap.len() == 2 && miss_gap[0] == 2 && miss_gap[1] == 1)
             idx.db.exec("DELETE FROM vec")?
             idx.set_meta("n", "3")?
 
-            // Regression m1: wrong-length vector blob must fail SQLITE_CORRUPT in both missing_vec_ids and load_vectors
+            // Regression m1: a blob shorter or longer than BERT_DIMS must fail SQLITE_CORRUPT
             idx.db.exec("INSERT INTO vec(id, v) VALUES (0, X'00')")?
-            let bad_blob_miss = try { idx.missing_vec_ids(BERT_DIMS)? }
-            assert(match bad_blob_miss { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
-            let bad_blob_load = try { idx.load_vectors(3, BERT_DIMS)? }
-            assert(match bad_blob_load { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            assert(scan_is_corrupt(idx))
+            idx.db.exec("UPDATE vec SET v = zeroblob(385)")?
+            assert(scan_is_corrupt(idx))
             idx.db.exec("DELETE FROM vec")?
 
-            // Inject out-of-range vector ID (>= meta.n) and confirm SQLITE_CORRUPT
+            // Out-of-range vector ID (>= meta.n), and the first one past the end
             idx.insert_vectors([99u64], valid_vec.view_of(), BERT_DIMS)?
-            let bad_hi = try { idx.missing_vec_ids(BERT_DIMS)? }
-            assert(match bad_hi { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            assert(scan_is_corrupt(idx))
+            idx.db.exec("UPDATE vec SET id = 3")?
+            assert(scan_is_corrupt(idx))
             idx.db.exec("DELETE FROM vec")?
 
-            // Inject negative vector ID with valid 384-byte blob and confirm SQLITE_CORRUPT
+            // Negative vector ID with a valid 384-byte blob
             idx.db.exec("INSERT INTO vec(id, v) VALUES (-1, zeroblob(384))")?
-            let bad_neg_vec = try { idx.missing_vec_ids(BERT_DIMS)? }
-            assert(match bad_neg_vec { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
+            assert(scan_is_corrupt(idx))
+            idx.db.exec("DELETE FROM vec")?
+
+            // Repeated ID, which only a damaged table can hold
+            idx.db.exec("ALTER TABLE vec RENAME TO vec_ok")?
+            idx.db.exec("CREATE TABLE vec(id, v)")?
+            idx.db.exec("INSERT INTO vec VALUES (1, zeroblob(384)), (1, zeroblob(384))")?
+            assert(scan_is_corrupt(idx))
+            idx.db.exec("DROP TABLE vec")?
+            idx.db.exec("ALTER TABLE vec_ok RENAME TO vec")?
+
+            // A failed scan ends its transaction, so the index still takes writes
+            idx.insert_vectors([1u64], valid_vec.view_of(), BERT_DIMS)?
+            assert(scan_ids(idx, 3)?.len() == 1)
             idx.db.exec("DELETE FROM vec")?
 
             // Malformed meta.n must fail sync() with SQLITE_CORRUPT rather than silently turning into 0

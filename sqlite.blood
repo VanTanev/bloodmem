@@ -179,17 +179,10 @@ pub fn SqliteStmt.col_str(st: SqliteStmt, col: i32) -> str needs { SqliteNative 
     }
 }
 
-pub fn SqliteStmt.col_blob(st: SqliteStmt, col: i32) -> Vec<u8> needs { SqliteNative } {
-    let n = SqliteNative.col_bytes(st.raw, col)
-    let buf: Vec<u8> = Vec.with_capacity(n)
-    if n == 0 {
-        return buf
-    }
-    for _ in 0..n {
-        buf.push(0u8)
-    }
-    let _ = SqliteNative.col_blob_copy(st.raw, col, mut buf.items.slice_mut(0, n))
-    buf
+/// Copies a blob column into `dst` and returns the column's full length, which can exceed `dst.len()`.
+pub fn SqliteStmt.col_blob_into(st: SqliteStmt, col: i32, mut dst: [u8]) -> u64 needs { SqliteNative } {
+    let _ = SqliteNative.col_blob_copy(st.raw, col, mut dst)
+    SqliteNative.col_bytes(st.raw, col)
 }
 
 /// One scored search hit `(memory_id, score)`.
@@ -199,11 +192,8 @@ pub struct ScoredHit {
     pub score: f64,
 }
 
-/// Contiguous int8 embedding matrix loaded from `vec` for exact dense cosine scan.
-pub struct VectorTable {
-    pub ids: Vec<u64>,
-    pub data: Vec<i8>,
-}
+/// Log records read per step of a sync, so a rebuild holds 640 KiB of the log at a time.
+pub const SYNC_CHUNK: u64 = 2048
 
 pub const SEARCH_DIR: str = ".search"
 
@@ -337,6 +327,30 @@ priv fn parse_meta_n(s: Option<str>) -> u64 fails { SqliteError } {
     }
 }
 
+/// Adds log records `[lo, hi)` to `fts`, `SYNC_CHUNK` at a time, and returns how many it found:
+/// fewer than `hi - lo` when the log shrank. The caller holds the write transaction.
+priv fn index_records(idx: SearchIndex, lo: u64, hi: u64) -> u64 needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+    let ins = idx.db.prepare("INSERT INTO fts(rowid, text) VALUES (?,?)")?
+    defer { SqliteStmt.finalize(move ins) }
+    let found: u64 = 0
+    let at = lo
+    while at < hi {
+        let end = std.num.min(hi, at + SYNC_CHUNK)
+        for rec in log_slice(idx.dir, at, end)? {
+            let _ = ins.reset()
+            ins.bind_i64(1, rec.id.to_i64())?
+            ins.bind_str(2, rec.text)?
+            let rc = ins.step()
+            if rc != SQLITE_DONE {
+                fail db_errmsg(idx.db.raw, rc)
+            }
+            found += 1
+        }
+        at = end
+    }
+    found
+}
+
 /// Syncs the SQLite FTS5 index incrementally with `LOG.txt`.
 /// Rebuilds if `LOG.txt` shrank or the last indexed record's SHA-1 digest changed.
 pub fn SearchIndex.sync(idx: SearchIndex) -> u64 needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
@@ -369,22 +383,14 @@ pub fn SearchIndex.sync(idx: SearchIndex) -> u64 needs { std.sys.Env, std.sys.Fs
         idx.db.exec("DELETE FROM vec")?
         idx.db.exec("DELETE FROM fts")?
     }
-    if have < cur_len {
-        let ins = idx.db.prepare("INSERT INTO fts(rowid, text) VALUES (?,?)")?
-        defer { SqliteStmt.finalize(move ins) }
-        let rows = log_slice(idx.dir, have, cur_len)?
-        for rec in rows {
-            let _ = ins.reset()
-            ins.bind_i64(1, rec.id.to_i64())?
-            ins.bind_str(2, rec.text)?
-            let rc = ins.step()
-            if rc != SQLITE_DONE {
-                fail db_errmsg(idx.db.raw, rc)
-            }
-        }
+    // Read before the rows, so a log replaced between two chunks fails the next sync's digest
+    // check. A log that lost records meanwhile stores no digest, which fails it too.
+    let digest = if cur_len > 0 { record_digest(idx.dir, cur_len - 1)? } else { "" }
+    if index_records(idx, have, cur_len)? < cur_len - have {
+        digest = ""
     }
     if cur_len > 0 {
-        idx.set_meta("digest", record_digest(idx.dir, cur_len - 1)?)?
+        idx.set_meta("digest", digest)?
     }
     idx.set_meta("n", "$cur_len")?
     idx.db.exec("COMMIT")?
@@ -466,72 +472,70 @@ pub fn SearchIndex.ensure_model_tag(idx: SearchIndex, model_tag: str) needs { Sq
     idx.db.exec("COMMIT")?
 }
 
-/// Validates existing vector IDs and blob lengths against `meta.n` inside one
-/// consistent SQLite read snapshot (failing `SQLITE_CORRUPT` on negative IDs,
-/// out-of-range IDs, or wrong-length blobs) and returns missing IDs newest first.
-pub fn SearchIndex.missing_vec_ids(idx: SearchIndex, dims: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
-    let out: Vec<u64> = []
+/// Returns whether any vector is stored.
+pub fn SearchIndex.has_vectors(idx: SearchIndex) -> bool needs { SqliteNative } fails { SqliteError } {
+    let st = idx.db.prepare("SELECT 1 FROM vec LIMIT 1")?
+    defer { SqliteStmt.finalize(move st) }
+    let rc = st.step()
+    if rc != SQLITE_ROW && rc != SQLITE_DONE {
+        fail db_errmsg(idx.db.raw, rc)
+    }
+    rc == SQLITE_ROW
+}
+
+/// Calls `visit(id, vector)` for every stored vector in ascending ID order and returns the
+/// IDs without a vector, newest first. The vector bytes are valid only during the call.
+///
+/// One consistent SQLite read snapshot covers the scan and `meta.n`. It fails `SQLITE_CORRUPT`
+/// on negative, out-of-range or unordered IDs and on wrong-length blobs, possibly after some
+/// calls to `visit`: discard what they collected.
+pub fn SearchIndex.scan_vectors(
+    idx: SearchIndex,
+    dims: u64,
+    visit: (u64, [u8]) -> (),
+) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
     idx.db.exec("BEGIN DEFERRED")?
     defer { rollback_ignore(idx.db) }
     let indexed_len = parse_meta_n(idx.meta("n")?)?
-    let count: u64 = 0
-    {
-        let st = idx.db.prepare("SELECT count(*), min(id), max(id), sum(CASE WHEN length(v) != ? THEN 1 ELSE 0 END) FROM vec")?
-        defer { SqliteStmt.finalize(move st) }
-        st.bind_i64(1, dims.to_i64())?
+    let st = idx.db.prepare("SELECT id, v FROM vec ORDER BY id")?
+    defer { SqliteStmt.finalize(move st) }
+    let row: Vec<u8> = Vec.filled(dims, 0u8)
+    let missing: Vec<u64> = []
+    let next: u64 = 0
+    while true {
         let rc = st.step()
+        if rc == SQLITE_DONE {
+            break
+        }
         if rc != SQLITE_ROW {
             fail db_errmsg(idx.db.raw, rc)
         }
-        let count_raw = st.col_i64(0)
-        if count_raw < 0 {
-            fail SqliteError { code: SQLITE_CORRUPT, message: "negative vector count in search index" }
+        let id = checked_rowid(st.col_i64(0), indexed_len)?
+        if id < next {
+            fail SqliteError { code: SQLITE_CORRUPT, message: "unordered vector id in search index: $id" }
         }
-        count = count_raw.to_u64()
-        if count > 0 {
-            if st.col_is_null(1) || st.col_is_null(2) {
-                fail SqliteError { code: SQLITE_CORRUPT, message: "null vector id bounds in non-empty search index" }
-            }
-            let min_id = st.col_i64(1)
-            let max_id = st.col_i64(2)
-            let bad_blobs = if st.col_is_null(3) { 0i64 } else { st.col_i64(3) }
-            if bad_blobs != 0 || min_id < 0 || max_id < 0 || max_id.to_u64() >= indexed_len || count > indexed_len {
-                fail SqliteError {
-                    code: SQLITE_CORRUPT,
-                    message: "corrupt vector table in search index: count=$count min=$min_id max=$max_id bad_blobs=$bad_blobs indexed=$indexed_len",
-                }
+        let got = st.col_blob_into(1, mut row.items.slice_mut(0, dims))
+        if got != dims {
+            fail SqliteError {
+                code: SQLITE_CORRUPT,
+                message: "corrupt vector blob length for id=$id: got $got, expected $dims",
             }
         }
-    }
-    if indexed_len == 0 || count == indexed_len {
-        return out
-    }
-    let present: Set<u64> = Set.new()
-    if count > 0 {
-        let st_ids = idx.db.prepare("SELECT id FROM vec")?
-        defer { SqliteStmt.finalize(move st_ids) }
-        while true {
-            let rc = st_ids.step()
-            if rc == SQLITE_ROW {
-                present.insert(checked_rowid(st_ids.col_i64(0), indexed_len)?)
-            } else if rc == SQLITE_DONE {
-                break
-            } else {
-                fail db_errmsg(idx.db.raw, rc)
-            }
+        for absent in next..id {
+            missing.push(absent)
         }
+        next = id + 1
+        visit(id, row.view_of())
     }
-    let id = indexed_len
-    while id > 0 {
-        id -= 1
-        if !present.contains(id) {
-            out.push(id)
-        }
+    for absent in next..indexed_len {
+        missing.push(absent)
     }
-    out
+    missing.reverse()
+    missing
 }
 
-pub fn SearchIndex.insert_vectors(idx: SearchIndex, ids: [u64], vecs: [i8], dims: u64) needs { SqliteNative } fails { SqliteError } {
+/// Stores one `dims`-byte vector per ID, keeping any vector that is already there.
+pub fn SearchIndex.insert_vectors(idx: SearchIndex, ids: [u64], vecs: [u8], dims: u64) needs { SqliteNative } fails { SqliteError } {
     if ids.len() == 0 {
         return
     }
@@ -539,55 +543,14 @@ pub fn SearchIndex.insert_vectors(idx: SearchIndex, ids: [u64], vecs: [i8], dims
     errdefer { rollback_ignore(idx.db) }
     let ins = idx.db.prepare("INSERT OR IGNORE INTO vec VALUES (?,?)")?
     defer { SqliteStmt.finalize(move ins) }
-    let row_bytes: Vec<u8> = Vec.with_capacity(dims)
-    for _ in 0..dims {
-        row_bytes.push(0u8)
-    }
     for r in 0..ids.len() {
-        let base = r * dims
-        for d in 0..dims {
-            row_bytes[d] = vecs[base + d].to_u8()
-        }
         let _ = ins.reset()
         ins.bind_i64(1, ids[r].to_i64())?
-        ins.bind_blob(2, row_bytes.view_of())?
+        ins.bind_blob(2, vecs[r * dims..(r + 1) * dims])?
         let rc = ins.step()
         if rc != SQLITE_DONE {
             fail db_errmsg(idx.db.raw, rc)
         }
     }
     idx.db.exec("COMMIT")?
-}
-
-pub fn SearchIndex.load_vectors(idx: SearchIndex, total: u64, dims: u64) -> VectorTable needs { SqliteNative } fails { SqliteError } {
-    let ids: Vec<u64> = []
-    let data: Vec<i8> = []
-    if total == 0 {
-        return VectorTable { ids: ids, data: data }
-    }
-    let st = idx.db.prepare("SELECT id, v FROM vec WHERE id<? ORDER BY id")?
-    defer { SqliteStmt.finalize(move st) }
-    st.bind_i64(1, total.to_i64())?
-    while true {
-        let rc = st.step()
-        if rc == SQLITE_ROW {
-            let id = checked_rowid(st.col_i64(0), total)?
-            let blob = st.col_blob(1)
-            if blob.len() != dims {
-                fail SqliteError {
-                    code: SQLITE_CORRUPT,
-                    message: "corrupt vector blob length for id=$id: got ${blob.len()}, expected $dims",
-                }
-            }
-            ids.push(id)
-            for b in blob {
-                data.push(b.to_i8())
-            }
-        } else if rc == SQLITE_DONE {
-            break
-        } else {
-            fail db_errmsg(idx.db.raw, rc)
-        }
-    }
-    VectorTable { ids: ids, data: data }
 }

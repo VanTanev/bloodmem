@@ -5,6 +5,7 @@ pub const QUERY_PROMPT: str = "Represent this sentence for searching relevant pa
 pub const EMBED_BATCH: u64 = 4
 pub const EMBED_BUDGET_NS: u64 = 2000000000
 pub const RECALL_HITS: u64 = 20
+priv const DENSE_TOP: u64 = 100
 
 @derive(Copy, std.Eq, std.Show)
 pub enum SearchEngine {
@@ -114,92 +115,60 @@ priv fn apply_ranked(hits: [ScoredHit], weight: f64, step: f64, mut scores: Map<
     }
 }
 
-priv fn dot_i8_simd(mat: [i8], base: u64, qv: [i8], dims: u64) -> i32 {
+/// Dot product of the stored vector at `mat[base..base + dims]` (int8 bytes) and `qv`.
+priv fn dot_i8_simd(mat: [u8], base: u64, qv: [i8], dims: u64) -> i32 {
     let acc0 = std.simd.i32x8.splat(0)
     let acc1 = std.simd.i32x8.splat(0)
     let d: u64 = 0
     while d + 32 <= dims {
-        let mv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(mat, base + d))
+        let mv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(mat, base + d))
         let qv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, d))
         acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(mv0, qv0))
-        let mv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(mat, base + d + 16))
+        let mv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(mat, base + d + 16))
         let qv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, d + 16))
         acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(mv1, qv1))
         d += 32
     }
     let total = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
     while d < dims {
-        total += mat[base + d].to_i32() * qv[d].to_i32()
+        total += mat[base + d].to_i8().to_i32() * qv[d].to_i32()
         d += 1
     }
     total
 }
 
-priv fn embed_backlog(
-    idx: SearchIndex,
-    enc: BertEncoder,
-    budget_ns: u64,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
-    idx.ensure_model_tag(enc.tag)?
-    let missing = idx.missing_vec_ids(BERT_DIMS)?
-    if missing.len() == 0 {
+@derive(Copy)
+pub struct DotHit {
+    pub id: u64,
+    pub dot: i32,
+}
+
+/// Keeps the `DENSE_TOP` largest positive dot products; ties go to the lower ID.
+pub struct TopDots {
+    pub hits: Vec<DotHit>,
+    pub floor: i32,
+}
+
+pub fn TopDots.new() -> TopDots {
+    TopDots { hits: Vec.with_capacity(4 * DENSE_TOP), floor: 1 }
+}
+
+pub fn TopDots.offer(mut top: TopDots, id: u64, dot: i32) {
+    if dot < top.floor {
         return
     }
-    let t0 = std.sys.Clock.now()
-    let pos: u64 = 0
-    while pos < missing.len() && (std.sys.Clock.now() - t0) < budget_ns {
-        let hi = std.num.min(missing.len(), pos + EMBED_BATCH)
-        let ids: Vec<u64> = Vec.with_capacity(hi - pos)
-        let flat: Vec<i8> = Vec.with_capacity((hi - pos) * BERT_DIMS)
-        for k in pos..hi {
-            let rec = log_get(idx.dir, missing[k])?
-            ids.push(rec.id)
-            let vec = enc.embed_one(rec.text)
-            for v in vec {
-                flat.push(v)
-            }
-        }
-        if ids.len() > 0 {
-            idx.insert_vectors(ids.view_of(), flat.view_of(), BERT_DIMS)?
-        }
-        pos = hi
+    top.hits.push(DotHit { id: id, dot: dot })
+    if top.hits.len() == 4 * DENSE_TOP {
+        top.trim()
     }
 }
 
-priv fn dense_scan(
-    idx: SearchIndex,
-    enc: BertEncoder,
-    query: str,
-    total: u64,
-    skip: Set<u64>,
-    mut scores: Map<u64, f64>,
-) -> bool needs { SqliteNative } fails { SqliteError } {
-    let table = idx.load_vectors(total, BERT_DIMS)?
-    let n = table.ids.len()
-    if n == 0 {
-        return false
-    }
-    let q_vec = enc.embed_one("${QUERY_PROMPT}${query}")
-    let qv = q_vec.view_of()
-    let mat = table.data.view_of()
-    let inv_denom: f64 = 1.0 / (127.0 * 127.0)
-
-    let cand: Vec<ScoredHit> = Vec.with_capacity(n)
-    for row in 0..n {
-        let id = table.ids[row]
-        if skip.contains(id) {
-            continue
-        }
-        let dot = dot_i8_simd(mat, row * BERT_DIMS, qv, BERT_DIMS)
-        if dot > 0 {
-            let cos = dot.to_f64() * inv_denom
-            cand.push(ScoredHit { id: id, score: cos })
-        }
-    }
-    cand.sort_by { a, b =>
-        if a.score > b.score {
+/// Sorts best first, drops all but the best `DENSE_TOP` and raises the floor to the last one kept.
+pub fn TopDots.trim(mut top: TopDots) {
+    top.hits.sort_by { a, b =>
+        if a.dot > b.dot {
             Ordering.Less
-        } else if a.score < b.score {
+        } else if a.dot < b.dot {
             Ordering.Greater
         } else if a.id < b.id {
             Ordering.Less
@@ -209,12 +178,74 @@ priv fn dense_scan(
             Ordering.Equal
         }
     }
-    let top_n = std.num.min(cand.len(), 100)
-    for rank in 0..top_n {
-        let c = cand[rank]
-        add_score(mut scores, c.id, c.score + 0.05 / (11.0 + rank.to_f64()))
+    if top.hits.len() >= DENSE_TOP {
+        top.hits.truncate(DENSE_TOP)
+        top.floor = top.hits[DENSE_TOP - 1].dot
     }
-    true
+}
+
+/// Scores the stored vectors below `total` against `query` in one pass. With `backfill`, embeds
+/// memories without a vector, newest first, for up to `EMBED_BUDGET_NS` and scores those too.
+/// Returns false, leaving `scores` alone, when there was no vector to compare.
+priv fn dense_search(
+    idx: SearchIndex,
+    enc: BertEncoder,
+    query: str,
+    total: u64,
+    skip: Set<u64>,
+    backfill: bool,
+    mut scores: Map<u64, f64>,
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+    if backfill {
+        idx.ensure_model_tag(enc.tag)?
+    } else if !idx.has_vectors()? {
+        return false
+    }
+    // Embedded before the scan so the read snapshot, which blocks writers, stays short.
+    let q_vec = enc.embed_one("${QUERY_PROMPT}${query}")
+    let qv = q_vec.view_of()
+    let top = TopDots.new()
+    let compared = false
+    let missing = idx.scan_vectors(BERT_DIMS) { id, row =>
+        if id < total {
+            compared = true
+            if !skip.contains(id) {
+                top.offer(id, dot_i8_simd(row, 0, qv, BERT_DIMS))
+            }
+        }
+    }?
+    if backfill {
+        let t0 = std.sys.Clock.now()
+        let pos: u64 = 0
+        while pos < missing.len() && (std.sys.Clock.now() - t0) < EMBED_BUDGET_NS {
+            let hi = std.num.min(missing.len(), pos + EMBED_BATCH)
+            let ids: Vec<u64> = Vec.with_capacity(hi - pos)
+            let flat: Vec<u8> = Vec.with_capacity((hi - pos) * BERT_DIMS)
+            for k in pos..hi {
+                let rec = log_get(idx.dir, missing[k])?
+                let base = flat.len()
+                for v in enc.embed_one(rec.text) {
+                    flat.push(v.to_u8())
+                }
+                ids.push(rec.id)
+                if rec.id < total {
+                    compared = true
+                    if !skip.contains(rec.id) {
+                        top.offer(rec.id, dot_i8_simd(flat.view_of(), base, qv, BERT_DIMS))
+                    }
+                }
+            }
+            idx.insert_vectors(ids.view_of(), flat.view_of(), BERT_DIMS)?
+            pos = hi
+        }
+    }
+    top.trim()
+    let inv_denom: f64 = 1.0 / (127.0 * 127.0)
+    for rank in 0..top.hits.len() {
+        let hit = top.hits[rank]
+        add_score(mut scores, hit.id, hit.dot.to_f64() * inv_denom + 0.05 / (11.0 + rank.to_f64()))
+    }
+    compared
 }
 
 priv fn run_search_on_index(
@@ -262,10 +293,7 @@ priv fn run_search_on_index(
     if total > 0 {
         if load_encoder() is .Some(enc) {
             let dense_ok = try {
-                if backfill && idx.persistent {
-                    embed_backlog(idx, enc, EMBED_BUDGET_NS)?
-                }
-                dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
+                dense_search(idx, enc, terms.cleaned, total, skip, backfill && idx.persistent, mut scores)?
             } catch {
                 AppError { .. } => false,
                 SqliteError { code, message } => {
