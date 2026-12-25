@@ -1,0 +1,54 @@
+namespace bloodmem;
+
+pub fn in_antigravity() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("ANTIGRAVITY_AGENT") is .Some(v) {
+        return !v.is_empty()
+    }
+    false
+}
+
+priv fn temp_dir_base() -> str needs { std.sys.Env } {
+    let flavor = std.path.host_flavor()
+    let from_env = if std.sys.Env.var("TMPDIR") is .Some(v) {
+        if !v.is_empty() { v } else { "" }
+    } else if std.sys.Env.var("TMP") is .Some(v) {
+        if !v.is_empty() { v } else { "" }
+    } else if std.sys.Env.var("TEMP") is .Some(v) {
+        if !v.is_empty() { v } else { "" }
+    } else {
+        ""
+    }
+    std.path.temp_base_of_in(flavor, from_env)
+}
+
+/// Writes `text` to a new file that only this user can read, and returns its path.
+pub fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let base = temp_dir_base()
+    let (pid, seed0) = std.sys.Fs.temp_seed(prefix)
+    let seed = seed0
+    let body = std.bytes.of_str(text)
+    for attempt in 0..64 {
+        let name = "${prefix}${pid}_${seed}_${attempt}.txt"
+        let full = std.path.join(base, name)
+        let os_p = std.path.OsPath.from_str(full)
+        let opened = try { std.sys.Fs.open_mode_os(os_p, std.sys.OpenHow.CreateNew, 384u32)? }
+        match move opened {
+            .Ok(fd) => {
+                let wr = try { std.sys.Fs.write_all(fd, body.view_of())? }
+                std.sys.Fs.close_quiet(move fd)
+                if wr is .Err(e) {
+                    fail io_app_error(e, full)
+                }
+                return full
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.Exists {
+                    seed = seed + 1
+                    continue
+                }
+                fail io_app_error(e, full)
+            }
+        }
+    }
+    fail AppError { message: "Could not create temporary handoff file in $base." }
+}

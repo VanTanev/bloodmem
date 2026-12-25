@@ -17,16 +17,19 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C
 Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windows).
 The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `bmem.exe`.
 
-## Orders on stdin
+## Printed commands
 
-`bmem` prints the commands it gives an agent as a quoted POSIX heredoc (`bmem note - <<'MEMO'`), so nothing in a memory line can run in the shell.
-Git Bash runs those commands as printed.
-PowerShell cannot parse a heredoc, so pass the line as one single-quoted argument instead of `-`:
+On Windows, `bmem.exe` prints every command in PowerShell syntax, with the text as one single-quoted argument.
+Double each apostrophe inside the text:
 
 ```powershell
-bmem.exe note 'one memory line'
-bmem.exe nap 0-1 'one summary line'
+& "$env:USERPROFILE\.bloodmem\bmem.exe" wake
+& "$env:USERPROFILE\.bloodmem\bmem.exe" recall --regex 'deepseek|opencode'
+& "$env:USERPROFILE\.bloodmem\bmem.exe" note 'Keep the proxy''s managed identity.'
+& "$env:USERPROFILE\.bloodmem\bmem.exe" nap 16-31 'The proxy uses managed identity.'
 ```
+
+To pipe text in PowerShell 5.1, first set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`, then run `'one memory line' | & "$env:USERPROFILE\.bloodmem\bmem.exe" note -`.
 
 ## Build and test on Windows
 

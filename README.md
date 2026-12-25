@@ -50,10 +50,14 @@ For native Windows, see [WINDOWS.md](WINDOWS.md).
 | `bmem wake --for '<task>'` | a shorter wake, plus the old memories that match the task |
 | `bmem note - <<'MEMO'` | record one memory: one line, up to 280 bytes, then `MEMO` |
 | `bmem nap` | answer the merges that came due |
-| `bmem recall <words>` | up to 20 memories that best match the words |
+| `bmem recall <words>` | the memories that best match the words, 20 to a page |
 | `bmem recall --regex <regex>` | every memory that matches the regex, case ignored |
+| `bmem recall --since 2026-12-01 <words>` | only memories dated that day or later, in both modes |
 | `bmem zoom <lo>-<hi>` | open a tree node into its two halves |
-| `bmem forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it |
+| `bmem forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it; `--dry-run` previews it |
+
+Run any command with `--help` for its arguments, an example, and its exit status.
+`note --check` and `nap --check` report the bytes used and allowed, and save nothing.
 
 Merges arrive one at a time in the output of `note`.
 Nothing runs in the background.
@@ -93,7 +97,11 @@ The hits are listed oldest first.
 The default of 90 lines fits one part of output, about 23 KB on a real store.
 A bare `bmem wake` does not search and is unchanged.
 
-`bmem recall <words>` prints up to 20 best matches, best first.
+`bmem recall <words>` prints the best matches first, 20 to a page.
+Every page gives the total, the rows shown, and the command that prints the next page.
+`--limit N` sets the rows per page, `--bytes N` caps the whole output of a page (also for `wake`), and `--full` prints every row at once.
+A continuation fails, with the command that starts again, when a new memory or a new ranking would shift the pages.
+When the best hybrid match is below the score floor, it is labelled as a weak suggestion.
 `recall` treats its argument as a regex when it has regex syntax (`\ ^ $ * + [ ] { } |` or `(?`), or when it has no word of two letters, such as a date or an id.
 A query with an `http://` or `https://` URL always runs in search mode unless `--regex` is passed.
 Search parses URLs to drop scheme, TLD, and routing boilerplate (`https`, `www`, `user`, `posts`), keeps the site name, path slugs, and search query values as terms, and keeps normalized `host/path` and `owner/repo` strings as verbatim identifiers.
@@ -258,13 +266,27 @@ Your memory is BloodMem:
 BloodMem outlives every session, compaction, model and vendor change.
 Without it you do not know who you are, or what was decided and tried.
 
-### At startup: activating BloodMem (mandatory)
+### Before any memory command
 
-Run `~/.bloodmem/bmem wake` before any other tool call, in every session, choosing the form from the user's opening message:
-- **Specific task or question** (bug, feature, command, purchase, trip, account, recurring workflow): run `~/.bloodmem/bmem wake --for '<query>'`. Write `<query>` as 4-10 concrete terms: the project or domain plus key nouns, tools, filenames, or error text. It prints a shorter recent cover plus up to 20 best older matches.
+If you are a subagent, skip all memory steps.
+Honor any user or project instruction that disables memory before running a memory command.
+Check the applicable project instructions first if you have not received them.
+When memory is disabled, make no memory calls and read no memory files.
+Otherwise run wake before other work.
+Read every part or handoff file until you have the complete output and see "You are awake."
+If a tool cuts the output, restart wake with --bytes 7500 and the same task.
+Never pipe wake through head, tail, or grep.
+
+Parallel sessions on this machine are all you, and may all write memories.
+A subagent is not: it cannot judge what is already known, and its notes would arrive duplicated and incorrectly.
+When you spawn one, write: `You are a subagent. Don't run bmem.`
+
+### At startup: activating BloodMem
+
+Choose the form of wake from the user's opening message:
+- **Specific task or question** (bug, feature, command, purchase, trip, account, recurring workflow): run `~/.bloodmem/bmem wake --for '<query>'`. Write `<query>` as 4-10 concrete terms: the project or domain plus key nouns, tools, filenames, or error text. It prints a recent cover of 70 lines plus up to 20 best older matches.
 - **Open-ended, catch-up, status, or continuation** (no concrete topic yet): run `~/.bloodmem/bmem wake` with no `--for`, which keeps the full 160-line recent arc.
 
-Always run it bare: no pipe, no `head` or `tail`, and no redirect, so all of its output enters your context.
 Then do exactly what it prints, to the end of its output.
 
 ### While working: register memories (mandatory)
@@ -289,21 +311,20 @@ If `~/.bloodmem/bmem note` asks a compression: do it before your next action.
 
 Never edit or delete anything under `~/.bloodmem/memory`: the tool manages it.
 
-### When you need an old memory: search, or navigate
+### When you need an old memory
 
-When a subtopic, error, rule, preference, or older detail surfaces after waking (or when a shorter `--for` cover summarized a recent item you need verbatim):
-- `~/.bloodmem/bmem recall <words>` returns up to 20 best matches using hybrid search.
-- `~/.bloodmem/bmem recall --regex <regex>` lists every memory matching a pattern, exact token, date, or ID.
-- `~/.bloodmem/bmem zoom <a-b>` opens any `#a-b` tree summary node into its two halves, down to raw memories.
-
-Memory holds only prior notes. If a detail is absent or matches look weak, check the workspace and tools before concluding it is unknown.
-
-### If you're a subagent: skip everything above
-
-Parallel sessions on this machine are all you, and may all write memories.
-A subagent is not: it must never run `bmem`, because it cannot judge what
-is already known, and its notes would arrive duplicated and incorrectly.
-When you spawn one, write: `You are a subagent. Don't run bmem.`
+Run `~/.bloodmem/bmem recall <words>` for ranked matches, 20 to a page.
+Run `~/.bloodmem/bmem zoom <lo>-<hi>` to open a summary from wake.
+A ranked page can omit evidence.
+Before reporting a fact absent, or when asked for every rule, exception, or caveat, run `~/.bloodmem/bmem recall --limit 50 --search '<topic words>'`.
+Follow the printed continuation commands to the end of the ranked results.
+Then run `~/.bloodmem/bmem recall --regex '<identifier|alias|alternate spelling>'` for each distinct topic.
+Use actual terms and escape literal regex punctuation.
+Read every page or handoff file until the count covers all matches.
+Check IDs and dates for later corrections and exceptions.
+A weak result or no match does not establish that a fact is false.
+Check the allowed workspace and tools before saying what remains unknown.
+If the task limits you to memory, state only what the searched store establishes.
 ````
 
 [MIT License](LICENSE).

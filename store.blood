@@ -91,7 +91,7 @@ pub fn shlex_quote(s: str) -> str {
     "'$inner'"
 }
 
-/// Regex literal escaping matching Python `re.escape` for recall hints.
+/// Escapes regex syntax for recall hints, and leaves spaces as they are.
 pub fn regex_escape(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len() + 16)
     for i in 0..s.len() {
@@ -99,7 +99,7 @@ pub fn regex_escape(s: str) -> str {
         let special = match b {
             40u8 | 41u8 | 91u8 | 93u8 | 123u8 | 125u8 | 63u8 | 42u8 | 43u8 | 45u8
             | 124u8 | 94u8 | 36u8 | 92u8 | 46u8 | 38u8 | 126u8 | 35u8
-            | 32u8 | 9u8 | 10u8 | 13u8 | 11u8 | 12u8 => true,
+            | 9u8 | 10u8 | 13u8 | 11u8 | 12u8 => true,
             _ => false,
         }
         if special {
@@ -110,10 +110,6 @@ pub fn regex_escape(s: str) -> str {
     out.to_str() catch {
         std.Malformed { .. } => s.clone()
     }
-}
-
-pub fn handover(me: str, sub: str, line: str) -> str {
-    "$me $sub - <<'MEMO'\n$line\nMEMO"
 }
 
 pub fn home_dir() -> str needs { std.sys.Env } {
@@ -220,24 +216,32 @@ priv fn find_on_path_no_resolve(cmd: str) -> Option<str> needs { std.sys.Env, st
     .None
 }
 
+priv fn as_invocation(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match host_shell() {
+        .Posix => posix_tool(pretty_path(path)),
+        .PowerShell => powershell_tool(abs_path(path), std.path.normalize(std.sys.Env.var("USERPROFILE") ?? "")),
+    }
+}
+
+/// Renders how to run this executable, as a shell-safe prefix for printed commands.
 pub fn self_tool_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if std.sys.Env.arg0_bytes() is .Some(raw) {
         if (try raw.to_str()) is .Ok(arg0) {
             if !arg0.is_empty() {
                 if arg0.contains("/") || arg0.contains("\\") {
                     // Keep symlink spelling as invoked (do not follow symlinks).
-                    return pretty_path(abs_path(arg0))
+                    return as_invocation(arg0)
                 }
                 if find_on_path_no_resolve(arg0) is .Some(found) {
-                    return pretty_path(found)
+                    return as_invocation(found)
                 }
             }
         }
     }
     let self_p = std.sys.Process.self_path() catch {
-        std.sys.IoError { .. } => "bmem"
+        std.sys.IoError { .. } => return "bmem"
     }
-    pretty_path(self_p)
+    as_invocation(self_p)
 }
 
 priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -257,7 +261,7 @@ pub fn memory_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } 
         if !v.is_empty() {
             let expanded = expand_path(v)
             if expanded == "~" || expanded.starts_with("~/") || expanded.starts_with("~\\") {
-                fail AppError { message: "HOME is not set; cannot expand MEMORY_DIR='$v'." }
+                fail AppError { message: "HOME is not set; cannot expand MEMORY_DIR='${echo_input(v)}'." }
             }
             return expanded
         }
@@ -299,12 +303,18 @@ pub fn lock_path(d: str) -> str {
 
 pub fn io_app_error(e: std.sys.IoError, fallback_path: str) -> AppError needs { std.sys.Env, std.sys.Fs } {
     let p = if e.path.is_empty() { fallback_path } else { e.path }
-    let shown = pretty_path(p)
+    let shown = redact(pretty_path(p))
     let msg = e.kind.message()
-    AppError { message: "$shown: $msg." }
+    let fix = match e.kind {
+        .NotFound => " Check the path.",
+        .Denied => " Only the owner of this path can fix it, by giving you read and write access.",
+        _ => "",
+    }
+    AppError { message: "$shown: $msg.$fix" }
 }
 
-pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+/// Finds the memory directory and creates nothing.
+pub fn locate_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let d = memory_dir()?
     let is_dir = try {
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d))?
@@ -314,9 +324,15 @@ pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Ap
     }
     if !is_dir {
         fail AppError {
-            message: "No memory at $d.\nTo create one, run: $me init\nTo use an existing one, point MEMORY_DIR at it.",
+            message: "No memory at ${redact(d)}.\nTo create one, run: $me init\nTo use an existing one, point MEMORY_DIR at it.",
         }
     }
+    d
+}
+
+/// Finds the memory directory and creates a missing `TREE/` or `LOG.txt` inside it.
+pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let d = locate_store(me)?
     std.sys.Fs.make_dir_all(tree_dir(d)) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, d)
     }
@@ -461,15 +477,30 @@ pub fn knob_names_csv() -> str {
     "WAKE_LINES, FOR_LINES, FOR_HITS, ENTRY_CHARS, PART_CHARS, PART_LINES"
 }
 
-pub fn parse_positive_u64(s: str) -> Option<u64> {
-    if s.is_empty() {
-        return .None
-    }
+pub fn is_ascii_digits(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
         if b < 48u8 || b > 57u8 {
-            return .None
+            return false
         }
+    }
+    !s.is_empty()
+}
+
+pub fn default_knob(name: str) -> u64 {
+    match name {
+        "WAKE_LINES" => DEFAULT_WAKE_LINES,
+        "FOR_LINES" => DEFAULT_FOR_LINES,
+        "FOR_HITS" => DEFAULT_FOR_HITS,
+        "ENTRY_CHARS" => DEFAULT_ENTRY_CHARS,
+        "PART_CHARS" => DEFAULT_PART_CHARS,
+        _ => DEFAULT_PART_LINES,
+    }
+}
+
+pub fn parse_positive_u64(s: str) -> Option<u64> {
+    if !is_ascii_digits(s) {
+        return .None
     }
     let v = std.num.parse_u64(s) catch {
         std.Malformed { .. } => return .None,
@@ -485,7 +516,7 @@ pub fn validate_knob(k: str, v: str, where_prefix: str) -> u64 fails { AppError 
     let parsed = parse_positive_u64(v)
     let .Some(val) = parsed else {
         fail AppError {
-            message: "${where_prefix}${k} must be a positive whole number, not '$v'.",
+            message: "${where_prefix}${k} must be a positive whole number, not '${echo_input(v)}'.",
         }
     }
     let top = std.num.min(TREE_REC - 8, LOG_REC - 40)
@@ -526,7 +557,7 @@ pub fn read_overrides(d: str) -> Map<str, u64> needs { std.sys.Env, std.sys.Fs }
         let where_prefix = "$pretty_p line $line_no: "
         if !is_valid_knob(k) {
             fail AppError {
-                message: "${where_prefix}${k} is not a size. Delete the line, or name one of: ${knob_names_csv()}.",
+                message: "${where_prefix}${echo_input(k)} is not a size. Delete the line, or name one of: ${knob_names_csv()}.",
             }
         }
         let val = validate_knob(k, v, where_prefix)?
@@ -597,12 +628,24 @@ pub fn write_config(d: str, me: str, over: Map<str, u64>) needs { std.sys.Env, s
     }
 }
 
-pub fn format_config_row(over: Map<str, u64>, k: str, default_val: u64, what: str) -> str {
+priv fn format_config_row(over: Map<str, u64>, k: str, default_val: u64, what: str) -> str {
     let val = over.get(k) catch { NotFound { .. } => default_val }
     let k_col = pad_right(k, 12)
     let v_col = pad_right("$val", 7)
     let suffix = if over.contains(k) { " (default $default_val)" } else { "" }
     "$k_col $v_col $what$suffix"
+}
+
+/// Renders the effective value of every setting.
+pub fn config_rows(over: Map<str, u64>) -> Vec<str> {
+    [
+        format_config_row(over, "WAKE_LINES", DEFAULT_WAKE_LINES, "the memory context: how many lines wake prints"),
+        format_config_row(over, "FOR_LINES", DEFAULT_FOR_LINES, "the lines `wake --for` prints, search hits included"),
+        format_config_row(over, "FOR_HITS", DEFAULT_FOR_HITS, "of those, the most that are search hits"),
+        format_config_row(over, "ENTRY_CHARS", DEFAULT_ENTRY_CHARS, "the longest one memory may be, in bytes"),
+        format_config_row(over, "PART_CHARS", DEFAULT_PART_CHARS, "output paging: largest part, in bytes"),
+        format_config_row(over, "PART_LINES", DEFAULT_PART_LINES, "output paging: largest part, in lines"),
+    ]
 }
 
 pub fn record_count(path: str, rec: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
@@ -651,6 +694,11 @@ pub fn repair_file(path: str, rec: u64) needs { std.sys.Env, std.sys.Fs } fails 
     }
 }
 
+/// Renders a memory as `#ID YYYY-MM-DD text`, with a credential from an older tool replaced.
+pub fn MemoryRecord.shown(rec: MemoryRecord) -> str {
+    "#${rec.id} ${rec.date} ${redact(rec.text)}"
+}
+
 /// Pads `text` with ASCII spaces plus `\n` to exactly `rec` bytes.
 pub fn pad_record(text: str, rec: u64) -> Vec<u8> fails { AppError }
     requires rec >= 2
@@ -672,15 +720,15 @@ pub fn pad_record(text: str, rec: u64) -> Vec<u8> fails { AppError }
 
 pub fn parse_log_line(line: str) -> MemoryRecord fails { AppError } {
     let sp1 = line.find(" ") catch {
-        NotFound { .. } => fail AppError { message: "corrupt log record: $line" }
+        NotFound { .. } => fail AppError { message: "corrupt log record: ${echo_input(line)}" }
     }
     let head = line[0..sp1]
     if !head.starts_with("#") {
-        fail AppError { message: "corrupt log record: $line" }
+        fail AppError { message: "corrupt log record: ${echo_input(line)}" }
     }
     let id = std.num.parse_u64(head[1..head.len()]) catch {
-        std.Malformed { .. } => fail AppError { message: "corrupt log id: $head" },
-        std.Overflow { .. } => fail AppError { message: "corrupt log id: $head" },
+        std.Malformed { .. } => fail AppError { message: "corrupt log id: ${echo_input(head)}" },
+        std.Overflow { .. } => fail AppError { message: "corrupt log id: ${echo_input(head)}" },
     }
     let rest = line[sp1 + 1..line.len()]
     let sp2 = rest.find(" ") catch {
@@ -811,6 +859,12 @@ pub fn log_append_chronological(d: str, items: [PendingEntry], first_line_no: u6
     log_append_inner(d, items, .Some(first_line_no))?
 }
 
+/// Names the commands that preview and drop a bad summary.
+pub fn repair_order(me: str, lo: u64, hi: u64) -> str {
+    let id = "$lo-${hi - 1}"
+    "Run: $me forget --dry-run $id\nThen run: $me forget $id"
+}
+
 pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     if hi <= lo {
         return .None
@@ -841,7 +895,7 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sy
     }
     let text = buf.to_str() catch {
         std.Malformed { .. } => fail AppError {
-            message: "The summary of #$lo-${hi - 1} is corrupt. Run: $me forget $lo-${hi - 1}",
+            message: "The summary of #$lo-${hi - 1} is corrupt. ${repair_order(me, lo, hi)}",
         }
     }
     let trimmed = rstrip_unicode(text)
@@ -880,33 +934,53 @@ pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env
     }
 }
 
-pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+/// The summaries of one tree level that `tree_drop` truncates, `[lo, hi)` in memory ids.
+@derive(Copy, std.Eq, std.Show)
+pub struct LevelSuffix {
+    pub size: u64,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+pub fn LevelSuffix.count(level: LevelSuffix) -> u64 {
+    (level.hi - level.lo) / level.size
+}
+
+/// Lists what dropping the summary of `[lo, hi)` truncates: at each level from its own up,
+/// the summary that covers `lo` and every later one.
+pub fn tree_suffixes(d: str, lo: u64, hi: u64) -> Vec<LevelSuffix> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let out: Vec<LevelSuffix> = []
+    let size = hi - lo
+    let total = log_len(d)?
+    while size <= total {
+        let first = lo / size
+        let have = record_count(tree_path(d, size), TREE_REC)?
+        if have > first {
+            out.push(LevelSuffix { size: size, lo: first * size, hi: have * size })
+        }
+        size = size * 2
+    }
+    out
+}
+
+/// Drops the summary of `[lo, hi)` and everything built on it, under `.lock`.
+pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<LevelSuffix> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
-        let gone: Vec<Block> = []
-        let size = hi - lo
-        let total = log_len(d)?
-        while size <= total {
-            let p = tree_path(d, size)
-            let k = lo / size
-            let n = record_count(p, TREE_REC)?
-            if n > k {
-                for i in k..n {
-                    gone.push(Block { lo: i * size, hi: (i + 1) * size })
-                }
-                let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite) catch {
-                    std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
-                }
-                let trunc_res = try {
-                    std.sys.Fs.truncate(fd, k * TREE_REC)?
-                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-                }
-                std.sys.Fs.close_quiet(move fd)
-                if trunc_res is .Err(e) {
-                    fail io_app_error(e, p)
-                }
+        let gone = tree_suffixes(d, lo, hi)?
+        for level in gone {
+            let p = tree_path(d, level.size)
+            let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite) catch {
+                std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
             }
-            size = size * 2
+            let trunc_res = try {
+                std.sys.Fs.truncate(fd, level.lo / level.size * TREE_REC)?
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            }
+            std.sys.Fs.close_quiet(move fd)
+            if trunc_res is .Err(e) {
+                fail io_app_error(e, p)
+            }
         }
         gone
     } catch {
@@ -917,29 +991,30 @@ pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sys.Env, st
 
 /// Parses `<lo>-<hi>` inclusive block IDs and verifies aligned power-of-two shape.
 pub fn parse_block_id(s: str) -> Block fails { AppError } {
+    let refusal = "${echo_input(s)} is not a block. Use an id range that wake prints, like 16-31."
     let dash = s.find("-") catch {
-        NotFound { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." }
+        NotFound { .. } => fail AppError { message: refusal }
     }
     let lo_s = s[0..dash]
     let hi_s = s[dash + 1..s.len()]
-    if lo_s.is_empty() || hi_s.is_empty() || hi_s.contains("-") {
-        fail AppError { message: "'$s' is not a block id. Copy it from the prompt." }
+    if !is_ascii_digits(lo_s) || !is_ascii_digits(hi_s) {
+        fail AppError { message: refusal }
     }
     let lo = std.num.parse_u64(lo_s) catch {
-        std.Malformed { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
-        std.Overflow { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
+        std.Malformed { .. } => fail AppError { message: refusal },
+        std.Overflow { .. } => fail AppError { message: refusal },
     }
     let hi_incl = std.num.parse_u64(hi_s) catch {
-        std.Malformed { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
-        std.Overflow { .. } => fail AppError { message: "'$s' is not a block id. Copy it from the prompt." },
+        std.Malformed { .. } => fail AppError { message: refusal },
+        std.Overflow { .. } => fail AppError { message: refusal },
     }
     if hi_incl < lo || hi_incl == std.u64.MAX {
-        fail AppError { message: "$s is not a block. Copy the id printed by wake, like 16-31." }
+        fail AppError { message: refusal }
     }
     let hi = hi_incl + 1
     let n = hi - lo
     if n < 2 || (n & (n - 1)) != 0 || (lo % n) != 0 {
-        fail AppError { message: "$s is not a block. Copy the id printed by wake, like 16-31." }
+        fail AppError { message: refusal }
     }
     Block { lo: lo, hi: hi }
 }
@@ -977,13 +1052,13 @@ pub fn pending_count(d: str, total: u64) -> u64 needs { std.sys.Env, std.sys.Fs 
     n
 }
 
-pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, left: u64, brief: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, pending: u64, brief: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lo = blk.lo
     let hi = blk.hi
     let body_lines: Vec<str> = []
     if hi - lo <= RAW_MAX {
         for rec in log_slice(d, lo, hi)? {
-            body_lines.push("  #${rec.id} ${rec.date} ${rec.text}")
+            body_lines.push("  ${rec.shown()}")
         }
     } else {
         let mid = (lo + hi) / 2
@@ -992,20 +1067,13 @@ pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, left: u64, brief:
             let s = tree_get(d, me, h.lo, h.hi)?
             let .Some(summary) = s else {
                 fail AppError {
-                    message: "The summary of #${h.lo}-${h.hi - 1} is blank. Run: $me forget ${h.lo}-${h.hi - 1}",
+                    message: "The summary of #${h.lo}-${h.hi - 1} is blank. ${repair_order(me, h.lo, h.hi)}",
                 }
             }
-            body_lines.push("  #${h.lo}-${h.hi - 1} $summary")
+            body_lines.push("  #${h.lo}-${h.hi - 1} ${redact(summary)}")
         }
     }
     let body = std.text.join(body_lines, "\n")
-    let tail = if left == 0 {
-        ""
-    } else if left == 1 {
-        "\n1 compression remains after this one."
-    } else {
-        "\n$left compressions remain after this one."
-    }
     let rules = if brief {
         "by the same rules as the last one (a bare nap repeats them).\n"
     } else {
@@ -1014,7 +1082,7 @@ pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, left: u64, brief:
     let sep = if brief { ", " } else { ".\n" }
     let sub = "nap $lo-${hi - 1}"
     let order = handover(me, sub, "<your line>")
-    "Distill memories #$lo-${hi - 1} (${hi - lo} memories) into one line of at most ${config.target_words()} words (bmem refuses more than ${config.entry_chars} bytes)$sep$rules\n$body\n$tail\nRun: $order"
+    "${plural(pending, "compression")} pending. This one is $lo-${hi - 1}.\nDistill memories #$lo-${hi - 1} (${hi - lo} memories) into one line of at most ${config.target_words()} words (bmem refuses more than ${config.entry_chars} bytes)$sep$rules\n$body\n\nRun: $order"
 }
 
 pub fn next_nap(d: str, me: str, config: Config, total: u64, brief: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
@@ -1026,8 +1094,7 @@ pub fn next_nap(d: str, me: str, config: Config, total: u64, brief: bool) -> Opt
     if cnt == 0 {
         return .None
     }
-    let rem = cnt - 1
-    .Some(nap_prompt(d, me, config, blk, rem, brief)?)
+    .Some(nap_prompt(d, me, config, blk, cnt, brief)?)
 }
 
 pub fn today_iso() -> str needs { std.sys.Clock } {

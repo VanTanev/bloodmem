@@ -307,7 +307,7 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             defer { SearchIndex.close(move idx) }
             assert(idx.persistent)
             assert(idx.sync()? == 3)
-            let kw = idx.keywords(["pgbouncer"], 3)?
+            let kw = idx.keywords(["pgbouncer"], IdScope.all(3))?
             assert(kw.len() == 1 && kw[0].id == 0)
 
             // missing_vec_ids returns newest-first [2, 1, 0]
@@ -360,12 +360,12 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
 
             // Inject corrupt negative FTS rowid and confirm checked_rowid rejects it as SQLITE_CORRUPT
             idx.db.exec("INSERT INTO fts(rowid, text) VALUES (-1, 'poison pgbouncer row')")?
-            let bad_fts = try { idx.keywords(["pgbouncer"], 3)? }
+            let bad_fts = try { idx.keywords(["pgbouncer"], IdScope.all(3))? }
             assert(match bad_fts { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
         }
 
         // search_memories deletes the poisoned index.sqlite and falls back cleanly to :memory:
-        let sr = search_memories(d, "pgbouncer", 3, 5, Set.new(), false)?
+        let sr = search_memories(d, "pgbouncer", IdScope.all(3), 5, Set.new(), false)?
         assert(sr.hits.len() == 1 && sr.hits[0].id == 0)
         assert(!std.sys.Fs.exists(db_path)?)
 
@@ -376,7 +376,7 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             defer { SearchIndex.close(move idx2) }
             assert(idx2.persistent)
             assert(idx2.sync()? == 3)
-            let lit = idx2.literal("gallery-dl", 3)?
+            let lit = idx2.literal("gallery-dl", IdScope.all(3))?
             assert(lit.len() == 1 && lit[0] == 1)
         }
 
@@ -386,7 +386,7 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             defer { SearchIndex.close(move mem) }
             assert(!mem.persistent)
             assert(mem.sync()? == 3)
-            let kw_mem = mem.keywords(["musl"], 3)?
+            let kw_mem = mem.keywords(["musl"], IdScope.all(3))?
             assert(kw_mem.len() == 1 && kw_mem[0].id == 2)
         }
     }
@@ -515,28 +515,247 @@ test "search corrects a mistyped word, preserves substring matches, keeps keywor
             let idx = SearchIndex.open(d, false)?
             defer { SearchIndex.close(move idx) }
             let _ = idx.sync()?
-            assert(idx.has_keyword("pgbouncer", 7)?)
-            assert(!idx.has_keyword("pgbuoncer", 7)?)
-            assert(!idx.has_keyword("", 7)?)
-            assert(!idx.has_keyword("pgbouncer", 0)?)
-            assert(idx.has_keyword("cranes", 7)?)
-            assert(!idx.has_keyword("crane", 1)?)
+            assert(idx.has_keyword("pgbouncer", IdScope.all(7))?)
+            assert(!idx.has_keyword("pgbuoncer", IdScope.all(7))?)
+            assert(!idx.has_keyword("", IdScope.all(7))?)
+            assert(!idx.has_keyword("pgbouncer", IdScope.all(0))?)
+            assert(idx.has_keyword("cranes", IdScope.all(7))?)
+            assert(!idx.has_keyword("crane", IdScope.all(1))?)
         }
-        let typo = search_memories(d, "pgbuoncer", 7, 5, Set.new(), false)?
+        let typo = search_memories(d, "pgbuoncer", IdScope.all(7), 5, Set.new(), false)?
         assert(typo.engine == SearchEngine.Keyword)
         assert([h.id for h in typo.hits] == [6, 0])
         assert(typo.literal_count == 0)
-        assert(search_memories(d, "pgbouncer", 7, 5, Set.new(), false)?.literal_count == 2)
+        assert(search_memories(d, "pgbouncer", IdScope.all(7), 5, Set.new(), false)?.literal_count == 2)
 
-        let sub = search_memories(d, "graph", 7, 5, Set.new(), false)?
+        let sub = search_memories(d, "graph", IdScope.all(7), 5, Set.new(), false)?
         assert(sub.literal_count == 1)
         assert(sub.hits.len() == 1 && sub.hits[0].id == 2)
 
-        let sub_multi = search_memories(d, "graph rollout", 7, 5, Set.new(), false)?
+        let sub_multi = search_memories(d, "graph rollout", IdScope.all(7), 5, Set.new(), false)?
         assert(sub_multi.hits.len() == 1 && sub_multi.hits[0].id == 2)
 
-        let weak = search_memories(d, "grease unrelated wording", 7, 5, Set.new(), false)?
+        let weak = search_memories(d, "grease unrelated wording", IdScope.all(7), 5, Set.new(), false)?
         assert(weak.hits.len() == 2 && weak.hits[0].id == 5 && weak.hits[1].id == 1)
         assert(weak.hits[0].score < 0.5 && weak.hits[1].score < 0.5)
+    }
+}
+
+priv fn listing_fixture(mode: RecallMode, n: u64, limit: Option<u64>) -> Listing {
+    let ids: Vec<u64> = []
+    let id = n
+    while id > 0 {
+        id -= 1
+        ids.push(id)
+    }
+    let req = RecallRequest {
+        mode: mode,
+        query: "proxy rotation",
+        limit: limit,
+        bytes: .None,
+        since: .None,
+        page: .None,
+        full: false,
+    }
+    let digest = listing_digest("/store", n, "last", req, ids.view_of())
+    Listing {
+        req: req,
+        me: "bmem",
+        place: "~/store",
+        ids: ids,
+        total: n,
+        searched: n,
+        engine: SearchEngine.Hybrid,
+        full_dense: true,
+        is_weak: false,
+        literal_count: 30,
+        digest: digest,
+    }
+}
+
+priv fn fixture_rows(l: Listing, offset: u64) -> Vec<str> {
+    ["#$id 2026-12-24 row ${id % 10}" for id in l.ids.slice(offset, l.ids.len())]
+}
+
+test "only a complete hybrid search below the floor is weak" {
+    let cases: [(f64, bool, bool); 6] = [
+        (0.0, true, true),
+        (0.4999, true, true),
+        (0.5, true, false),
+        (0.5001, true, false),
+        (0.1, false, false),
+        (0.5, false, false),
+    ]
+    for (best, full_dense, want) in cases {
+        let res = SearchResult {
+            hits: [ScoredHit { id: 1, score: best }],
+            engine: SearchEngine.Hybrid,
+            literal_count: 0,
+            eligible_count: 1,
+            searched_count: 9,
+            full_dense: full_dense,
+            best_score: .Some(best),
+        }
+        assert(res.is_weak() == want)
+    }
+}
+
+test "ranked pages count every match and hand over the first unseen rank" {
+    let l = listing_fixture(RecallMode.Search, 47, .None)
+    let budget = PageBudget { body_bytes: 25000, rows: 20, output: .None }
+    let sizes: [u64; 3] = [20, 20, 7]
+    let seen: Vec<str> = []
+    for size in sizes {
+        let offset = l.start()?
+        assert(offset == seen.len())
+        let page = l.page(offset, fixture_rows(l, offset).view_of(), budget)?
+        let rows = [line.clone() for line in page.split("\n") if line.starts_with("#")]
+        assert(rows.len() == size)
+        for row in rows {
+            seen.push(row.clone())
+        }
+        assert(page.starts_with("$size of 47 matches above floor (ranks ${offset + 1}-${offset + size}). Hybrid search, best first."))
+        assert(page.contains("30 memories hold the words as written") == (offset == 0))
+        if seen.len() < 47 {
+            let mark = page.find("--page ")?
+            let cursor = page[mark + 7..page.len()].clone().split(" ")
+            l.req.page = parse_cursor(cursor[0])
+            assert(l.req.page is .Some(_))
+        } else {
+            assert(page.ends_with("End of ranked results."))
+        }
+    }
+    assert(seen == fixture_rows(l, 0))
+}
+
+test "a cursor of other results or a damaged cursor is refused" {
+    let l = listing_fixture(RecallMode.Search, 47, .None)
+    let cursor = l.cursor_at(20)
+    l.req.page = .Some(cursor.clone())
+    assert(l.start()? == 20)
+    let moved = cursor.clone()
+    moved.offset = 21
+    l.req.page = .Some(moved)
+    assert((try l.start()).is_err())
+    l.req.page = .Some(cursor)
+    l.digest = listing_digest("/store", 47, "last", l.req, [1, 2, 3])
+    assert((try l.start()).is_err())
+
+    let base = l.req.clone()
+    base.page = .None
+    let digest = listing_digest("/store", 47, "last", base, [1, 2])
+    let other = base.clone()
+    other.query = "proxy"
+    let dated = base.clone()
+    dated.since = .Some("2026-12-01")
+    assert(digest != listing_digest("/store", 47, "last", other, [1, 2]))
+    assert(digest != listing_digest("/store", 47, "last", dated, [1, 2]))
+    assert(digest != listing_digest("/store", 47, "last", base, [2, 1]))
+    assert(digest != listing_digest("/other", 47, "last", base, [1, 2]))
+    assert(digest != listing_digest("/store", 48, "last", base, [1, 2]))
+    assert(digest != listing_digest("/store", 47, "replaced", base, [1, 2]))
+    for bad in ["", "20", "20.47", "0.47.0123456789abcdef", "20.47.0123", "20.47.0123456789abcdef.1"] {
+        assert(parse_cursor(bad) is .None)
+    }
+}
+
+test "a byte budget covers headers and newlines, and a refusal names a size that works" {
+    let l = listing_fixture(RecallMode.Regex, 318, .None)
+    for cap in [400u64, 700, 1999, 2000, 7500] {
+        l.req.bytes = .Some(cap)
+        let page = l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, output: .Some(cap) })?
+        assert(page.len() + 1 <= cap)
+        assert(page.contains("\n#317 2026-12-24 row 7\n"))
+    }
+    l.req.bytes = .Some(50)
+    let refused = try { l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, output: .Some(50) })? }
+    let .Err(AppError { message }) = refused else {
+        fail AppError { message: "a 50-byte page was accepted" }
+    }
+    let need = l.min_bytes(0, fixture_rows(l, 0)[0])
+    assert(message.contains("at least $need bytes"))
+    l.req.bytes = .Some(need)
+    let least = l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, output: .Some(need) })?
+    assert(least.len() + 1 <= need)
+
+    let row = "#7 2026-12-24 ${std.text.repeat("é", 130)}"
+    let .Some(cut) = cut_row(row, 7, "bmem", 160) else {
+        fail AppError { message: "the row was not cut" }
+    }
+    assert(cut.len() <= 160 && cut.contains("... (cut, ${row.len()} bytes). Full row. Run: bmem recall --regex --full '^#7 '"))
+    assert(cut_row(row, 7, "bmem", 60) is .None)
+    assert(cut_row(row, 7, "bmem", row.len()) == .Some(row))
+}
+
+test "printed commands quote for POSIX shells and for PowerShell" {
+    assert(Shell.Posix.command("~/.bloodmem/bmem", ["recall", "it's $$HOME"]) == "~/.bloodmem/bmem recall 'it'\"'\"'s $$HOME'")
+    assert(posix_tool("~/my tools/bmem") == "~/'my tools/bmem'")
+    assert(Shell.Posix.handover("bmem", "nap 0-1", "a line") == "bmem nap 0-1 - <<'MEMO'\na line\nMEMO")
+
+    let me = powershell_tool("C:/Users/Ivan/.bloodmem/bmem.exe", "C:\\Users\\ivan")
+    assert(me == "& \"$$env:USERPROFILE\\.bloodmem\\bmem.exe\"")
+    assert(powershell_tool("D:/it's/bmem.exe", "C:\\Users\\ivan") == "& 'D:\\it''s\\bmem.exe'")
+    assert(powershell_tool("C:/Users/ivanka/bmem.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivanka\\bmem.exe'")
+    assert(Shell.PowerShell.command(me, ["recall", "--regex", "deepseek|opencode"]) == "$me recall --regex 'deepseek|opencode'")
+    assert(Shell.PowerShell.handover(me, "note", "Keep the proxy's $$id `x` ’q’.") == "$me note 'Keep the proxy''s $$id `x` ’’q’’.'")
+    assert(Shell.PowerShell.command(me, ["nap", "16-31", ""]) == "$me nap 16-31 ''")
+}
+
+test "the command table lists nine commands, and each parses its own examples" {
+    let table = command_table()
+    assert(table.len() == 9)
+    for spec in table {
+        for args in spec.examples {
+            let parsed = try { parse_command(args.view_of(), "bmem")? }
+            assert(parsed.is_ok())
+        }
+        for opt in spec.options {
+            assert(spec.help("bmem").contains(opt.flag))
+        }
+    }
+    assert(is_calendar_date("2024-02-29"))
+    for bad in ["2023-02-29", "2024-13-01", "0000-01-01", "2024-1-01", "+024-01-01", "2024-02-29 "] {
+        assert(!is_calendar_date(bad))
+    }
+    assert(literal_term("\\bproxy\\w+gateways?") == .Some("gateways"))
+    assert(literal_term("^#7 ") is .None)
+}
+
+test "printed input hides credentials and control characters" {
+    let token = "gh${"p_"}aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+    assert(echo_input(token) == REDACTED)
+    assert(echo_input(token.replace("_", "\\_")) == REDACTED)
+    assert(redact("the proxy uses managed identity") == "the proxy uses managed identity")
+    assert(echo_input("a\tb\u{1b}[0m\n") == "a\\tb\\x1b[0m\\n")
+    assert(echo_input(std.text.repeat("é", 150)).ends_with("... (cut, 300 bytes)"))
+}
+
+test "a date scope limits candidates, counts, and frequencies" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-scope-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let entries: Vec<PendingEntry> = []
+        for i in 0..250 {
+            entries.push(PendingEntry { date: "2024-02-28", text: "proxy proxy proxy old $i" })
+        }
+        entries.push(PendingEntry { date: "2024-02-29", text: "a longer line where the proxy is named only once among many words" })
+        let _ = log_append(d, entries.view_of())?
+        let hidden: Set<u64> = Set.new()
+        for id in 0..250 {
+            hidden.insert(id)
+        }
+        let scope = IdScope.without(251, move hidden)
+        assert(scope.len() == 1 && scope.contains(250) && !scope.contains(249) && !scope.contains(251))
+        let res = search_memories(d, "proxy", scope, 5, Set.new(), false)?
+        assert([h.id for h in res.hits] == [250])
+        assert(res.eligible_count == 1 && res.searched_count == 1 && res.literal_count == 1 && !res.full_dense)
+        let all = search_memories(d, "proxy", IdScope.all(251), 5, Set.new(), false)?
+        assert(all.hits.len() == 5 && all.eligible_count == 251 && all.searched_count == 251 && all.literal_count == 251)
+        assert(all.best_score == .Some(all.hits[0].score))
+        let skip: Set<u64> = Set.new()
+        skip.insert(0)
+        assert(search_memories(d, "proxy", IdScope.all(251), 5, skip, false)?.searched_count == 250)
     }
 }

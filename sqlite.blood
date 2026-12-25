@@ -205,6 +205,32 @@ pub struct VectorTable {
     pub data: Vec<i8>,
 }
 
+/// The memories a search may use: `[0, total)` without the ids that a date filter hides.
+pub struct IdScope {
+    pub total: u64,
+    priv hidden: Set<u64>,
+}
+
+pub fn IdScope.all(total: u64) -> IdScope {
+    IdScope { total: total, hidden: Set.new() }
+}
+
+pub fn IdScope.without(total: u64, move hidden: Set<u64>) -> IdScope {
+    IdScope { total: total, hidden: move hidden }
+}
+
+pub fn IdScope.contains(scope: IdScope, id: u64) -> bool {
+    id < scope.total && !scope.hidden.contains(id)
+}
+
+pub fn IdScope.len(scope: IdScope) -> u64 {
+    scope.total - scope.hidden.len()
+}
+
+pub fn IdScope.is_filtered(scope: IdScope) -> bool {
+    !scope.hidden.is_empty()
+}
+
 pub const SEARCH_DIR: str = ".search"
 
 /// SQLite FTS5 + int8 vector cache in `<memory>/.search/index.sqlite`.
@@ -407,28 +433,36 @@ priv fn fts_quote(word: str) -> str {
     "\"$esc\""
 }
 
-pub fn SearchIndex.has_keyword(idx: SearchIndex, word: str, total: u64) -> bool needs { SqliteNative } fails { SqliteError } {
-    if word.is_empty() || total == 0 {
+pub fn SearchIndex.has_keyword(idx: SearchIndex, word: str, scope: IdScope) -> bool needs { SqliteNative } fails { SqliteError } {
+    if word.is_empty() || scope.len() == 0 {
         return false
     }
-    let st = idx.db.prepare("SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<? LIMIT 1")?
+    // A date filter runs on the rows, so SQL must not stop before the first visible one.
+    let cap = if scope.is_filtered() { "" } else { " LIMIT 1" }
+    let st = idx.db.prepare("SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<?$cap")?
     defer { SqliteStmt.finalize(move st) }
     st.bind_str(1, fts_quote(word))?
-    st.bind_i64(2, total.to_i64())?
-    let rc = st.step()
-    if rc == SQLITE_ROW {
-        let _ = checked_rowid(st.col_i64(0), total)?
-        return true
-    }
-    if rc != SQLITE_DONE {
-        fail db_errmsg(idx.db.raw, rc)
+    st.bind_i64(2, scope.total.to_i64())?
+    while true {
+        let rc = st.step()
+        if rc == SQLITE_ROW {
+            if scope.contains(checked_rowid(st.col_i64(0), scope.total)?) {
+                return true
+            }
+        } else if rc == SQLITE_DONE {
+            break
+        } else {
+            fail db_errmsg(idx.db.raw, rc)
+        }
     }
     false
 }
 
-pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], total: u64) -> Vec<ScoredHit> needs { SqliteNative } fails { SqliteError } {
+priv const KEYWORD_CANDIDATES: u64 = 200
+
+pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], scope: IdScope) -> Vec<ScoredHit> needs { SqliteNative } fails { SqliteError } {
     let out: Vec<ScoredHit> = []
-    if words.len() == 0 || total == 0 {
+    if words.len() == 0 || scope.len() == 0 {
         return out
     }
     let quoted: Vec<str> = Vec.with_capacity(words.len())
@@ -436,16 +470,19 @@ pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], total: u64) -> Vec<S
         quoted.push(fts_quote(w))
     }
     let expr = std.text.join(quoted, " OR ")
-    let st = idx.db.prepare("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? ORDER BY rank LIMIT 200")?
+    let cap = if scope.is_filtered() { "" } else { " LIMIT $KEYWORD_CANDIDATES" }
+    let st = idx.db.prepare("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? ORDER BY rank$cap")?
     defer { SqliteStmt.finalize(move st) }
     st.bind_str(1, expr)?
-    st.bind_i64(2, total.to_i64())?
-    while true {
+    st.bind_i64(2, scope.total.to_i64())?
+    while out.len() < KEYWORD_CANDIDATES {
         let rc = st.step()
         if rc == SQLITE_ROW {
-            let id = checked_rowid(st.col_i64(0), total)?
-            let s = -st.col_f64(1)
-            out.push(ScoredHit { id: id, score: s })
+            let id = checked_rowid(st.col_i64(0), scope.total)?
+            if scope.contains(id) {
+                let s = -st.col_f64(1)
+                out.push(ScoredHit { id: id, score: s })
+            }
         } else if rc == SQLITE_DONE {
             break
         } else {
@@ -455,19 +492,22 @@ pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], total: u64) -> Vec<S
     out
 }
 
-pub fn SearchIndex.literal(idx: SearchIndex, needle: str, total: u64) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
+pub fn SearchIndex.literal(idx: SearchIndex, needle: str, scope: IdScope) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
     let out: Vec<u64> = []
-    if needle.is_empty() || total == 0 {
+    if needle.is_empty() || scope.len() == 0 {
         return out
     }
     let st = idx.db.prepare("SELECT rowid FROM fts WHERE rowid<? AND instr(lower(text), ?)>0")?
     defer { SqliteStmt.finalize(move st) }
-    st.bind_i64(1, total.to_i64())?
+    st.bind_i64(1, scope.total.to_i64())?
     st.bind_str(2, needle)?
     while true {
         let rc = st.step()
         if rc == SQLITE_ROW {
-            out.push(checked_rowid(st.col_i64(0), total)?)
+            let id = checked_rowid(st.col_i64(0), scope.total)?
+            if scope.contains(id) {
+                out.push(id)
+            }
         } else if rc == SQLITE_DONE {
             break
         } else {
