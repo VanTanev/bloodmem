@@ -2,9 +2,11 @@ namespace bloodmem;
 
 priv const REQUESTS_MAX: u64 = 16
 priv const TRIES: u64 = 5
+priv const TIGHTEN_OVER: u64 = 32
 priv const LOG_MAX: u64 = 262144
 priv const DEFAULT_URL: str = "https://api.deepseek.com"
 priv const QUIET_OUTAGE_HOURS: i64 = 24
+priv const PROTECTED_RE: str = "\"(?:[^\"\\\\]|\\\\.)*\"|https?://\\S+|~?/(?:[^\\s,;)\\]}\"'<>]*[^\\s.,;:)\\]}\"'<>])|\\b[\\w-]+(?:/[\\w.-]+)+\\b|\\b\\w+:\\d+(?:-\\d+)?\\b"
 
 pub struct Compactor {
     key: str,
@@ -414,15 +416,212 @@ priv fn finish_answer(move child: std.sys.IoChild) -> Answer needs { std.sys.Pro
     }
 }
 
-priv fn Job.take_line(mut j: Job, raw: str, cfg: Config) {
-    let text = one_line(raw)
-    match try check_memory_text(text, cfg) {
-        .Ok(line) => j.line = .Some(line),
-        .Err(_) => {
-            if text.len() > cfg.entry_chars && !is_sensitive(text) {
-                j.too_long.push(text)
+priv fn split_protected(matcher: regex.Matcher, s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let pos: u64 = 0
+    let spans = regex.find_all(matcher, s)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if span.lo < pos {
+            continue
+        }
+        parts.push(s[pos..span.lo].clone())
+        parts.push(s[span.lo..span.hi].clone())
+        pos = span.hi
+    }
+    parts.push(s[pos..s.len()].clone())
+    parts
+}
+
+priv fn edit_outside(matcher: regex.Matcher, s: str, edit: (str) -> str) -> str {
+    let parts = split_protected(matcher, s)
+    let out = ""
+    for i in 0..parts.len() {
+        if i % 2 == 0 {
+            out.push(edit(parts[i]))
+        } else {
+            out.push(parts[i])
+        }
+    }
+    out
+}
+
+priv fn collapse_ascii_spaces(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 32u8 {
+            out.push(" ")
+            while i < s.len() && s.byte(i) == 32u8 {
+                i += 1
+            }
+        } else {
+            let start = i
+            while i < s.len() && s.byte(i) != 32u8 {
+                i += 1
+            }
+            out.push(s[start..i])
+        }
+    }
+    out
+}
+
+priv fn ascii_punct(s: str) -> str {
+    collapse_ascii_spaces(
+        s
+            .replace("\u{00a0}", " ")
+            .replace("\u{201c}", "\"")
+            .replace("\u{201d}", "\"")
+            .replace("\u{2018}", "'")
+            .replace("\u{2019}", "'")
+            .replace("\u{2014}", "-")
+            .replace("\u{2013}", "-")
+            .replace("\u{2192}", "->")
+            .replace("\u{2190}", "<-")
+            .replace("\u{21d2}", "=>")
+            .replace("\u{2264}", "<=")
+            .replace("\u{2265}", ">=")
+            .replace("\u{2260}", "!=")
+            .replace("\u{00d7}", "x")
+            .replace("\u{2022}", "-")
+            .replace("\u{00b7}", " "),
+    )
+}
+
+priv fn strip_bold(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 2 < s.len() && s.byte(i) == 42u8 && s.byte(i + 1) == 42u8 && s.byte(i + 2) != 42u8 {
+            let j = i + 2
+            while j < s.len() && s.byte(j) != 42u8 {
+                j += 1
+            }
+            if j + 1 < s.len() && s.byte(j + 1) == 42u8 {
+                out.push(s[i + 2..j])
+                i = j + 2
+                continue
             }
         }
+        let dec = std.text.decode_char(s, i)
+        out.push(s[i..i + dec.len])
+        i += dec.len
+    }
+    out
+}
+
+priv fn strip_backticks(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if i + 2 < s.len() && s.byte(i) == 96u8 {
+            let next = s.byte(i + 1)
+            if next != 96u8 && next != 32u8 && next != 9u8 && next != 10u8 && next != 13u8 {
+                let j = i + 2
+                while j < s.len() && s.byte(j) != 96u8 {
+                    j += 1
+                }
+                if j < s.len() {
+                    out.push(s[i + 1..j])
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        let dec = std.text.decode_char(s, i)
+        out.push(s[i..i + dec.len])
+        i += dec.len
+    }
+    out
+}
+
+/// Losslessly shrinks a slightly over-limit summary line before retrying the model.
+/// Leaves quoted strings, URLs, paths, and `name:line` references untouched.
+priv fn tighten(line: str, limit: u64) -> Option<str> {
+    if line.len() <= limit {
+        return .Some(line.clone())
+    }
+    if line.len() - limit > TIGHTEN_OVER {
+        return .None
+    }
+    let s = one_line(line)
+    if s.len() <= limit {
+        return .Some(s)
+    }
+    let matcher = regex.Matcher.compile(
+        PROTECTED_RE,
+        regex.CompileOptions { unicode: false, budget: regex.BudgetMode.Runtime },
+    ) catch {
+        regex.Refused { .. } => return .None
+    }
+    s = edit_outside(matcher, s) { text => ascii_punct(text) }
+    if s.len() <= limit {
+        return .Some(s)
+    }
+    s = edit_outside(matcher, s) { text => strip_bold(text) }
+    if s.len() <= limit {
+        return .Some(s)
+    }
+    s = edit_outside(matcher, s) { text => strip_backticks(text) }
+    if s.len() <= limit {
+        return .Some(s)
+    }
+    s = edit_outside(matcher, s) { text => text.replace(" -> ", "->").replace(" => ", "=>") }
+    if s.len() <= limit {
+        return .Some(s)
+    }
+    s = edit_outside(matcher, s) { text => text.replace(" / ", "/").replace(" - ", "-") }
+    if s.len() <= limit {
+        return .Some(s)
+    }
+    if s.ends_with(".") && !s.ends_with("...") {
+        s = s[0..s.len() - 1].clone()
+    }
+    if s.len() <= limit {
+        return .Some(s)
+    }
+    let over = s.len() - limit
+    for pair in ["; ", ", ", " (", ": "] {
+        if over == 0 {
+            return .Some(s)
+        }
+        let compact = pair.trim()
+        let parts = split_protected(matcher, s)
+        let i = parts.len()
+        while i > 0 && over > 0 {
+            i -= 1
+            if i % 2 != 0 {
+                continue
+            }
+            let part = parts[i].clone()
+            while over > 0 {
+                let at = part.rfind(pair) catch {
+                    NotFound { .. } => break
+                }
+                part = "${part[0..at]}$compact${part[at + pair.len()..part.len()]}"
+                over -= 1
+            }
+            parts[i] = part
+        }
+        s = std.text.join(parts, "")
+    }
+    if over == 0 { .Some(s) } else { .None }
+}
+
+priv fn Job.take_line(mut j: Job, raw: str, cfg: Config) {
+    let text = one_line(raw)
+    if (try check_memory_text(text, cfg)) is .Ok(line) {
+        j.line = .Some(line)
+        return
+    }
+    if text.len() > cfg.entry_chars && !is_sensitive(text) {
+        if tighten(text, cfg.entry_chars) is .Some(tight) {
+            if (try check_memory_text(tight, cfg)) is .Ok(line) {
+                j.line = .Some(line)
+                return
+            }
+        }
+        j.too_long.push(text)
     }
 }
 

@@ -2044,6 +2044,14 @@ class FakeDeepSeek(http.server.BaseHTTPRequestHandler):
         text = "Covers fact %d to fact %d%s" % (min(ids or [0]), max(ids or [0]), FILLER)
         if mode == "long":
             text = "word " * 80
+        elif mode == "near_long":
+            # 292 bytes (12 over 280): lossless punctuation tightening shrinks it to 280 with no retry.
+            text = (
+                "Covers fact 0 to fact 1 \u2014 keep \"a; b\" at /srv/app and https://x.test/a/b; "
+                + "**rule**: `cfg` \u2192 ok, "
+                + "x" * 191
+                + "."
+            )
         elif mode == "credential":
             text = "The key is ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         elif mode == "empty":
@@ -2347,6 +2355,7 @@ with concurrent.futures.ThreadPoolExecutor(8) as pool:
         pool.submit(compact_outage, ["429"]), pool.submit(compact_outage, ["cut"]), pool.submit(compact_outage, ["503"]),
         pool.submit(compact_quiet_outage),
         pool.submit(compact_bad_lines, "ok", r"Covers fact 0 to fact 1 .*", 2),
+        pool.submit(compact_bad_lines, "near_long", r'Covers fact 0 to fact 1-keep "a; b" at /srv/app and https://x\.test/a/b; rule: cfg->ok, x+\.', 1),
         pool.submit(compact_bad_lines, "long", r"(word )+\[cut; zoom 0-1\]", 5),
         pool.submit(compact_bad_lines, "credential", r"Not summarized: zoom 0-1", 5),
         pool.submit(compact_bad_lines, "empty", r"Not summarized: zoom 0-1", 5),

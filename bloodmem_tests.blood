@@ -907,3 +907,41 @@ test "compaction turns on only with its own switch, a usable key, and a valid UR
         assert(Compaction.from_values("deepseek", "sk-x", url) is .Misconfigured(_))
     }
 }
+
+test "tighten shrinks small compaction overflows losslessly without mutating protected tokens" {
+    // Already fits: returned unchanged, including Unicode punctuation and formatting.
+    let fits = "Keep **bold** — `code`, /srv/app."
+    assert(tighten(fits, fits.len()) == .Some(fits))
+
+    // Too far over the limit (> 32 bytes): skipped so the model rewrites cleanly.
+    let too_far = std.text.repeat("a, ", 20)
+    assert(tighten(too_far, too_far.len() - 33) is .None)
+
+    // Step 1: Unicode punctuation to ASCII stops as soon as it fits, leaving later formatting alone.
+    let uni = "Rule — use `foo` → bar; **keep**."
+    assert(tighten(uni, uni.len() - 3) == .Some("Rule - use `foo` -> bar; **keep**."))
+
+    // Steps 2-5: bold, backticks, arrows, slashes, hyphens, and trailing period (not ellipsis).
+    let fmt = "**Rule**: `cfg` -> x / y - z."
+    assert(tighten(fmt, fmt.len() - 12) == .Some("Rule: cfg->x/y-z."))
+    assert(tighten(fmt, fmt.len() - 13) == .Some("Rule: cfg->x/y-z"))
+    let ell = "Wait; keep..."
+    assert(tighten(ell, ell.len() - 1) == .Some("Wait;keep..."))
+
+    // Right-to-left space trimming takes only the bytes needed in priority order (; , ( :).
+    let punct = "a: b (c), d; e; f"
+    assert(tighten(punct, punct.len() - 1) == .Some("a: b (c), d; e;f"))
+    assert(tighten(punct, punct.len() - 3) == .Some("a: b (c),d;e;f"))
+    assert(tighten(punct, punct.len() - 5) == .Some("a:b(c),d;e;f"))
+    assert(tighten(punct, punct.len() - 6) is .None)
+
+    // Protected tokens (quoted strings, URLs, paths, name:line) stay intact even under tightening.
+    // The comma after a URL stays inside `https?://\S+`, so the space separating it from the next token stays too.
+    let prot = "Set \"a — b; c, d\" at https://x.test/a/b, ~/p/a-b, /srv/app, src/a/b.ts, main:10-20; end."
+    let want = "Set \"a — b; c, d\" at https://x.test/a/b, ~/p/a-b,/srv/app,src/a/b.ts,main:10-20;end"
+    assert(tighten(prot, want.len()) == .Some(want))
+
+    // Curly quotes normalize first, then the resulting quoted string stays protected from space stripping.
+    let curly = "Say \u{201c}a; b\u{201d}; ok."
+    assert(tighten(curly, curly.len() - 6) == .Some("Say \"a; b\";ok"))
+}
