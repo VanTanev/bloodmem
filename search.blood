@@ -7,7 +7,7 @@ pub const EMBED_BUDGET_NS: u64 = 2000000000
 pub const RECALL_HITS: u64 = 20
 
 priv const RARE_IDENT_HITS: u64 = 50
-priv const BM25_WEIGHT: f64 = 0.25
+priv const BM25_WEIGHT: f64 = 0.35
 priv const BM25_WEIGHT_RARE_IDENT: f64 = 0.50
 priv const IDENT_BONUS: f64 = 0.30
 priv const IDENT_IDF_PIVOT: f64 = 15.0
