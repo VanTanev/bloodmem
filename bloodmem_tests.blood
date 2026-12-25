@@ -362,7 +362,6 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             idx.db.exec("INSERT INTO fts(rowid, text) VALUES (-1, 'poison pgbouncer row')")?
             let bad_fts = try { idx.keywords(["pgbouncer"], 3)? }
             assert(match bad_fts { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
-            // Both ways to find a literal reject it too: through the words of the index, and by scanning
             for needle in ["poison pgbouncer row", "poison"] {
                 let bad_lit = try { idx.literals([needle.clone()], 3)? }
                 assert(match bad_lit { .Err(SqliteError { code, .. }) => code == SQLITE_CORRUPT, _ => false })
@@ -397,15 +396,17 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
     }
 }
 
-/// The definition that `SearchIndex.literals` must match: test the needle against every row.
 priv fn literal_by_plain_scan(idx: SearchIndex, needle: str) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
     let out: Vec<u64> = []
     let st = idx.db.prepare("SELECT rowid FROM fts WHERE instr(lower(text), ?)>0")?
     defer { SqliteStmt.finalize(move st) }
     st.bind_str(1, needle)?
-    while st.step() == SQLITE_ROW {
+    let rc = st.step()
+    while rc == SQLITE_ROW {
         out.push(st.col_i64(0).to_u64())
+        rc = st.step()
     }
+    assert(rc == SQLITE_DONE)
     out
 }
 
@@ -415,7 +416,6 @@ priv fn next_random(mut state: u64, below: u64) -> u64 {
 }
 
 test "literal search through FTS5 words finds the same rows as a plain scan" {
-    // Pieces that sit on either side of a token boundary, a stem, a fold or a case rule
     let pieces: [str; 42] = [
         "run", "runs", "Running", "runner", "relational", "ponies", "FOO", "foo", "bar", "the", "of", "a", "x", "7", "42", "2024",
         " ", " ", " ", "_", "-", "/", ".", "#", "\"", "'", "*", "\0", "\t",
@@ -459,16 +459,15 @@ test "literal search through FTS5 words finds the same rows as a plain scan" {
             let found = idx.literals([needle.clone(), "foo", needle.clone()], rows)?
             assert(found[0] == expected)
             assert(found[2] == expected)
-            if inner_words(needle) is .Some(words) {
-                if literal_among(idx, needle, words, rows)? is .Some(among) {
+            if fts_phrase_between_ascii_separators(needle) is .Some(phrase) {
+                if literal_among(idx, needle, phrase, rows)? is .Found(among) {
                     assert(among == expected)
                     through_words += 1
                 }
             }
         }
         assert(through_words > 30)
-        // A word in every row narrows nothing, so the scan takes over
-        assert(literal_among(idx, "in every row", " every ", rows)? is .None)
+        assert(literal_among(idx, "in every row", " every ", rows)? is .ScanInstead)
         assert(idx.literals(["in every row"], rows)?[0].len() == rows)
     }
 }
