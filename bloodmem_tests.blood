@@ -945,3 +945,46 @@ test "tighten shrinks small compaction overflows losslessly without mutating pro
     let curly = "Say \u{201c}a; b\u{201d}; ok."
     assert(tighten(curly, curly.len() - 6) == .Some("Say \"a; b\";ok"))
 }
+
+test "merge compaction jobs attach bounded ground-truth context alongside the two halves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-ctx-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let cfg = load_config(d)?
+
+        // 512 long memories so neither size-32 nor size-512 halves join without a model.
+        let entries: Vec<PendingEntry> = []
+        let pad = std.text.repeat("detail ", 25)
+        for i in 0..512 {
+            entries.push(PendingEntry { date: "2026-01-01", text: "item $i $pad" })
+        }
+        let _ = log_append(d, entries.view_of())?
+        for k in 0..256 {
+            assert(tree_put(d, k * 2, k * 2 + 2, "pair $k $pad")?)
+        }
+        assert(tree_put(d, 0, 16, "first sixteen $pad")?)
+        assert(tree_put(d, 16, 32, "second sixteen $pad")?)
+        assert(tree_put(d, 0, 256, "first 256 $pad")?)
+        assert(tree_put(d, 256, 512, "second 256 $pad")?)
+
+        // Leaf/raw block (<= 16): uses <input> only, no <context> or <merge>.
+        let t16 = format_task(Block { lo: 0, hi: 16 }, false, ["item 0", "item 1"], [], [], cfg)
+        assert(t16.contains("<input>") && !t16.contains("<context>") && !t16.contains("<merge>"))
+
+        // Merge block <= 256 (size 32): attaches all 32 raw LOG.txt notes as <context> + both halves in <merge>.
+        let c32 = context_lines(d, "bmem", Block { lo: 0, hi: 32 })?
+        assert(c32.len() == 32)
+        let t32 = format_task(Block { lo: 0, hi: 32 }, true, ["first sixteen $pad", "second sixteen $pad"], c32, [], cfg)
+        assert(t32.contains("<context>\n#0 2026-01-01 item 0") && t32.contains("#31 2026-01-01 item 31"))
+        assert(t32.contains("<merge>\n- #0-15: first sixteen") && t32.contains("- #16-31: second sixteen"))
+
+        // Merge block > 256 (size 512): caps context at 256 entries from TREE/2 (step = 512 / 256 = 2).
+        let c512 = context_lines(d, "bmem", Block { lo: 0, hi: 512 })?
+        assert(c512.len() == 256)
+        let t512 = format_task(Block { lo: 0, hi: 512 }, true, ["first 256 $pad", "second 256 $pad"], c512, [], cfg)
+        assert(t512.contains("<context>\n#0-1: pair 0") && t512.contains("#510-511: pair 255"))
+        assert(t512.contains("<merge>\n- #0-255: first 256") && t512.contains("- #256-511: second 256"))
+    }
+}

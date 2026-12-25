@@ -2282,6 +2282,8 @@ def compact_forget_race():
     for _ in range(32):
         lab.note(on=False)
     lab.run("compact")
+    m32 = [u for _, u, _ in lab.server.seen if "<merge>" in u and "#0-15:" in u and "#16-31:" in u]
+    check(m32 and "<context>" in m32[0] and "#0 " in m32[0] and "#31 " in m32[0], "size-32 merge did not include raw context + halves")
     lab.run("forget", "0-31", on=False)
     lab.server.mode, asked = "gate", len(lab.server.seen)
     lab.note()
