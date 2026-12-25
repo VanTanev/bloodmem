@@ -105,6 +105,8 @@ A continuation fails, with the command that starts again, when a new memory or a
 Each part of a `wake` is checked against the lines and page breaks that part 1 had, through a digest in `.search/`, and a part that no longer lines up fails with the command that starts again.
 Without that digest, for example in a read-only store, the part is printed with a warning on stderr.
 Two sessions that run the same wake at the same time share one digest, so the later part 1 wins.
+When the query names a number, such as a build or a ticket, and no memory holds it, the header says so and the first page shows 3 related rows.
+The other rows follow on the next page, and `--limit` still sets any size.
 When the best hybrid match is below the score floor, it is labelled as a weak suggestion.
 `recall` treats its argument as a regex when it has regex syntax (`\ ^ $ * + [ ] { } |` or `(?`), or when it has no word of two letters, such as a date or an id.
 A query with an `http://` or `https://` URL always runs in search mode unless `--regex` is passed.

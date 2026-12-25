@@ -506,6 +506,15 @@ test "a near-tied later neighbor moves up, and an unrelated hit between the two 
     }
 }
 
+test "a query is unmatched only when no memory holds any number that it names" {
+    assert(unmatched_numbers(["135923", "arktype"], [[], [4]]) == ["135923"])
+    assert(unmatched_numbers(["135923", "todd-12"], [[], [4]]) == [])
+    assert(unmatched_numbers(["135923", "todd-12"], [[], []]) == ["135923", "todd-12"])
+    // Words without a digit and dates say nothing about a missing record.
+    assert(unmatched_numbers(["post-helm", "2026-12-01"], [[], []]) == [])
+    assert(unmatched_numbers([], []) == [])
+}
+
 test "a keyword match without a vector is credited, and no other memory is" {
     let scores: Map<u64, f64> = Map.new()
     scores.insert(3, 0.25)
@@ -590,6 +599,7 @@ priv fn listing_fixture(mode: RecallMode, n: u64, limit: Option<u64>) -> Listing
         full_dense: true,
         is_weak: false,
         literal_count: 30,
+        unmatched: [],
         digest: digest,
     }
 }
@@ -616,6 +626,7 @@ test "only a complete hybrid search below the floor is weak" {
             searched_count: 9,
             full_dense: full_dense,
             best_score: .Some(best),
+            unmatched: [],
         }
         assert(res.is_weak() == want)
     }

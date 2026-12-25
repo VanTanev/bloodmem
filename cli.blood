@@ -167,7 +167,7 @@ pub fn command_table() -> Vec<CommandSpec> {
                 switch_option("--search", "rank memories by the words, best first"),
                 switch_option("--regex", "list every match of exactly one pattern, oldest first, newest page first"),
                 value_option("--since", "YYYY-MM-DD", "only memories dated that day or later"),
-                value_option("--limit", "N", "at most N rows per page; a positive whole number; the default is $RECALL_HITS for --search"),
+                value_option("--limit", "N", "at most N rows per page; a positive whole number; the default is $RECALL_HITS for --search, but $RELATED_HITS on page 1 when no memory holds the number that the words name"),
                 value_option("--bytes", "N", "at most N bytes per page, headers included; a positive whole number"),
                 value_option("--page", "CURSOR", "the next page, with the CURSOR that the page before printed"),
                 switch_option("--full", "every row in one output; redirect a large one to a file"),

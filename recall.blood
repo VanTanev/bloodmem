@@ -151,6 +151,8 @@ pub struct Listing {
     pub engine: SearchEngine,
     pub full_dense: bool,
     pub is_weak: bool,
+    /// The numbers in the query that no memory holds.
+    pub unmatched: Vec<str>,
     pub literal_count: u64,
     /// Digest of the store, the arguments, and the ordered ids.
     pub digest: str,
@@ -253,6 +255,11 @@ priv fn Listing.frame(l: Listing, offset: u64, take: u64, hints: bool) -> Frame 
     let order = if l.req.mode == RecallMode.Regex { "oldest first" } else { "best first" }
     let head: Vec<str> = ["$count. ${l.engine_label()}, $order. Searched ${l.scope()}."]
     let foot: Vec<str> = []
+    if !l.unmatched.is_empty() {
+        let named = echo_input(std.text.join(l.unmatched, ", "))
+        let what = if is_sensitive_query(l.req.query) { "a number of the query" } else { named }
+        head.push("No memory holds $what as written. These rows are only related, so they do not answer for it.")
+    }
     if l.is_weak {
         foot.push("Weak match. The best score is below the hybrid floor. Verify the fact before using it.")
         foot.push("Run: ${exact_phrase_command(l.me, l.req.shown_query())}")
@@ -504,6 +511,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
     let engine = SearchEngine.Keyword
     let full_dense = false
     let is_weak = false
+    let unmatched: Vec<str> = []
     let literal_count: u64 = 0
     if req.mode == RecallMode.Regex {
         ids = regex_ids(d, scope, req.query, me)?
@@ -524,6 +532,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
         engine = res.engine
         full_dense = res.full_dense
         is_weak = res.is_weak()
+        unmatched = res.unmatched.clone()
         literal_count = res.literal_count
     }
     let last_record = if total > 0 { record_digest(d, total - 1)? } else { "" }
@@ -538,6 +547,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
         engine: engine,
         full_dense: full_dense,
         is_weak: is_weak,
+        unmatched: unmatched,
         literal_count: literal_count,
         digest: digest,
     }
@@ -558,7 +568,15 @@ pub fn recall_text(d: str, me: str, config: Config, req: RecallRequest) -> str n
     let agy = in_antigravity()
     let body_bytes = if agy { std.num.min(config.part_chars, AGY_FILE_CHARS) } else { config.part_chars }
     let max_rows = if agy { std.num.min(config.part_lines, AGY_FILE_LINES) } else { config.part_lines }
-    let default_limit = if req.mode == RecallMode.Regex { max_rows } else { RECALL_HITS }
+    // The rows of an unmatched number are leads and not evidence. The rest follow on the next page.
+    let is_related = !listing.unmatched.is_empty() && req.page is .None
+    let default_limit = if req.mode == RecallMode.Regex {
+        max_rows
+    } else if is_related {
+        RELATED_HITS
+    } else {
+        RECALL_HITS
+    }
     let output: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, body_bytes)) } else { .None }
     let budget = PageBudget {
         body_bytes: body_bytes,

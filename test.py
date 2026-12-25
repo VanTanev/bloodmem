@@ -1575,6 +1575,19 @@ m = re.search(r"Run: (.*)$", r.stderr.strip())
 check(r.returncode == 1 and "from 308 to 309 memories" in r.stderr and bool(m), "an append kept the cursor: " + r.stderr)
 check(bool(m) and run(*printed_args(m.group(1)), store=dc).returncode == 0, "the restart command failed")
 
+# A number that no memory holds: a short first page that says so, and the rest on the next page.
+full = row_ids(run("recall", "--search", "--full", "proxy build 135923", store=dc).stdout)
+pages = read_pages("recall", "--search", "proxy build 135923", store=dc)
+check([len(mem_rows(p)) for p in pages[:3]] == [3, 20, 20] and [i for p in pages for i in row_ids(p)] == full and len(full) > 100
+      and all("No memory holds 135923 as written." in p for p in pages), "unmatched number: " + pages[0])
+check(len(mem_rows(run("recall", "--search", "--limit", "9", "proxy build 135923", store=dc).stdout)) == 9, "--limit must win")
+for words in ("proxy post-helm", "proxy 2026-12-01"):
+    r = run("recall", "--search", words, store=dc)
+    check(len(mem_rows(r.stdout)) == 20 and "No memory holds" not in r.stdout, "%r counted as an unmatched number" % words)
+run("note", "the proxy of build 135923 failed", store=dc)
+r = run("recall", "--search", "proxy build 135923", store=dc)
+check(len(mem_rows(r.stdout)) == 20 and "No memory holds" not in r.stdout, "a matched number still counts as unmatched")
+
 # A row over the budget is cut, with its size and a command that prints it whole.
 dl = tempfile.mkdtemp(prefix="bloodmem-long-")
 long_row = "é" * 139

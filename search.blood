@@ -5,6 +5,8 @@ pub const QUERY_PROMPT: str = "Represent this sentence for searching relevant pa
 pub const EMBED_BATCH: u64 = 4
 pub const EMBED_BUDGET_NS: u64 = 2000000000
 pub const RECALL_HITS: u64 = 20
+/// The first page of a recall when no memory holds the number that the query names.
+pub const RELATED_HITS: u64 = 3
 
 priv const RARE_IDENT_HITS: u64 = 50
 priv const BM25_WEIGHT: f64 = 0.35
@@ -42,6 +44,8 @@ pub struct SearchResult {
     /// Whether every searched memory had a vector, so that the hybrid floor applied.
     pub full_dense: bool,
     pub best_score: Option<f64>,
+    /// The numbered identifiers of the query, when no memory holds any of them.
+    pub unmatched: Vec<str>,
 }
 
 /// Whether the only hit is one that the hybrid floor would drop, kept as a suggestion.
@@ -200,6 +204,35 @@ priv fn put_updates_first(mut ranked: Vec<ScoredHit>, count: u64) {
             at -= 1
         }
     }
+}
+
+/// Whether `ident` names one numbered thing, such as a build, a ticket, or a version.
+/// A date does not count, because a memory keeps its date outside the text.
+priv fn is_numbered(ident: str) -> bool {
+    if is_calendar_date(ident) {
+        return false
+    }
+    for i in 0..ident.len() {
+        if ident.byte(i) >= 48u8 && ident.byte(i) <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the numbered identifiers of a query when none of them has a hit, else nothing.
+priv fn unmatched_numbers(idents: [str], hits: [Vec<u64>]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..idents.len() {
+        if !is_numbered(idents[i]) {
+            continue
+        }
+        if !hits[i].is_empty() {
+            return []
+        }
+        out.push(idents[i].clone())
+    }
+    out
 }
 
 priv const VOCAB_CHUNK: u64 = 4096
@@ -495,6 +528,7 @@ priv fn run_search_on_index(
         searched_count: searched,
         full_dense: full_dense,
         best_score: best_score,
+        unmatched: unmatched_numbers(terms.idents.view_of(), ident_hits.view_of()),
     }
 }
 
