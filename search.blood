@@ -258,17 +258,14 @@ priv struct DenseCoverage {
 }
 
 priv fn credit_matches_without_vector(vector_ids: [u64], similarity: f64, mut scores: Map<u64, f64>) {
-    let embedded: Set<u64> = Set.new()
-    for id in vector_ids {
-        let _ = embedded.insert(id)
-    }
-    let without_vector: Vec<u64> = []
+    let without_vector: Set<u64> = Set.new()
     for id in scores.keys_view() {
-        if !embedded.contains(id) {
-            without_vector.push(id)
-        }
+        let _ = without_vector.insert(id)
     }
-    for id in without_vector {
+    for id in vector_ids {
+        let _ = without_vector.remove(id)
+    }
+    for id in without_vector.items() {
         add_score(mut scores, id, similarity)
     }
 }
