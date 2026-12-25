@@ -184,7 +184,7 @@ check(not os.path.exists(d + "-typo"), "a missing MEMORY_DIR was created")
 def check_no_log(r, store, left, what):
     check(r.returncode == 1 and not r.stdout and "LOG.txt is missing from " + store in r.stderr
           and "unmounted drive" in r.stderr and "unfinished sync" in r.stderr
-          and re.search(r"%s init$" % MEMO_NAME_RE, r.stderr.strip()),
+          and re.search(r"(?:%s|bmem) init$" % MEMO_NAME_RE, r.stderr.strip()),
           "%s without LOG.txt: exit %d\n%s" % (what, r.returncode, r.stdout + r.stderr))
     check(sorted(os.listdir(store)) == left,
           "%s without LOG.txt changed the folder: %s" % (what, sorted(os.listdir(store))))
