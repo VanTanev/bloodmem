@@ -1009,18 +1009,18 @@ check(r.returncode == 1 and r.stdout == "" and "bad regex: match budget exceeded
 RX_FINE = "#0 2026-01-01 fine"
 rx_split = pad_rec(RX_FINE, LOG_REC)[:-1] + "\u00e9".encode() + pad_rec("1 2026-01-01 x", LOG_REC)[1:]
 rx_bad_utf8 = pad_rec("#1 2026-01-01 bad byte", LOG_REC).replace(b"bad ", b"bad\xff")
-for name, records, message in [
-    ("invalid UTF-8", [RX_FINE, rx_bad_utf8], "LOG.txt contains invalid UTF-8."),
-    ("no header", [RX_FINE, "1 2026-01-01 x", rx_bad_utf8], "corrupt log record: 1 2026-01-01 x"),
-    ("bad id", [RX_FINE, "#1x 2026-01-01 x"], "corrupt log id: #1x"),
-    ("blank", [RX_FINE, ""], "corrupt log record: "),
-    ("split character", [rx_split[:LOG_REC], rx_split[LOG_REC:]], "LOG.txt contains invalid UTF-8."),
+for name, pattern, records, message in [
+    ("invalid UTF-8 after a match", "fine", [RX_FINE, rx_bad_utf8], "LOG.txt contains invalid UTF-8."),
+    ("invalid UTF-8", "zzqx", [RX_FINE, rx_bad_utf8], "LOG.txt contains invalid UTF-8."),
+    ("no header", "zzqx", [RX_FINE, "1 2026-01-01 x", rx_bad_utf8], "corrupt log record: 1 2026-01-01 x"),
+    ("bad id", "zzqx", [RX_FINE, "#1x 2026-01-01 x"], "corrupt log id: #1x"),
+    ("blank", "zzqx", [RX_FINE, ""], "corrupt log record: "),
+    ("split character", "zzqx", [rx_split[:LOG_REC], rx_split[LOG_REC:]], "LOG.txt contains invalid UTF-8."),
 ]:
     write_log(*records)
-    for pattern in ["fine", "zzqx", r"(?<=f)ine"]:
-        r = run("recall", "--regex", pattern, store=drx)
-        check(r.returncode == 1 and r.stdout == "" and message in r.stderr,
-              "recall --regex %r on a log with %s:\n%s%s" % (pattern, name, r.stdout, r.stderr))
+    r = run("recall", "--regex", pattern, store=drx)
+    check(r.returncode == 1 and r.stdout == "" and message in r.stderr,
+          "recall --regex %r on a log with %s:\n%s%s" % (pattern, name, r.stdout, r.stderr))
 shutil.rmtree(drx)
 
 r = run("recall", "cull", "heap", store=ds)

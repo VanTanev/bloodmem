@@ -714,19 +714,16 @@ priv fn log_read(d: str, lo: u64, hi: u64) -> std.bytes.Bytes needs { std.sys.En
     let fd = std.sys.Fs.open(p, std.sys.OpenHow.Read) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
     }
+    defer { std.sys.Fs.close_quiet(move fd) }
     let want = (hi - lo) * LOG_REC
     let buf = std.bytes.Bytes.with_capacity(want)
-    let read_res = try {
-        while buf.len() < want {
-            let got = std.sys.Fs.read_at(fd, lo * LOG_REC + buf.len(), want - buf.len(), mut buf)?
-            if got == 0 {
-                break
-            }
+    while buf.len() < want {
+        let got = std.sys.Fs.read_at(fd, lo * LOG_REC + buf.len(), want - buf.len(), mut buf) catch {
+            std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
         }
-    }
-    std.sys.Fs.close_quiet(move fd)
-    if read_res is .Err(e) {
-        fail io_app_error(e, p)
+        if got == 0 {
+            break
+        }
     }
     buf
 }
@@ -790,7 +787,9 @@ pub fn LogLines.len(lines: LogLines) -> u64 {
 }
 
 /// Line `i` as valid UTF-8 bytes.
-pub fn LogLines.line(lines: LogLines, i: u64) -> [u8] {
+pub fn LogLines.line(lines: LogLines, i: u64) -> [u8]
+    requires i < lines.len()
+{
     lines.bytes.view_range(lines.spans[i].lo, lines.spans[i].hi)
 }
 
