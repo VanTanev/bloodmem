@@ -182,7 +182,7 @@ pub fn pretty_path(p: str) -> str needs { std.sys.Env, std.sys.Fs } {
     norm
 }
 
-pub fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { .. } => return false
     }

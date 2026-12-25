@@ -4,7 +4,6 @@ priv const REQUESTS_MAX: u64 = 16
 priv const TRIES: u64 = 5
 priv const LOG_MAX: u64 = 262144
 priv const DEFAULT_URL: str = "https://api.deepseek.com"
-priv const HOUR_NS: i64 = 3600000000000
 priv const QUIET_OUTAGE_HOURS: i64 = 24
 
 pub struct Compactor {
@@ -99,7 +98,7 @@ priv fn worker_log_path(d: str) -> str {
 }
 
 /// Why a run stopped with work left. An `Outage` heals without a person.
-pub enum Trouble {
+priv enum Trouble {
     Outage(str),
     NeedsPerson(str),
 }
@@ -140,7 +139,7 @@ priv fn record_failure(d: str, trouble: Trouble) -> bool needs { std.sys.Clock, 
         }
     }
     let line = "${std.time.format_rfc3339(since)}\t$kind\t${one_line(reason)}"
-    (try std.sys.Fs.write(failed_path(d), std.bytes.of_str(line))).is_ok()
+    (try std.sys.write_text(failed_path(d), line)).is_ok()
 }
 
 priv fn clear_failure(d: str) -> bool needs { std.sys.Fs } {
@@ -161,14 +160,13 @@ pub struct WakeNotice {
 
 /// What the last part of `wake` says about compaction, when a person has something to do.
 pub fn wake_notice(d: str, me: str, compaction: Compaction, pending: u64) -> Option<WakeNotice> needs { std.sys.Clock, std.sys.Fs } {
-    let .On(_) = compaction else {
+    if pending == 0 || !compaction.is_on() {
         return .None
     }
     let .Some(f) = last_failure(d) else {
         return .None
     }
-    let age = std.sys.Clock.wall().ns - f.since.ns
-    if pending == 0 || (f.is_outage && age < QUIET_OUTAGE_HOURS * HOUR_NS) {
+    if f.is_outage && std.time.between(f.since, std.sys.Clock.wall()) < std.time.seconds(QUIET_OUTAGE_HOURS * 3600) {
         return .None
     }
     .Some(WakeNotice {
@@ -180,6 +178,9 @@ pub fn wake_notice(d: str, me: str, compaction: Compaction, pending: u64) -> Opt
 /// Starts a worker in its own session and returns without waiting for it.
 /// Answers `false` when it could not start; the next `note` or `wake` tries again.
 pub fn start_worker(d: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if is_worker_running(d) {
+        return true
+    }
     try {
         std.sys.Fs.make_dir_all(compact_dir(d))?
         let log = worker_log_path(d)
@@ -290,16 +291,41 @@ priv fn Job.task(j: Job, cfg: Config) -> str {
     out
 }
 
-priv fn json_str(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    std.json.push_str(mut b, s)
-    b.to_str() catch { std.Malformed { .. } => "\"\"" }
+@derive(std.Json)
+priv struct ChatThinking {
+    @std.Json(rename: "type")
+    mode: str,
+}
+
+@derive(std.Json)
+priv struct ChatMessage {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+priv struct ChatRequest {
+    model: str,
+    stream: bool,
+    thinking: ChatThinking,
+    @std.Json(omit_empty)
+    max_tokens: Option<u64>,
+    messages: Vec<ChatMessage>,
 }
 
 /// Thinking stays on: without it, about 1 line in 6 never fit the limit. It ignores a
 /// temperature, and it needs far more tokens than the line, so the request sets no `max_tokens`.
 priv fn Job.body(j: Job, cfg: Config) -> str {
-    "{\"model\":\"deepseek-flash\",\"stream\":false,\"thinking\":{\"type\":\"enabled\"},\"messages\":[{\"role\":\"system\",\"content\":${json_str(SYSTEM.trim())}},{\"role\":\"user\",\"content\":${json_str(j.task(cfg))}}]}"
+    std.json.encode(ChatRequest {
+        model: "deepseek-flash",
+        stream: false,
+        thinking: ChatThinking { mode: "enabled" },
+        max_tokens: .None,
+        messages: [
+            ChatMessage { role: "system", content: SYSTEM.trim() },
+            ChatMessage { role: "user", content: j.task(cfg) },
+        ],
+    })
 }
 
 priv fn curl_quote(s: str) -> str {
@@ -325,18 +351,13 @@ priv fn Compactor.curl_config(c: Compactor, body: str) -> str {
 
 /// Relative `PATH` entries are skipped: a `curl` in a project folder must not get the key.
 priv fn curl_program() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.path.host_flavor() == std.path.PathFlavor.Windows {
+    let prog = if std.path.host_flavor() == std.path.PathFlavor.Windows {
         let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
-        let program = "$root\\System32\\curl.exe"
-        return if is_executable_file(program) { .Some(program) } else { .None }
+        "$root\\System32\\curl.exe"
+    } else {
+        "curl"
     }
-    for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
-        let program = std.path.join(dir, "curl")
-        if dir.starts_with("/") && is_executable_file(program) {
-            return .Some(program)
-        }
-    }
-    .None
+    std.sys.which(prog, std.sys.WhichMode.BinaryOnly)
 }
 
 priv enum Answer {
@@ -373,17 +394,23 @@ priv fn read_answer(out: std.sys.Output) -> Answer {
     if !(out.status is .Code { code: 0 }) {
         return .Failed(.Outage("DeepSeek could not be reached (${echo_input(one_line(out.stderr))}). A sandbox without network access has the same effect."))
     }
-    let text = out.stdout
-    let at = text.len()
-    while at > 0 && text.byte(at - 1) != 10u8 {
-        at -= 1
+    let (body, code) = match try std.text.rsplit_once(out.stdout, "\n") {
+        .Ok(p) => (p.before.trim(), p.after.trim()),
+        .Err(_) => ("", out.stdout.trim()),
     }
-    match text[at..text.len()] {
-        "200" => read_reply(text[0..at].trim()),
+    match code {
+        "200" => read_reply(body),
         "401" => .Failed(.NeedsPerson("DeepSeek does not accept BLOODMEM_DEEPSEEK_API_KEY (HTTP 401). Set a valid key.")),
         "402" => .Failed(.NeedsPerson("The DeepSeek account has no credit left (HTTP 402). Add credit at platform.deepseek.com.")),
-        "429" | "500" | "502" | "503" | "504" => .Failed(.Outage("DeepSeek is busy (HTTP ${text[at..text.len()]}).")),
-        _ => .Failed(.NeedsPerson("DeepSeek refused the request (HTTP ${text[at..text.len()]}). Check for a new version of bmem.")),
+        "429" | "500" | "502" | "503" | "504" => .Failed(.Outage("DeepSeek is busy (HTTP $code).")),
+        _ => .Failed(.NeedsPerson("DeepSeek refused the request (HTTP $code). Check for a new version of bmem.")),
+    }
+}
+
+priv fn finish_answer(move child: std.sys.IoChild) -> Answer needs { std.sys.Process } {
+    match try std.sys.IoChild.close(move child) {
+        .Ok(out) => read_answer(out),
+        .Err(_) => .Failed(.Outage("curl was stopped.")),
     }
 }
 
@@ -410,9 +437,11 @@ priv fn Job.fallback(j: Job, cfg: Config) -> str {
         }
     }
     if cfg.entry_chars > mark.len() && best.len() > cfg.entry_chars {
-        let keep = best.floor_char_boundary(cfg.entry_chars - mark.len())
-        while keep > 0 && best.byte(keep) != 32u8 {
-            keep = best.floor_char_boundary(keep - 1)
+        let end = best.floor_char_boundary(cfg.entry_chars - mark.len())
+        let keep = if best.byte(end) == 32u8 {
+            end
+        } else {
+            best[0..end].rfind(" ") catch { NotFound { .. } => 0 }
         }
         if keep > 0 {
             if (try check_memory_text("${best[0..keep]}$mark", cfg)) is .Ok(line) {
@@ -436,24 +465,33 @@ priv fn ask_all(c: Compactor, curl: str, cfg: Config, mut jobs: Vec<Job>) -> Opt
                         children.push(move child)
                         asked.push(i)
                     }
-                    .Err(_) => trouble = .Some(.Outage("curl could not be started.")),
+                    .Err(_) => {
+                        if !(trouble is .Some(.NeedsPerson(_))) {
+                            trouble = .Some(.Outage("curl could not be started."))
+                        }
+                        break
+                    }
                 }
             }
         }
         let k: u64 = 0
+        let remaining: u64 = 0
         for child in move children {
-            let answer: Answer = match try std.sys.IoChild.close(move child) {
-                .Ok(out) => read_answer(out),
-                .Err(_) => .Failed(.Outage("curl was stopped.")),
-            }
-            match move answer {
+            match finish_answer(move child) {
                 .Line(raw) => jobs[asked[k]].take_line(raw, cfg),
                 .Unusable => {}
-                .Failed(why) => trouble = .Some(move why),
+                .Failed(why) => {
+                    if !(trouble is .Some(.NeedsPerson(_))) {
+                        trouble = .Some(move why)
+                    }
+                }
+            }
+            if jobs[asked[k]].line is .None {
+                remaining += 1
             }
             k += 1
         }
-        if trouble is .Some(_) || asked.is_empty() {
+        if trouble is .Some(_) || remaining == 0 {
             break
         }
     }
@@ -588,14 +626,18 @@ pub fn check_key(c: Compactor, me: str) needs { std.sys.Env, std.sys.Fs, std.sys
     let .Some(curl) = curl_program() else {
         fail AppError { message: "bmem needs curl to reach DeepSeek, and found none. Install curl, then run: $me compact" }
     }
-    let body = "{\"model\":\"deepseek-flash\",\"stream\":false,\"thinking\":{\"type\":\"disabled\"},\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Say ok.\"}]}"
-    let child = c.send(curl, body) catch {
-        std.sys.IoError { .. } => fail AppError { message: "curl could not be started. To try again, run: $me compact" }
+    let body = std.json.encode(ChatRequest {
+        model: "deepseek-flash",
+        stream: false,
+        thinking: ChatThinking { mode: "disabled" },
+        max_tokens: .Some(1),
+        messages: [ChatMessage { role: "user", content: "Say ok." }],
+    })
+    let answer: Answer = match try c.send(curl, body) {
+        .Ok(child) => finish_answer(move child),
+        .Err(_) => .Failed(.Outage("curl could not be started.")),
     }
-    let out = std.sys.IoChild.close(move child) catch {
-        std.sys.IoError { .. } => fail AppError { message: "curl was stopped. To try again, run: $me compact" }
-    }
-    match read_answer(out) {
+    match answer {
         .Failed(.Outage(why)) => fail AppError { message: "$why To try again, run: $me compact" },
         .Failed(.NeedsPerson(why)) => fail AppError { message: "$why Then run: $me compact" },
         _ => {}

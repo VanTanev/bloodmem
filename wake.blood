@@ -147,14 +147,11 @@ priv fn recheck_concurrent_nap(d: str, me: str, cfg: Config, total: u64, blk: Bl
 
 /// The cover while DeepSeek is behind: a missing summary opens into its halves, newest first,
 /// for at most `extra_rows` rows more. Older gaps become one row, so `wake` never waits for DeepSeek.
-priv fn open_cover(d: str, me: str, blocks: [Block], extra_rows: u64, mut shown: Set<u64>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+priv fn open_cover(d: str, me: str, move stack: Vec<Block>, extra_rows: u64, mut shown: Set<u64>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let rows: Vec<str> = []
-    let stack: Vec<Block> = blocks.to_vec()
     let extra = extra_rows
     let gap: Option<Block> = .None
-    while !stack.is_empty() {
-        let b = stack[stack.len() - 1]
-        stack.truncate(stack.len() - 1)
+    while stack.try_pop() is .Some(b) {
         let size = b.hi - b.lo
         let row = if size == 1 {
             let _ = shown.insert(b.lo)
@@ -203,21 +200,21 @@ priv fn build_body(
     let shown: Set<u64> = Set.new()
     let blocks = cover(total, budget)
     if compaction.is_on() {
-        cover_rows = open_cover(d, me, blocks.view_of(), budget, mut shown)?
-        blocks = []
-    }
-    for blk in blocks {
-        if blk.hi - blk.lo == 1 {
-            cover_rows.push(log_get(d, blk.lo)?.shown())
-            let _ = shown.insert(blk.lo)
-            continue
+        cover_rows = open_cover(d, me, move blocks, budget, mut shown)?
+    } else {
+        for blk in blocks {
+            if blk.hi - blk.lo == 1 {
+                cover_rows.push(log_get(d, blk.lo)?.shown())
+                let _ = shown.insert(blk.lo)
+                continue
+            }
+            let id = "${blk.lo}-${blk.hi - 1}"
+            let summary = match tree_get(d, me, blk.lo, blk.hi)? {
+                .Present(text) => text,
+                .Missing | .Blank => recheck_concurrent_nap(d, me, cfg, total, blk, again)?,
+            }
+            cover_rows.push("#$id ${redact(summary)}")
         }
-        let id = "${blk.lo}-${blk.hi - 1}"
-        let summary = match tree_get(d, me, blk.lo, blk.hi)? {
-            .Present(text) => text,
-            .Missing | .Blank => recheck_concurrent_nap(d, me, cfg, total, blk, again)?,
-        }
-        cover_rows.push("#$id ${redact(summary)}")
     }
     let search_rows: Vec<str> = []
     let search_error: Option<str> = .None
@@ -304,6 +301,7 @@ pub fn wake_text(
     }
     let is_sens = req.sensitive || sensitive
     let again = wake_command(me, task, is_sens, req.bytes)
+    let compaction = Compaction.from_env()
     if total == 0 {
         if k > 1 {
             fail AppError { message: "No part $k: the memory has 1 part. Run: $again" }
@@ -315,9 +313,12 @@ pub fn wake_text(
                 fail too_small(me, task, is_sens, cap, text.len() + 1, config)
             }
         }
-        return WakeOutput { text: text, warning: .None, handoff: .None }
+        let warn: Option<str> = match compaction {
+            .Misconfigured(why) => .Some(why),
+            _ => .None,
+        }
+        return WakeOutput { text: text, warning: warn, handoff: .None }
     }
-    let compaction = Compaction.from_env()
     let body = build_body(d, me, config, compaction, total, task, is_sens, k, again)?
     let cover_longest: u64 = 0
     let cover_bytes: u64 = 0
@@ -337,12 +338,13 @@ pub fn wake_text(
     let pending = pending_count(d, total)?
     let notice = wake_notice(d, me, compaction, pending)
     let short_nap = if notice is .Some(n) {
-        "\n${n.short}"
-    } else if compaction.is_on() {
+        n.short.clone()
+    } else if compaction.is_on() || pending == 0 {
         ""
     } else {
-        "\n${plural(pending, "compression")} pending. Run: $me nap"
+        "${plural(pending, "compression")} pending. Run: $me nap"
     }
+    let short_extra = if short_nap.is_empty() { 0 } else { short_nap.len() + 2 }
     let agy = in_antigravity()
     let output_cap: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, config.part_chars)) } else { .None }
     let cover_frame = WakeFrame {
@@ -358,7 +360,7 @@ pub fn wake_text(
     let cover_row_cap = config.part_chars
     let cover_needed: u64 = 0
     if output_cap is .Some(cap) {
-        let around = cover_frame.widest(if pending > 0 { short_nap.len() + 1 } else { 0 })
+        let around = cover_frame.widest(short_extra)
         cover_needed = around + cover_longest
         if cap >= cover_needed {
             cover_row_cap = cap - around
@@ -385,7 +387,7 @@ pub fn wake_text(
     let search_cap_chars = if use_files { AGY_FILE_CHARS } else { cover_cap_chars }
     let search_cap_lines = if use_files { AGY_FILE_LINES } else { cover_cap_lines }
     if output_cap is .Some(cap) {
-        let around = frame.widest(if pending > 0 { short_nap.len() + 1 } else { 0 })
+        let around = frame.widest(short_extra)
         needed = std.num.max(cover_needed, around + longest)
         if !use_files && cap >= around + search_longest {
             search_cap_chars = cap - around
@@ -440,7 +442,7 @@ pub fn wake_text(
     }
     frame.parts = parts.len()
     frame.plan = digest.clone()
-    let warning: Option<str> = .None
+    let warnings: Vec<str> = []
     if k > 1 {
         if req.plan is .Some(want) {
             let cover_ok = want[0..8] == cover_digest[0..8]
@@ -464,7 +466,7 @@ pub fn wake_text(
     let text = "${frame.head(k, first, last)}\n${std.text.join(parts[k - 1], "\n")}\n${frame.foot(k, first, last)}"
     if k == parts.len() {
         if compaction.is_on() && pending > 0 && !start_worker(d) {
-            warning = .Some("Background compaction could not start. ${plural(pending, "summary")} due. Run: $me compact")
+            warnings.push("Background compaction could not start. ${plural(pending, "summary")} due. Run: $me compact")
         }
         let after: Option<str> = if notice is .Some(n) {
             .Some(n.full.clone())
@@ -475,15 +477,16 @@ pub fn wake_text(
         }
         if after is .Some(tail) {
             let has_room = if output_cap is .Some(cap) { use_files || text.len() + tail.len() + 3 <= cap } else { true }
-            text.push(if has_room { "\n\n$tail" } else { "\n$short_nap" })
+            text.push(if has_room { "\n\n$tail" } else { "\n\n$short_nap" })
         }
         if compaction is .Misconfigured(why) {
-            warning = .Some(why)
+            warnings.push(why)
         }
     }
     if body.search_error is .Some(message) {
-        warning = .Some("Search for your task failed: $message\nThe memory cover was delivered without it. To search again, run: ${topic_search_command(me, task ?? "<topic words>", .None, .None, is_sens)}")
+        warnings.push("Search for your task failed: $message\nThe memory cover was delivered without it. To search again, run: ${topic_search_command(me, task ?? "<topic words>", .None, .None, is_sens)}")
     }
+    let warning: Option<str> = if warnings.is_empty() { .None } else { .Some(std.text.join(warnings, "\n")) }
     if use_files || (agy && text.len() > AGY_STDOUT_CHARS) {
         let path = write_handoff("bloodmem-wake-", "$text\n") catch {
             AppError { message } => {
