@@ -412,6 +412,30 @@ priv fn checked_rowid(raw_id: i64, upper_excl: u64) -> u64 fails { SqliteError }
     id
 }
 
+priv fn fts_quote(word: str) -> str {
+    let esc = word.replace("\"", "\"\"")
+    "\"$esc\""
+}
+
+pub fn SearchIndex.has_keyword(idx: SearchIndex, word: str, total: u64) -> bool needs { SqliteNative } fails { SqliteError } {
+    if word.is_empty() || total == 0 {
+        return false
+    }
+    let st = idx.db.prepare("SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<? LIMIT 1")?
+    defer { SqliteStmt.finalize(move st) }
+    st.bind_str(1, fts_quote(word))?
+    st.bind_i64(2, total.to_i64())?
+    let rc = st.step()
+    if rc == SQLITE_ROW {
+        let _ = checked_rowid(st.col_i64(0), total)?
+        return true
+    }
+    if rc != SQLITE_DONE {
+        fail db_errmsg(idx.db.raw, rc)
+    }
+    false
+}
+
 pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], total: u64) -> Vec<ScoredHit> needs { SqliteNative } fails { SqliteError } {
     let out: Vec<ScoredHit> = []
     if words.len() == 0 || total == 0 {
@@ -419,8 +443,7 @@ pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], total: u64) -> Vec<S
     }
     let quoted: Vec<str> = Vec.with_capacity(words.len())
     for w in words {
-        let esc = w.replace("\"", "\"\"")
-        quoted.push("\"$esc\"")
+        quoted.push(fts_quote(w))
     }
     let expr = std.text.join(quoted, " OR ")
     let st = idx.db.prepare("SELECT rowid, bm25(fts) FROM fts WHERE fts MATCH ? AND rowid<? ORDER BY rank LIMIT 200")?
