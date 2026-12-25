@@ -391,3 +391,61 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
         }
     }
 }
+
+priv fn write_raw_log(d: str, lines: [str]) needs { std.sys.Fs } fails { AppError, std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    for line in lines {
+        raw.push_bytes(pad_record(line, LOG_REC)?.view_of())
+    }
+    std.sys.Fs.write(log_path(d), std.bytes.Bytes.into_vec(move raw))?
+}
+
+test "log_lines prints every record as the decoder does and fails on the same corrupt ones" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-lines-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        let good: [str; 12] = [
+            "#0 2026-12-24 plain text"
+            "#1 2026-12-24 two  spaces inside"
+            "#2 2026-12-24 край"
+            "#3 2026-12-24 no-break space\u{a0}"
+            "#4 2026-12-24 mixed tail\u{3000} \u{1f}"
+            "#0005 2026-12-24 leading zeros"
+            "#6 2026-12-24"
+            "#8  empty date"
+            "#9 x y"
+            "#1234567890123456789 2026-12-24 19 digits"
+            "#12345678901234567890 2026-12-24 20 digits"
+            "#12 2026-12-24 emoji \u{1f600}"
+        ]
+        write_raw_log(d, good)?
+        let total = log_len(d)?
+        let lines = log_lines(d, 0, total)?
+        assert(lines.len() == total)
+        let recs = log_slice(d, 0, total)?
+        for i in 0..total {
+            let rec = recs[i]
+            assert(std.text.from_utf8_slice(lines.line(i))? == "#${rec.id} ${rec.date} ${rec.text}")
+        }
+
+        let bad: [str; 6] = ["", "#7", "7 2026-12-24 no hash", "#x 2026-12-24 bad id", "# 2026-12-24 no id", "#99999999999999999999 2026-12-24 overflow"]
+        for line in bad {
+            write_raw_log(d, ["#0 2026-12-24 fine", line.clone()])?
+            let by_line = try {
+                let _ = log_lines(d, 0, 2)?
+                "accepted"
+            } catch {
+                AppError { message } => message
+            }
+            let by_rec = try {
+                let _ = log_slice(d, 0, 2)?
+                "accepted"
+            } catch {
+                AppError { message } => message
+            }
+            assert(by_rec.starts_with("corrupt log "))
+            assert(by_line == by_rec)
+        }
+    }
+}

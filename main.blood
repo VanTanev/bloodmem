@@ -626,14 +626,11 @@ priv fn compile_recall_regex(pattern: str) -> CompiledRecallRegex fails { AppErr
     CompiledRecallRegex.Pcre { matcher: pcre }
 }
 
-priv fn recall_regex_matches(pat: CompiledRecallRegex, line: str) -> bool fails { AppError } {
+priv fn recall_regex_matches(pat: CompiledRecallRegex, line: [u8], mut scratch: regex.Scratch) -> bool fails { AppError } {
     match pat {
-        .Linear { matcher } => regex.is_match(matcher, line),
-        .Pcre { matcher } => {
-            let b = std.bytes.of_str(line)
-            matcher.try_is_match(b.view_of()) catch {
-                regex.MatchLimitExceeded { .. } => fail AppError { message: "bad regex: match budget exceeded" }
-            }
+        .Linear { matcher } => matcher.is_match_bytes_at_scratch(line, 0, mut scratch),
+        .Pcre { matcher } => matcher.try_is_match(line) catch {
+            regex.MatchLimitExceeded { .. } => fail AppError { message: "bad regex: match budget exceeded" }
         }
     }
 }
@@ -697,12 +694,17 @@ priv fn cmd_recall(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Cl
     let head_idx: u64 = 0
     let size: u64 = 0
     let offset: u64 = 0
+    let scratch = regex.Scratch.new()
     while offset < total {
         let hi = std.num.min(total, offset + 4096)
-        for rec in log_slice(d, offset, hi)? {
-            let line = "#${rec.id} ${rec.date} ${rec.text}"
-            if !recall_regex_matches(pat, line)? {
+        let lines = log_lines(d, offset, hi)?
+        for i in 0..lines.len() {
+            let raw = lines.line(i)
+            if !recall_regex_matches(pat, raw, mut scratch)? {
                 continue
+            }
+            let line = std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => fail AppError { message: "LOG.txt contains invalid UTF-8." }
             }
             hits += 1
             size += line.len() + 1

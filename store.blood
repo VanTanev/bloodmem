@@ -705,9 +705,10 @@ pub fn decode_log_records(raw: [u8]) -> Vec<MemoryRecord> fails { AppError } {
     out
 }
 
-pub fn log_slice(d: str, lo: u64, hi: u64) -> Vec<MemoryRecord> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+/// Raw bytes of records `[lo, hi)`, fewer when the log ends earlier.
+priv fn log_read(d: str, lo: u64, hi: u64) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     if hi <= lo {
-        return []
+        return std.bytes.Bytes.new()
     }
     let p = log_path(d)
     let fd = std.sys.Fs.open(p, std.sys.OpenHow.Read) catch {
@@ -715,26 +716,102 @@ pub fn log_slice(d: str, lo: u64, hi: u64) -> Vec<MemoryRecord> needs { std.sys.
     }
     let want = (hi - lo) * LOG_REC
     let buf = std.bytes.Bytes.with_capacity(want)
-    let offset = lo * LOG_REC
     let read_res = try {
-        let remaining = want
-        let pos = offset
-        while remaining > 0 {
-            let chunk = std.bytes.Bytes.with_capacity(remaining)
-            let got = std.sys.Fs.read_at(fd, pos, remaining, mut chunk)?
+        while buf.len() < want {
+            let got = std.sys.Fs.read_at(fd, lo * LOG_REC + buf.len(), want - buf.len(), mut buf)?
             if got == 0 {
                 break
             }
-            buf.push_bytes(chunk.view_of())
-            pos += got
-            remaining -= got
         }
     }
     std.sys.Fs.close_quiet(move fd)
     if read_res is .Err(e) {
         fail io_app_error(e, p)
     }
-    decode_log_records(buf.view_of())?
+    buf
+}
+
+pub fn log_slice(d: str, lo: u64, hi: u64) -> Vec<MemoryRecord> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let raw = log_read(d, lo, hi)?
+    decode_log_records(raw.view_of())?
+}
+
+/// Length of the line in `rec` when its bytes already read `#<id> <date> <text>` exactly as the
+/// decoded record would print, or `None` when only the decoder can tell: a corrupt record, an id
+/// with leading zeros, no text, or trailing whitespace other than the space padding.
+priv fn raw_line_len(rec: [u8]) -> Option<u64> {
+    if !std.bytes.is_valid_utf8(rec) {
+        return .None
+    }
+    let end = rec.len()
+    while end > 0 && (rec[end - 1] == ' ' || rec[end - 1] == '\n') {
+        end -= 1
+    }
+    // At most 19 digits, so the id cannot overflow u64.
+    let sp: u64 = 1
+    while sp < end && sp <= 19 && rec[sp] >= '0' && rec[sp] <= '9' {
+        sp += 1
+    }
+    if sp == 1 || sp >= end || rec[0] != '#' || rec[sp] != ' ' || (rec[1] == '0' && sp > 2) {
+        return .None
+    }
+    let date_end = sp + 1
+    while date_end < end && rec[date_end] != ' ' {
+        date_end += 1
+    }
+    if date_end == end {
+        return .None
+    }
+    let last = end - 1
+    while (rec[last] & 0xC0) == 0x80 {
+        last -= 1
+    }
+    let dec = std.bytes.decode_utf8_at(rec, last) catch {
+        std.Malformed { .. } => return .None
+    }
+    if is_py_space(dec.c, dec.c) { .None } else { .Some(end) }
+}
+
+@derive(Copy)
+priv struct LineSpan {
+    lo: u64,
+    hi: u64,
+}
+
+/// Consecutive log records as the lines `#<id> <date> <text>` that `recall` prints, without padding.
+pub struct LogLines {
+    /// The records as read, then the lines that had to be rebuilt.
+    priv bytes: std.bytes.Bytes,
+    priv spans: Vec<LineSpan>,
+}
+
+pub fn LogLines.len(lines: LogLines) -> u64 {
+    lines.spans.len()
+}
+
+/// Line `i` as valid UTF-8 bytes.
+pub fn LogLines.line(lines: LogLines, i: u64) -> [u8] {
+    lines.bytes.view_range(lines.spans[i].lo, lines.spans[i].hi)
+}
+
+/// Reads records `[lo, hi)` as lines. Fails like [[log_slice]] when any of them is corrupt.
+pub fn log_lines(d: str, lo: u64, hi: u64) -> LogLines needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let bytes = log_read(d, lo, hi)?
+    let n = bytes.len() / LOG_REC
+    let spans: Vec<LineSpan> = Vec.with_capacity(n)
+    for i in 0..n {
+        let start = i * LOG_REC
+        if raw_line_len(bytes.view_range(start, start + LOG_REC)) is .Some(len) {
+            spans.push(LineSpan { lo: start, hi: start + len })
+            continue
+        }
+        let from = bytes.len()
+        for rec in decode_log_records(bytes.view_range(start, start + LOG_REC))? {
+            bytes.push_str("#${rec.id} ${rec.date} ${rec.text}")
+        }
+        spans.push(LineSpan { lo: from, hi: bytes.len() })
+    }
+    LogLines { bytes: move bytes, spans: move spans }
 }
 
 pub fn log_get(d: str, idx: u64) -> MemoryRecord needs { std.sys.Env, std.sys.Fs } fails { AppError } {

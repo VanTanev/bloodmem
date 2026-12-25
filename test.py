@@ -944,6 +944,85 @@ check(r.returncode == 0 and r.stdout.startswith("#5 "),
       "invalid regex of plain words must search:\n" + r.stdout + r.stderr)
 r = run("recall", "--regex", "-O2 [benchmark", store=ds)
 check(r.returncode == 1 and "bad regex" in r.stderr, "--regex must not guess")
+
+# recall --regex matches the line it prints, whatever the record's bytes look like
+drx = tempfile.mkdtemp(prefix="bloodmem-regex-")
+os.makedirs(os.path.join(drx, "TREE"))
+
+
+def write_log(*records):
+    with open(os.path.join(drx, "LOG.txt"), "wb") as f:
+        for rec in records:
+            f.write(rec if isinstance(rec, bytes) else pad_rec(rec, LOG_REC))
+
+
+REGEX_LINES = [
+    "#0 2026-01-01 Kelvin cache on foo_bar",
+    "#1 2026-01-02 two  spaces inside",
+    "#2 2026-01-03 \u041d\u0410\u0421\u0422\u0420\u041e\u0419\u041a\u0410 \u043a\u0440\u0430\u0439",
+    "#3 2026-01-04 no-break tail",
+    "#4 2026-01-05 mixed tail",
+    "#5 2026-01-06 leading zeros",
+    "#6 2026-01-07 ",
+    "#7 2026-01-08 \u00c9cole at 300 \u212a",
+    "#8 2026-01-09 the the end",
+    "#9 2026-01-10 " + "a" * 250 + "!",
+]
+regex_stored = list(REGEX_LINES)
+regex_stored[3] += "\u00a0"
+regex_stored[4] += "\u3000 \x1f"
+regex_stored[5] = "#0005 2026-01-06 leading zeros"
+write_log(*regex_stored)
+for pattern, ids in [
+    ("foo_bar$", [0]),
+    (r"^#0 .*bar\Z", [0]),
+    ("KELVIN", [0]),
+    ("k$", [7]),
+    ("two  spaces", [1]),
+    ("two spaces", []),
+    ("\u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u041a\u0420\u0410\u0419$", [2]),
+    ("tail$", [3, 4]),
+    ("[\u00a0\u3000]", []),
+    (r"\s$", [6]),
+    ("^#5 ", [5]),
+    ("#000", []),
+    ("\u00e9cole", [7]),
+    (r"2026-01-0[1-3]", [0, 1, 2]),
+    (r"^.{264,}$", [9]),
+    ("", list(range(10))),
+    (r"(?<=foo)_bar", [0]),
+    (r"(?!.*tail)no-break", []),
+    (r"\b(\w+) \1\b", [8]),
+    (r"(?<= )$", [6]),
+]:
+    r = run("recall", "--regex", pattern, store=drx)
+    want = "".join(REGEX_LINES[i] + "\n" for i in ids)
+    want += "%d match%s.\n" % (len(ids), "" if len(ids) == 1 else "es") if ids else "No match.\n"
+    check(r.returncode == 0 and r.stdout == want and r.stderr == "",
+          "recall --regex %r:\n%s%s" % (pattern, r.stdout, r.stderr))
+r = run("recall", "--regex", r"(a+)+\1$", store=drx)
+check(r.returncode == 1 and r.stdout == "" and "bad regex: match budget exceeded" in r.stderr,
+      "a regex over its match budget must fail:\n" + r.stdout + r.stderr)
+
+# A corrupt record fails recall, also when it could not match, and the first one is named.
+# Both halves of a character split across two records are valid only when read together.
+RX_FINE = "#0 2026-01-01 fine"
+rx_split = pad_rec(RX_FINE, LOG_REC)[:-1] + "\u00e9".encode() + pad_rec("1 2026-01-01 x", LOG_REC)[1:]
+rx_bad_utf8 = pad_rec("#1 2026-01-01 bad byte", LOG_REC).replace(b"bad ", b"bad\xff")
+for name, records, message in [
+    ("invalid UTF-8", [RX_FINE, rx_bad_utf8], "LOG.txt contains invalid UTF-8."),
+    ("no header", [RX_FINE, "1 2026-01-01 x", rx_bad_utf8], "corrupt log record: 1 2026-01-01 x"),
+    ("bad id", [RX_FINE, "#1x 2026-01-01 x"], "corrupt log id: #1x"),
+    ("blank", [RX_FINE, ""], "corrupt log record: "),
+    ("split character", [rx_split[:LOG_REC], rx_split[LOG_REC:]], "LOG.txt contains invalid UTF-8."),
+]:
+    write_log(*records)
+    for pattern in ["fine", "zzqx", r"(?<=f)ine"]:
+        r = run("recall", "--regex", pattern, store=drx)
+        check(r.returncode == 1 and r.stdout == "" and message in r.stderr,
+              "recall --regex %r on a log with %s:\n%s%s" % (pattern, name, r.stdout, r.stderr))
+shutil.rmtree(drx)
+
 r = run("recall", "cull", "heap", store=ds)
 check(r.stdout.startswith("#0 "), "recall words unquoted:\n" + r.stdout)
 r = run("recall", "--search", "zzzqqq", store=ds)
