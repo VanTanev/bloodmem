@@ -590,112 +590,117 @@ pub fn BertEncoder.from_dir(model_dir: str) -> BertEncoder needs { std.sys.Fs } 
 
 // -------------------------------------------------- tensor math kernels
 
-priv fn dyn_quantize_u8(x: [f32], mut out_q: Vec<u8>) -> (f32, i32) {
-    out_q.clear()
-    let x_min: f32 = 0.0
-    let x_max: f32 = 0.0
-    for v in x {
-        if v < x_min {
-            x_min = v
-        }
-        if v > x_max {
-            x_max = v
-        }
+// Every kernel gives the same bits as a plain scalar loop, on every target: float sums keep the scalar
+// order, and Blood fuses a multiply-add only where the code calls `fma`.
+// Stored vectors stay valid only while that holds, so a change of bits needs a new model tag.
+
+/// `1.5 * 2^23`: added to a float in `0..=255`, it leaves the nearest integer (ties to even) in the low bits.
+priv const ROUND_EVEN: f32 = 12582912.0
+
+/// Even polynomial for `erf(x) / x` on `|x| <= 4` in `x^2 / 8 - 1`, highest power first.
+priv const ERF_POLY: [f64; 25] = [
+    1.470596054227332e-07, -4.877086856145344e-07, 6.435055673730993e-07, -1.7848993024438428e-06, 7.17946533355761e-06,
+    -1.9631487154950747e-05, 4.751330675829427e-05, -0.00011653664526997821, 0.00027577056977207826, -0.0006137606235525727,
+    0.0012925067184882686, -0.002577846611250372, 0.0048535834651676395, -0.008606338067955617, 0.01434959246109288,
+    -0.022473544656357074, 0.03306063349320292, -0.04576511340256077, 0.05988690492345173, -0.07472786553616904,
+    0.09020899411407204, -0.10771044253534588, 0.13167511689468112, -0.17657623330130645, 0.35353099564340495,
+]
+
+/// Dynamic `u8` quantization. The codes are `i16` so that `matmul_q8` can multiply them without widening.
+/// `x.len()` is a multiple of 8.
+priv fn dyn_quantize(x: [f32], mut codes: Vec<i16>) -> (f32, i32) {
+    let lo = std.simd.f32x8.splat(0.0)
+    let hi = std.simd.f32x8.splat(0.0)
+    for c in 0..(x.len() / 8) {
+        let v = std.simd.f32x8.load_slice(x, c * 8)
+        lo = std.simd.f32x8.min(v, lo)
+        hi = std.simd.f32x8.max(v, hi)
     }
-    let scale = (x_max - x_min) / 255.0
+    let x_min = std.simd.f32x8.reduce_min(lo)
+    let scale = (std.simd.f32x8.reduce_max(hi) - x_min) / 255.0
     if scale == 0.0 {
         scale = 1.0
     }
     let inv_scale = 1.0 / scale
-    let zp_f = std.f32.round_ties_even(std.f32.clamp(-x_min * inv_scale, 0.0, 255.0))
-    let zp = zp_f.to_i32()
-    for v in x {
-        let q = std.f32.round_ties_even(std.f32.clamp(v * inv_scale + zp_f, 0.0, 255.0))
-        out_q.push(q.to_u8())
+    let zp = std.f32.round_ties_even(std.f32.clamp(-x_min * inv_scale, 0.0, 255.0))
+    let out = codes.items.slice_mut(0, x.len())
+    for i in 0..x.len() {
+        let t = x[i] * inv_scale + zp
+        // A NaN takes the `else` branch and becomes code 0.
+        let above = if t > 0.0 { t } else { 0.0 }
+        let code = if above < 255.0 { above } else { 255.0 }
+        out[i] = (code + ROUND_EVEN).to_bits().to_i16()
     }
-    (scale, zp)
+    (scale, zp.to_i32())
 }
 
-priv fn matmul_q8(
-    xq: [u8],
-    x_scale: f32,
-    x_zp: i32,
-    seq_len: u64,
-    lin: LinearQ8,
-    mut out: Vec<f32>,
-) {
+/// `0.5 * v * (1.0 + std.f32.erf(v * BERT_INV_SQRT2))` without a branch, so that loops over it vectorize.
+/// The sweep in `bloodmem_tests.blood` compares every `f32`.
+@inline(always)
+priv fn gelu(v: f32) -> f32 {
+    let x = v * BERT_INV_SQRT2
+    let mag = std.f32.abs(x)
+    let a = (if mag < 4.0 { mag } else { 4.0 }).to_f64()
+    let z = a * a * 0.125 - 1.0
+    let p = ERF_POLY[0]
+    for i in 1..25 {
+        p = std.f64.fma(p, z, ERF_POLY[i])
+    }
+    let e = (p * a).to_f32()
+    0.5 * v * (1.0 + (if x < 0.0 { -e } else { e }))
+}
+
+/// `std.f32.exp(x)` for `x <= 0` without a branch, so that loops over it vectorize.
+/// The sweep in `bloodmem_tests.blood` compares every such `f32`.
+@inline(always) @overflow(wrap)
+priv fn exp_nonpos(x: f32) -> f32 {
+    let k = -std.f32.floor(0.5 - x * 1.442_695_02)
+    let r = (x - k * 0.693_145_751_953_125) - k * 0.000_001_428_606_765_330_187
+    let r2 = r * r
+    let p = r2 * (r2 * (r2 * (r * 0.000_198_412_7 + 0.001_388_888_9) + (r * 0.008_333_333_3 + 0.041_666_668)) + (r * 0.166_666_67 + 0.5)) + (1.0 + r)
+    // `2^k`: the low bits of the sum are the biased exponent, and the shift drops the rest.
+    let y = p * std.f32.from_bits((k + (ROUND_EVEN + 127.0)).to_bits() << 23u32)
+    if x <= -87.336_545 { 0.0 } else { y }
+}
+
+/// `MatMulInteger` plus scale and bias. `lin.in_dim` is a multiple of 16.
+priv fn matmul_q8(xq: [i16], x_scale: f32, x_zp: i32, seq_len: u64, lin: LinearQ8, mut out_v: Vec<f32>) {
     let k_dim = lin.in_dim
     let n_dim = lin.out_dim
     let wt = lin.weights_t.view_of()
-    let csum = lin.col_sum.view_of()
-    let w_scale = lin.scale.view_of()
-    let bias = lin.bias.view_of()
-    out.clear()
-    for _ in 0..(seq_len * n_dim) {
-        out.push(0.0)
-    }
-    // Process 4 tokens per weight row so weights stay warm in L1/L2 cache.
-    let t: u64 = 0
-    while t + 4 <= seq_len {
-        let x0 = t * k_dim
-        let x1 = (t + 1) * k_dim
-        let x2 = (t + 2) * k_dim
-        let x3 = (t + 3) * k_dim
-        let o0 = t * n_dim
-        let o1 = (t + 1) * n_dim
-        let o2 = (t + 2) * n_dim
-        let o3 = (t + 3) * n_dim
+    let out = out_v.items.slice_mut(0, seq_len * n_dim)
+    // One weight row feeds 4 tokens. A last group of 1 to 3 tokens repeats its final token.
+    for g in 0..((seq_len + 3) / 4) {
+        let t0 = g * 4
+        let t1 = std.num.min(t0 + 1, seq_len - 1)
+        let t2 = std.num.min(t0 + 2, seq_len - 1)
+        let t3 = std.num.min(t0 + 3, seq_len - 1)
+        let r0 = xq[t0 * k_dim..(t0 + 1) * k_dim]
+        let r1 = xq[t1 * k_dim..(t1 + 1) * k_dim]
+        let r2 = xq[t2 * k_dim..(t2 + 1) * k_dim]
+        let r3 = xq[t3 * k_dim..(t3 + 1) * k_dim]
         for j in 0..n_dim {
-            let w_off = j * k_dim
+            let wr = wt[j * k_dim..(j + 1) * k_dim]
             let a0 = std.simd.i32x8.splat(0)
             let a1 = std.simd.i32x8.splat(0)
             let a2 = std.simd.i32x8.splat(0)
             let a3 = std.simd.i32x8.splat(0)
-            let k: u64 = 0
-            while k + 16 <= k_dim {
-                let wv = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(wt, w_off + k))
-                let xv0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x0 + k))
-                let xv1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x1 + k))
-                let xv2 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x2 + k))
-                let xv3 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x3 + k))
-                a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(xv0, wv))
-                a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(xv1, wv))
-                a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(xv2, wv))
-                a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(xv3, wv))
-                k += 16
+            for c in 0..(k_dim / 16) {
+                let k = c * 16
+                let w = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(wr, k))
+                a0 = std.simd.i32x8.wrapping_add(a0, std.simd.i16x16.madd(std.simd.i16x16.load_slice(r0, k), w))
+                a1 = std.simd.i32x8.wrapping_add(a1, std.simd.i16x16.madd(std.simd.i16x16.load_slice(r1, k), w))
+                a2 = std.simd.i32x8.wrapping_add(a2, std.simd.i16x16.madd(std.simd.i16x16.load_slice(r2, k), w))
+                a3 = std.simd.i32x8.wrapping_add(a3, std.simd.i16x16.madd(std.simd.i16x16.load_slice(r3, k), w))
             }
-            let zp_c = x_zp * csum[j]
-            let sc = x_scale * w_scale[j]
-            let bj = bias[j]
-            out[o0 + j] = (std.simd.i32x8.reduce_add(a0) - zp_c).to_f32() * sc + bj
-            out[o1 + j] = (std.simd.i32x8.reduce_add(a1) - zp_c).to_f32() * sc + bj
-            out[o2 + j] = (std.simd.i32x8.reduce_add(a2) - zp_c).to_f32() * sc + bj
-            out[o3 + j] = (std.simd.i32x8.reduce_add(a3) - zp_c).to_f32() * sc + bj
+            let zp_c = x_zp * lin.col_sum[j]
+            let sc = x_scale * lin.scale[j]
+            let bj = lin.bias[j]
+            out[t0 * n_dim + j] = (std.simd.i32x8.reduce_add(a0) - zp_c).to_f32() * sc + bj
+            out[t1 * n_dim + j] = (std.simd.i32x8.reduce_add(a1) - zp_c).to_f32() * sc + bj
+            out[t2 * n_dim + j] = (std.simd.i32x8.reduce_add(a2) - zp_c).to_f32() * sc + bj
+            out[t3 * n_dim + j] = (std.simd.i32x8.reduce_add(a3) - zp_c).to_f32() * sc + bj
         }
-        t += 4
-    }
-    while t < seq_len {
-        let x_off = t * k_dim
-        let o_off = t * n_dim
-        for j in 0..n_dim {
-            let w_off = j * k_dim
-            let acc0 = std.simd.i32x8.splat(0)
-            let acc1 = std.simd.i32x8.splat(0)
-            let k: u64 = 0
-            while k + 32 <= k_dim {
-                let xv0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x_off + k))
-                let wv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(wt, w_off + k))
-                acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(xv0, wv0))
-                let xv1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xq, x_off + k + 16))
-                let wv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(wt, w_off + k + 16))
-                acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(xv1, wv1))
-                k += 32
-            }
-            let sum_vec = std.simd.i32x8.wrapping_add(acc0, acc1)
-            let total = std.simd.i32x8.reduce_add(sum_vec) - x_zp * csum[j]
-            out[o_off + j] = total.to_f32() * (x_scale * w_scale[j]) + bias[j]
-        }
-        t += 1
     }
 }
 
@@ -722,56 +727,73 @@ priv fn layer_norm_inplace(mut x: Vec<f32>, seq_len: u64, ln: LayerNormParams) {
     }
 }
 
-priv fn multi_head_attention(
-    q: [f32],
-    k: [f32],
-    v: [f32],
-    seq_len: u64,
-    mut scores: Vec<f32>,
-    mut out: Vec<f32>,
-) {
-    out.clear()
-    for _ in 0..(seq_len * BERT_HIDDEN) {
-        out.push(0.0)
-    }
-    scores.clear()
-    for _ in 0..seq_len {
-        scores.push(0.0)
-    }
+/// Scaled dot-product attention. `keys` holds one head's keys transposed, so that one step scores 32 keys
+/// while each dot product still adds its terms in order.
+priv fn multi_head_attention(q: [f32], k: [f32], v: [f32], seq_len: u64, mut out_v: Vec<f32>) {
+    let blocks = (seq_len + 31) / 32
+    let stride = blocks * 32
+    let keys_v = zeros_f32(stride * BERT_HEAD_DIM)
+    let scores_v = zeros_f32(stride)
+    let keys = keys_v.items.slice_mut(0, stride * BERT_HEAD_DIM)
+    let scores = scores_v.items.slice_mut(0, stride)
     for h in 0..BERT_HEADS {
         let h_off = h * BERT_HEAD_DIM
+        for j in 0..seq_len {
+            for d in 0..BERT_HEAD_DIM {
+                keys[d * stride + j] = k[j * BERT_HIDDEN + h_off + d]
+            }
+        }
         for i in 0..seq_len {
-            let q_off = i * BERT_HIDDEN + h_off
+            let i_off = i * BERT_HIDDEN + h_off
+            for c in 0..blocks {
+                let dot: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
+                for d in 0..BERT_HEAD_DIM {
+                    let qd = std.simd.f32x8.splat(q[i_off + d])
+                    for l in 0..4 {
+                        dot[l] = dot[l] + qd * std.simd.f32x8.load_slice(keys, d * stride + c * 32 + l * 8)
+                    }
+                }
+                for l in 0..4 {
+                    std.simd.f32x8.store_slice(dot[l] * std.simd.f32x8.splat(BERT_ATTN_SCALE), mut scores, c * 32 + l * 8)
+                }
+            }
             let max_s: f32 = -1.0e30
             for j in 0..seq_len {
-                let k_off = j * BERT_HIDDEN + h_off
-                let dot: f32 = 0.0
-                for d in 0..BERT_HEAD_DIM {
-                    dot += q[q_off + d] * k[k_off + d]
+                if scores[j] > max_s {
+                    max_s = scores[j]
                 }
-                let s = dot * BERT_ATTN_SCALE
-                scores[j] = s
-                if s > max_s {
-                    max_s = s
-                }
+            }
+            // The padding lanes hold no key: their results are never read.
+            for j in 0..stride {
+                scores[j] = exp_nonpos(scores[j] - max_s)
             }
             let exp_sum: f32 = 0.0
             for j in 0..seq_len {
-                let e = std.f32.exp(scores[j] - max_s)
-                scores[j] = e
-                exp_sum += e
+                exp_sum += scores[j]
             }
             let inv_sum = 1.0 / exp_sum
-            let o_off = i * BERT_HIDDEN + h_off
+            let row = out_v.items.slice_mut(i_off, i_off + BERT_HEAD_DIM)
+            for d in 0..BERT_HEAD_DIM {
+                row[d] = 0.0
+            }
             for j in 0..seq_len {
                 let p = scores[j] * inv_sum
                 let v_off = j * BERT_HIDDEN + h_off
+                let vr = v[v_off..v_off + BERT_HEAD_DIM]
                 for d in 0..BERT_HEAD_DIM {
-                    out[o_off + d] = out[o_off + d] + p * v[v_off + d]
+                    row[d] = row[d] + p * vr[d]
                 }
             }
         }
     }
+}
+
+priv fn zeros_f32(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(0.0)
+    }
+    v
 }
 
 /// Encodes one text into a normalized 384-dim `int8` embedding (`value * 127`).
@@ -791,18 +813,20 @@ pub fn BertEncoder.embed_one(enc: BertEncoder, text: str) -> Vec<i8> {
     }
     layer_norm_inplace(mut x, seq_len, enc.emb_ln)
 
-    let xq: Vec<u8> = Vec.with_capacity(seq_len * BERT_INTERMEDIATE)
-    let q_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
-    let k_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
-    let v_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
-    let attn_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
-    let proj_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_HIDDEN)
-    let ff_buf: Vec<f32> = Vec.with_capacity(seq_len * BERT_INTERMEDIATE)
-    let scores_buf: Vec<f32> = Vec.with_capacity(seq_len)
+    let xq: Vec<i16> = Vec.with_capacity(seq_len * BERT_INTERMEDIATE)
+    for _ in 0..(seq_len * BERT_INTERMEDIATE) {
+        xq.push(0i16)
+    }
+    let q_buf = zeros_f32(seq_len * BERT_HIDDEN)
+    let k_buf = zeros_f32(seq_len * BERT_HIDDEN)
+    let v_buf = zeros_f32(seq_len * BERT_HIDDEN)
+    let attn_buf = zeros_f32(seq_len * BERT_HIDDEN)
+    let proj_buf = zeros_f32(seq_len * BERT_HIDDEN)
+    let ff_buf = zeros_f32(seq_len * BERT_INTERMEDIATE)
 
     for l in 0..BERT_LAYERS {
         let layer = enc.layers[l]
-        let (s0, z0) = dyn_quantize_u8(x.view_of(), mut xq)
+        let (s0, z0) = dyn_quantize(x.view_of(), mut xq)
         matmul_q8(xq.view_of(), s0, z0, seq_len, layer.q_proj, mut q_buf)
         matmul_q8(xq.view_of(), s0, z0, seq_len, layer.k_proj, mut k_buf)
         matmul_q8(xq.view_of(), s0, z0, seq_len, layer.v_proj, mut v_buf)
@@ -811,22 +835,21 @@ pub fn BertEncoder.embed_one(enc: BertEncoder, text: str) -> Vec<i8> {
             k_buf.view_of(),
             v_buf.view_of(),
             seq_len,
-            mut scores_buf,
             mut attn_buf,
         )
-        let (s1, z1) = dyn_quantize_u8(attn_buf.view_of(), mut xq)
+        let (s1, z1) = dyn_quantize(attn_buf.view_of(), mut xq)
         matmul_q8(xq.view_of(), s1, z1, seq_len, layer.o_proj, mut proj_buf)
         for idx in 0..(seq_len * BERT_HIDDEN) {
             x[idx] = x[idx] + proj_buf[idx]
         }
         layer_norm_inplace(mut x, seq_len, layer.attn_ln)
 
-        let (s2, z2) = dyn_quantize_u8(x.view_of(), mut xq)
+        let (s2, z2) = dyn_quantize(x.view_of(), mut xq)
         matmul_q8(xq.view_of(), s2, z2, seq_len, layer.fc1, mut ff_buf)
         for v in mut ff_buf {
-            v = 0.5 * v * (1.0 + std.f32.erf(v * BERT_INV_SQRT2))
+            v = gelu(v)
         }
-        let (s3, z3) = dyn_quantize_u8(ff_buf.view_of(), mut xq)
+        let (s3, z3) = dyn_quantize(ff_buf.view_of(), mut xq)
         matmul_q8(xq.view_of(), s3, z3, seq_len, layer.fc2, mut proj_buf)
         for idx in 0..(seq_len * BERT_HIDDEN) {
             x[idx] = x[idx] + proj_buf[idx]
@@ -844,7 +867,7 @@ pub fn BertEncoder.embed_one(enc: BertEncoder, text: str) -> Vec<i8> {
         }
         pooled.push(sum * inv_s)
     }
-    let (sp, zp) = dyn_quantize_u8(pooled.view_of(), mut xq)
+    let (sp, zp) = dyn_quantize(pooled.view_of(), mut xq)
     matmul_q8(xq.view_of(), sp, zp, 1, enc.dense_proj, mut proj_buf)
 
     // L2 normalize the 384-d Matryoshka vector and quantize to int8

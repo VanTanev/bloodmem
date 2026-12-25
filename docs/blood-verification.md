@@ -26,13 +26,16 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Pure-Blood WordPiece tokenization (`wordpiece.blood` + `wordpiece_unicode.blood`) preserves `added_tokens`, applies Unicode 16.0.0 NFD accent stripping (including algorithmic Hangul Jamo decomposition), strips `Cc` and `Cf` controls, splits on Unicode `P*` punctuation, and truncates at 126 content tokens.
    It tracks HuggingFace `tokenizers` closely on multilingual text, with minor differences on rare characters whose Unicode category differs across Unicode versions.
    Pure-Blood 6-layer 384-dim BERT embeddings (`bert.blood`, model tag `mdbr-leaf-ir-blood-v1:<size>`) use exact `i32` `MatMulInteger` accumulation via `std.simd.i16x16.madd`, matching Python `onnxruntime` within `>= 0.99` cosine similarity on x86-64 AVX2 (where ORT's own `vpmaddubsw` saturation shifts embeddings by ~0.005 cosine between optimization levels).
+   Stored vectors outlive the binary that wrote them, so every kernel in `bert.blood` must keep the bits of its plain scalar form, on every target.
+   Keep float sums in scalar order and use `fma` only where the code names it.
+   A change that moves any bit needs a new model tag, which rebuilds all vectors.
 6. **Zero leaked SQLite handles.**
    Every `SqliteDb`, `SqliteStmt`, and `SearchIndex` handle is `linear` and consumed via `defer` or explicit close on every normal and error exit path.
 
 ## Verification layers
 
 - **Contracts (`requires` and `ensures`)** guard dyadic cover bounds and record padding alignment.
-- **Native Blood tests (`bloodmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `dyn_quantize_u8`, `layer_norm_inplace`, `matmul_q8` SIMD vs scalar reference, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
+- **Native Blood tests (`bloodmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `layer_norm_inplace`, bit equality of `dyn_quantize`, `matmul_q8` and `multi_head_attention` with their scalar forms, `gelu` and `exp_nonpos` against `std` on a million `f32` patterns, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
 - **Black-box CLI suite (`python3 test.py --bin target/bmem`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, `~/.bloodmem` and `~/.optmem` fallback precedence, symlinked `PATH` tool path (skipping directories and non-executable files), stdout write failure exit status, multibyte stdin truncation, Unicode/spaces paths, and real-model hybrid search when `BLOODMEM_MODELS` or `OPTMEM_MODELS` is set.
 - **Generator checks** (`python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`) verify both generated Blood files match their pinned upstream definitions (`gen_unicode_bert.py` pins Unicode `16.0.0`, requiring Python 3.14+).
 
@@ -46,6 +49,13 @@ blood build --release -o target/bmem
 python3 test.py --bin target/bmem
 python3 tools/gen_credentials.py --check
 python3 tools/gen_unicode_bert.py --check
+```
+
+After a change to `gelu` or `exp_nonpos`, compare all 2^32 `f32` patterns (two shards, about 2 minutes each on one core):
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 BLOODMEM_SWEEP=0/2 blood test --release --timeout 1800 -k 'std bits for every f32'
+BLOOD_NO_VERDICT_CACHE=1 BLOODMEM_SWEEP=1/2 blood test --release --timeout 1800 -k 'std bits for every f32'
 ```
 
 Report any target platform or optional check not directly executed (for example macOS, native Windows, Linux arm64, or `BLOODMEM_MODELS` when weights are absent in CI) as a verification gap.

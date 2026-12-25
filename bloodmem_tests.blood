@@ -162,7 +162,7 @@ test "wordpiece handles added tokens, NFD accents, Hangul Jamo, symbols, and tru
     assert(bert_ids.len() == 128 && bert_ids[0] == 101u32 && bert_ids[127] == 102u32)
 }
 
-test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm match scalar math" {
+test "bert ONNX parser rejects u64.MAX length varint and layernorm and int8 dot match scalar math" {
     // Crafted ModelProto: field 7 (graph), wire type 2 (len-delimited), varint = u64.MAX
     let bad_proto: [u8; 11] = [
         0x3Au8,
@@ -170,14 +170,6 @@ test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm ma
     ]
     let res = try { parse_onnx_initializers(bad_proto)? }
     assert(res.is_err())
-
-    // DynamicQuantizeLinear exact known values on [-1.0, 0.0, 1.55] -> scale = 2.55/255 = 0.01, zp = 100
-    let q_in: Vec<f32> = [-1.0, 0.0, 1.55]
-    let q_out: Vec<u8> = []
-    let (sc, zp) = dyn_quantize_u8(q_in.view_of(), mut q_out)
-    assert(std.f32.abs(sc - 0.01) < 1.0e-5)
-    assert(zp == 100)
-    assert(q_out.len() == 3 && q_out[0] == 0u8 && q_out[1] == 100u8 && q_out[2] == 255u8)
 
     // LayerNorm with non-trivial affine weight=2.0 and bias=0.5: mean ~ 0.5, variance ~ 4.0
     let x: Vec<f32> = Vec.with_capacity(BERT_HIDDEN)
@@ -207,56 +199,6 @@ test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm ma
     assert(x[0] < -2.95 && x[0] > -2.98)
     assert(x[BERT_HIDDEN - 1] > 3.95 && x[BERT_HIDDEN - 1] < 3.98)
 
-    // SIMD matmul_q8 vs exact scalar reference across 5 tokens (covers 4-token tile AND 1-token tail)
-    let seq_len: u64 = 5
-    let k_dim: u64 = 32
-    let n_dim: u64 = 6
-    let xq: Vec<u8> = Vec.with_capacity(seq_len * k_dim)
-    for i in 0..(seq_len * k_dim) {
-        xq.push(((i * 37 + 13) % 251).to_u8())
-    }
-    let wt: Vec<i8> = Vec.with_capacity(n_dim * k_dim)
-    let csum: Vec<i32> = Vec.with_capacity(n_dim)
-    let w_scale: Vec<f32> = Vec.with_capacity(n_dim)
-    let bias: Vec<f32> = Vec.with_capacity(n_dim)
-    for j in 0..n_dim {
-        let cs: i32 = 0
-        for k in 0..k_dim {
-            let v: i32 = (((j * 19 + k * 29 + 7) % 201).to_i32()) - 100
-            let vi8 = v.to_i8()
-            wt.push(vi8)
-            cs += vi8.to_i32()
-        }
-        csum.push(cs)
-        w_scale.push(0.02 + j.to_f32() * 0.005)
-        bias.push(-0.5 + j.to_f32() * 0.25)
-    }
-    let x_scale: f32 = 0.015
-    let x_zp: i32 = 117
-    let lin = LinearQ8 {
-        in_dim: k_dim,
-        out_dim: n_dim,
-        weights_t: wt,
-        col_sum: csum,
-        scale: w_scale,
-        bias: bias,
-    }
-    let simd_out: Vec<f32> = []
-    matmul_q8(xq.view_of(), x_scale, x_zp, seq_len, lin, mut simd_out)
-    assert(simd_out.len() == seq_len * n_dim)
-    for t in 0..seq_len {
-        for j in 0..n_dim {
-            let acc: i32 = 0
-            for k in 0..k_dim {
-                let xv = xq[t * k_dim + k].to_i32() - x_zp
-                let wv = lin.weights_t[j * k_dim + k].to_i32()
-                acc += xv * wv
-            }
-            let expected = acc.to_f32() * (x_scale * lin.scale[j]) + lin.bias[j]
-            assert(std.f32.abs(simd_out[t * n_dim + j] - expected) < 1.0e-4)
-        }
-    }
-
     // SIMD int8 dense dot product vs exact scalar reference (67 dims covers SIMD + scalar tail)
     let dmat: Vec<i8> = Vec.with_capacity(67)
     let dqv: Vec<i8> = Vec.with_capacity(67)
@@ -269,6 +211,216 @@ test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm ma
         expected_dot += a.to_i32() * c.to_i32()
     }
     assert(dot_i8_simd(dmat.view_of(), 0, dqv.view_of(), 67) == expected_dot)
+}
+
+// Plain scalar forms of the encoder kernels. They define the bits that stored vectors depend on.
+
+priv fn scalar_quantize(x: [f32]) -> (f32, i32, Vec<i16>) {
+    let x_min: f32 = 0.0
+    let x_max: f32 = 0.0
+    for v in x {
+        if v < x_min {
+            x_min = v
+        }
+        if v > x_max {
+            x_max = v
+        }
+    }
+    let scale = (x_max - x_min) / 255.0
+    if scale == 0.0 {
+        scale = 1.0
+    }
+    let inv_scale = 1.0 / scale
+    let zp = std.f32.round_ties_even(std.f32.clamp(-x_min * inv_scale, 0.0, 255.0))
+    let codes: Vec<i16> = []
+    for v in x {
+        codes.push(std.f32.round_ties_even(std.f32.clamp(v * inv_scale + zp, 0.0, 255.0)).to_u8().to_i16())
+    }
+    (scale, zp.to_i32(), codes)
+}
+
+priv fn scalar_attention(q: [f32], k: [f32], v: [f32], seq_len: u64) -> Vec<f32> {
+    let out = zeros_f32(seq_len * BERT_HIDDEN)
+    for h in 0..BERT_HEADS {
+        for i in 0..seq_len {
+            let i_off = i * BERT_HIDDEN + h * BERT_HEAD_DIM
+            let scores: Vec<f32> = []
+            let max_s: f32 = -1.0e30
+            for j in 0..seq_len {
+                let k_off = j * BERT_HIDDEN + h * BERT_HEAD_DIM
+                let dot: f32 = 0.0
+                for d in 0..BERT_HEAD_DIM {
+                    dot += q[i_off + d] * k[k_off + d]
+                }
+                scores.push(dot * BERT_ATTN_SCALE)
+                if scores[j] > max_s {
+                    max_s = scores[j]
+                }
+            }
+            let exp_sum: f32 = 0.0
+            for j in 0..seq_len {
+                scores[j] = std.f32.exp(scores[j] - max_s)
+                exp_sum += scores[j]
+            }
+            let inv_sum = 1.0 / exp_sum
+            for j in 0..seq_len {
+                let p = scores[j] * inv_sum
+                for d in 0..BERT_HEAD_DIM {
+                    out[i_off + d] = out[i_off + d] + p * v[j * BERT_HIDDEN + h * BERT_HEAD_DIM + d]
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn assert_same_bits(got: [f32], want: [f32]) {
+    assert(got.len() == want.len())
+    for i in 0..want.len() {
+        assert(got[i].to_bits() == want[i].to_bits())
+    }
+}
+
+/// `n` values in `-amp..=amp` from a fixed sequence.
+priv fn wave(n: u64, seed: u64, amp: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push((((i * 7919 + seed * 104729) % 20011).to_f32() / 10005.0 - 1.0) * amp)
+    }
+    out
+}
+
+test "bert dyn_quantize gives the scalar codes, scale and zero point" {
+    let steps: Vec<f32> = []
+    let ties: Vec<f32> = [0.0, 255.0]
+    for i in 0..254 {
+        steps.push(-1.0 + i.to_f32() * 0.01)
+        ties.push(i.to_f32() + 0.5)
+    }
+    steps.push(0.0)
+    steps.push(1.55)
+    let cases: Vec<Vec<f32>> = [
+        steps, ties, zeros_f32(8), wave(384, 1, 3.0), wave(1536, 2, 1.0e-30), wave(384, 3, 1.0e30),
+        [2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5], [-0.1, -0.1, -0.1, -0.1, -0.1, -0.1, -0.1, -0.1],
+        [-0.0, 0.0, 1.0e-45, -1.0e-45, 0.0, 0.0, 0.0, 0.0], [-9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0e-20],
+    ]
+    for x in cases {
+        let (scale, zp, want) = scalar_quantize(x.view_of())
+        let codes: Vec<i16> = []
+        for _ in 0..x.len() {
+            codes.push(-1i16)
+        }
+        let (got_scale, got_zp) = dyn_quantize(x.view_of(), mut codes)
+        assert(got_scale.to_bits() == scale.to_bits() && got_zp == zp)
+        assert(codes == want)
+    }
+
+    // A damaged model can put a NaN or an infinity here: codes must stay in range, or `matmul_q8` traps.
+    let bad: Vec<f32> = [std.f32.from_bits(0x7fff_ffffu32), std.f32.from_bits(std.f32.INF), 1.0, -1.0, 0.0, 0.0, 0.0, 0.0]
+    let codes: Vec<i16> = [-1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16, -1i16]
+    let _ = dyn_quantize(bad.view_of(), mut codes)
+    for c in codes {
+        assert(c >= 0i16 && c <= 255i16)
+    }
+}
+
+test "bert matmul_q8 gives the scalar bits for every token tail and at the int8 extremes" {
+    let k_dim: u64 = 1536
+    let n_dim: u64 = 5
+    let lin = LinearQ8 { in_dim: k_dim, out_dim: n_dim, weights_t: [], col_sum: [], scale: [], bias: [] }
+    for j in 0..n_dim {
+        let sum: i32 = 0
+        for k in 0..k_dim {
+            // Rows 0 and 1 are all -128 and all 127.
+            let w: i32 = if j == 0 { -128 } else if j == 1 { 127 } else { ((j * 19 + k * 29 + 7) % 256).to_i32() - 128 }
+            lin.weights_t.push(w.to_i8())
+            sum += w
+        }
+        lin.col_sum.push(sum)
+        lin.scale.push(0.02 + j.to_f32() * 0.005)
+        lin.bias.push(-0.5 + j.to_f32() * 0.25)
+    }
+    let zp: i32 = 117
+    for seq_len in 1..=9 {
+        let xq: Vec<i16> = []
+        for i in 0..(seq_len * k_dim) {
+            // The first token is all 255.
+            xq.push(if i < k_dim { 255i16 } else { ((i * 37 + 13) % 256).to_i16() })
+        }
+        let want: Vec<f32> = []
+        for t in 0..seq_len {
+            for j in 0..n_dim {
+                let acc: i32 = 0
+                for k in 0..k_dim {
+                    acc += (xq[t * k_dim + k].to_i32() - zp) * lin.weights_t[j * k_dim + k].to_i32()
+                }
+                want.push(acc.to_f32() * (0.015 * lin.scale[j]) + lin.bias[j])
+            }
+        }
+        let got = zeros_f32(seq_len * n_dim)
+        matmul_q8(xq.view_of(), 0.015, zp, seq_len, lin, mut got)
+        assert_same_bits(got.view_of(), want.view_of())
+    }
+}
+
+/// Compares attention with the scalar form on inputs in `-amp..=amp`.
+priv fn assert_attention(seq_len: u64, amp: f32) {
+    let n = seq_len * BERT_HIDDEN
+    let q = wave(n, 1, amp)
+    let k = wave(n, 2, amp)
+    let v = wave(n, 3, 2.0)
+    // Stale values from an earlier layer must not leak into the result.
+    let got = wave(n, 4, 9.0)
+    multi_head_attention(q.view_of(), k.view_of(), v.view_of(), seq_len, mut got)
+    assert_same_bits(got.view_of(), scalar_attention(q.view_of(), k.view_of(), v.view_of(), seq_len).view_of())
+}
+
+test "bert attention gives the scalar bits for every length class and score range" {
+    for seq_len in [1u64, 2, 3, 5, 7, 8, 9, 13, 31, 32, 33, 63, 65, 127, 128] {
+        assert_attention(seq_len, 1.0)
+    }
+    // 60 spreads the scores past the `exp` underflow limit, and 0 makes them all equal.
+    for seq_len in [1u64, 13, 33] {
+        assert_attention(seq_len, 60.0)
+        assert_attention(seq_len, 0.0)
+    }
+}
+
+/// Counts the `f32` bit patterns `start, start + step, ..` where a kernel differs from its `std` form.
+@overflow(wrap)
+priv fn sweep_mismatches(start: u64, step: u64) -> u64 {
+    let bad: u64 = 0
+    let bits = start
+    while bits < 0x1_0000_0000 {
+        let v = std.f32.from_bits(bits.to_u32())
+        if v == v {
+            let want = 0.5 * v * (1.0 + std.f32.erf(v * BERT_INV_SQRT2))
+            // `want` is a NaN only for negative infinity.
+            if gelu(v).to_bits() != want.to_bits() && want == want {
+                bad += 1
+            }
+            if v <= 0.0 && exp_nonpos(v).to_bits() != std.f32.exp(v).to_bits() {
+                bad += 1
+            }
+        }
+        bits += step
+    }
+    bad
+}
+
+test "bert gelu and exp_nonpos give the std bits for every f32" {
+    provide { std.sys.Host } {
+        // BLOODMEM_SWEEP=<i>/<n> checks every n-th pattern from i, so 0/1 (or all i of one n) covers all 2^32.
+        // Without it, a prime step visits about a million patterns across every exponent.
+        let start: u64 = 0
+        let step: u64 = 4099
+        if std.sys.Env.var("BLOODMEM_SWEEP") is .Some(shard) {
+            let parts = shard.split("/")
+            start = std.num.parse_u64(parts[0])?
+            step = std.num.parse_u64(parts[1])?
+        }
+        assert(sweep_mismatches(start, step) == 0)
+    }
 }
 
 test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrupt rowid handling" {
