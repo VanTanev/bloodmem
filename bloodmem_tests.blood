@@ -411,6 +411,7 @@ test "a locked index is searched through an overlay that adds the tail and leave
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
         let d = tmp.path()
         std.sys.Fs.make_dir_all(tree_dir(d))?
+        std.sys.Fs.write(log_path(d), [])?
         let _ = log_append(d, test_entries(40, "apple").view_of())?
         let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
         {
@@ -461,13 +462,14 @@ test "an index that is locked and belongs to another log is never searched" {
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
         let d = tmp.path()
         std.sys.Fs.make_dir_all(tree_dir(d))?
+        std.sys.Fs.write(log_path(d), [])?
         let _ = log_append(d, test_entries(3, "apple").view_of())?
         let holder = SearchIndex.open(d, false)?
         defer { SearchIndex.close(move holder) }
         assert(!holder.is_log_prefix()?)
         assert(holder.sync()? == 3)
         assert(holder.is_log_prefix()?)
-        std.sys.Fs.remove(log_path(d))?
+        std.sys.Fs.write(log_path(d), [])?
         let _ = log_append(d, test_entries(4, "zebra").view_of())?
         assert(!holder.is_log_prefix()?)
 
@@ -487,6 +489,7 @@ test "an overlay refuses a file whose writer died in the middle of a commit" {
         let dead = std.path.join(tmp.path(), "dead")
         for d in [live.clone(), dead.clone()] {
             std.sys.Fs.make_dir_all(tree_dir(d))?
+            std.sys.Fs.write(log_path(d), [])?
             let _ = log_append(d, test_entries(3, "apple").view_of())?
         }
         let live_db = std.path.join(std.path.join(live, SEARCH_DIR), "index.sqlite")
