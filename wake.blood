@@ -132,6 +132,19 @@ pub fn wake_command(me: str, task: Option<str>, sensitive: bool, bytes: Option<u
     command_line(me, args.view_of())
 }
 
+priv fn recheck_concurrent_nap(d: str, me: str, cfg: Config, total: u64, blk: Block, again: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let id = "${blk.lo}-${blk.hi - 1}"
+    if next_nap(d, me, cfg, total, false)? is .Some(nap) {
+        fail AppError {
+            message: "Cannot wake: the memory context needs #$id, which is not compressed yet.\nDo the ${plural(pending_count(d, total)?, "compression")} below, then run $again again.\n\n$nap",
+        }
+    }
+    let .Present(summary) = tree_get(d, me, blk.lo, blk.hi)? else {
+        fail AppError { message: "The summary of #$id is blank. ${repair_order(me, blk.lo, blk.hi)}" }
+    }
+    summary
+}
+
 priv fn build_body(
     d: str,
     me: str,
@@ -152,17 +165,9 @@ priv fn build_body(
             continue
         }
         let id = "${blk.lo}-${blk.hi - 1}"
-        let found = tree_get(d, me, blk.lo, blk.hi)?
-        if found is .None {
-            if next_nap(d, me, cfg, total, false)? is .Some(nap) {
-                fail AppError {
-                    message: "Cannot wake: the memory context needs #$id, which is not compressed yet.\nDo the ${plural(pending_count(d, total)?, "compression")} below, then run $again again.\n\n$nap",
-                }
-            }
-            found = tree_get(d, me, blk.lo, blk.hi)?
-        }
-        let .Some(summary) = found else {
-            fail AppError { message: "The summary of #$id is blank. ${repair_order(me, blk.lo, blk.hi)}" }
+        let summary = match tree_get(d, me, blk.lo, blk.hi)? {
+            .Present(text) => text,
+            .Missing | .Blank => recheck_concurrent_nap(d, me, cfg, total, blk, again)?,
         }
         cover_rows.push("#$id ${redact(summary)}")
     }

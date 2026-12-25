@@ -271,6 +271,39 @@ test "bert ONNX parser rejects u64.MAX length varint and SIMD/quant/layernorm ma
     assert(dot_i8_simd(dmat.view_of(), 0, dqv.view_of(), 67) == expected_dot)
 }
 
+test "tree reads distinguish missing, partial, blank and written summaries during wake" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-tree-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let entries = [PendingEntry { date: "2026-12-24", text: "row $i" } for i in 0..4]
+        let _ = log_append(d, entries.view_of())?
+        let blk = Block { lo: 0, hi: 2 }
+        let cfg = Config { wake_lines: 1 }
+        assert(tree_get(d, "bmem", 0, 2)? is .Missing)
+        std.sys.write_text(tree_path(d, 2), "partial")?
+        assert(tree_get(d, "bmem", 0, 2)? is .Missing)
+        let missing = try { build_body(d, "bmem", cfg, 2, .None, false, 0, "bmem wake")? }
+        let .Err(AppError { message }) = missing else {
+            fail AppError { message: "wake accepted a partial summary" }
+        }
+        assert(message.starts_with("Cannot wake: the memory context needs #0-1, which is not compressed yet."))
+        assert(tree_put(d, 0, 2, " \t ")?)
+        assert(tree_get(d, "bmem", 0, 2)? is .Blank)
+        let pending = try { recheck_concurrent_nap(d, "bmem", cfg, 4, blk, "bmem wake")? }
+        let .Err(AppError { message: prompt }) = pending else {
+            fail AppError { message: "a blank summary hid pending compressions" }
+        }
+        assert(prompt.starts_with("Cannot wake: the memory context needs #0-1, which is not compressed yet."))
+        let blank = try { build_body(d, "bmem", cfg, 2, .None, false, 0, "bmem wake")? }
+        assert(blank is .Err(AppError { message: "The summary of #0-1 is blank. Run: bmem forget --dry-run 0-1\nThen run: bmem forget 0-1" }))
+        std.sys.Fs.write(tree_path(d, 2), pad_record("café", TREE_REC)?)?
+        assert(tree_get(d, "bmem", 0, 2)? == .Present("café"))
+        assert(recheck_concurrent_nap(d, "bmem", cfg, 2, blk, "bmem wake")? == "café")
+    }
+}
+
 test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrupt rowid handling" {
     provide { std.sys.Host, SqliteNative } {
         let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
@@ -594,7 +627,7 @@ priv fn listing_fixture(mode: RecallMode, n: u64, limit: Option<u64>) -> Listing
     Listing {
         req: req,
         me: "bmem",
-        place: "~/store",
+        store_label: "~/store",
         ids: ids,
         total: n,
         searched: n,
@@ -639,7 +672,7 @@ test "only a complete hybrid search below the floor is weak" {
 
 test "ranked pages count every match and hand over the first unseen rank" {
     let l = listing_fixture(RecallMode.Search, 47, .None)
-    let budget = PageBudget { body_bytes: 25000, rows: 20, output: .None }
+    let budget = PageBudget { body_bytes: 25000, rows: 20, total_output_bytes: .None }
     let sizes: [u64; 3] = [20, 20, 7]
     let seen: Vec<str> = []
     for size in sizes {
@@ -700,19 +733,19 @@ test "a byte budget covers headers and newlines, and a refusal names a size that
     let l = listing_fixture(RecallMode.Regex, 318, .None)
     for cap in [400u64, 700, 1999, 2000, 7500] {
         l.req.bytes = .Some(cap)
-        let page = l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, output: .Some(cap) })?
+        let page = l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, total_output_bytes: .Some(cap) })?
         assert(page.len() + 1 <= cap)
         assert(page.contains("\n#317 2026-12-24 row 7\n"))
     }
     l.req.bytes = .Some(50)
-    let refused = try { l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, output: .Some(50) })? }
+    let refused = try { l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, total_output_bytes: .Some(50) })? }
     let .Err(AppError { message }) = refused else {
         fail AppError { message: "a 50-byte page was accepted" }
     }
     let need = l.min_bytes(0, fixture_rows(l, 0)[0])
     assert(message.contains("at least $need bytes"))
     l.req.bytes = .Some(need)
-    let least = l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, output: .Some(need) })?
+    let least = l.page(0, fixture_rows(l, 0).view_of(), PageBudget { body_bytes: 25000, rows: 500, total_output_bytes: .Some(need) })?
     assert(least.len() + 1 <= need)
 
     let row = "#7 2026-12-24 ${std.text.repeat("é", 130)}"
@@ -722,6 +755,23 @@ test "a byte budget covers headers and newlines, and a refusal names a size that
     assert(cut.len() <= 160 && cut.contains("... (cut, ${row.len()} bytes). Full row. Run: bmem recall --regex --full '^#7 '"))
     assert(cut_row(row, 7, "bmem", 60) is .None)
     assert(cut_row(row, 7, "bmem", row.len()) == .Some(row))
+}
+
+test "minimum recall bytes admit a cut even when the prefix ends inside a UTF-8 character" {
+    let l = listing_fixture(RecallMode.Regex, 2, .None)
+    for glyph in ["é", "界", "🌍"] {
+        let prefix = std.text.repeat("a", 31)
+        let row = "$prefix${std.text.repeat(glyph, 60)}"
+        let need = l.min_bytes(0, row)
+        l.req.bytes = .Some(need)
+        let budget = PageBudget { body_bytes: 25000, rows: 1, total_output_bytes: .Some(need) }
+        let page = l.page(0, [row.clone()], budget)?
+        assert(page.contains("$prefix... (cut, "))
+        assert(page.len() + 1 == need - 1)
+        l.req.bytes = .Some(need - 1)
+        budget.total_output_bytes = l.req.bytes
+        assert((try l.page(0, [row.clone()], budget)).is_err())
+    }
 }
 
 test "printed commands quote for POSIX shells and for PowerShell" {
@@ -740,6 +790,36 @@ test "printed commands quote for POSIX shells and for PowerShell" {
     assert(Shell.PowerShell.command(me, ["recall", "--regex", "deepseek|opencode"]) == "$me recall --regex 'deepseek|opencode'")
     assert(Shell.PowerShell.handover(me, "note", "Keep the proxy's $$id `x` ’q’.") == "& { $$OutputEncoding = [Text.UTF8Encoding]::new($$false); 'Keep the proxy''s $$id `x` ’’q’’.' | $me note - }")
     assert(Shell.PowerShell.command(me, ["nap", "16-31", ""]) == "$me nap 16-31 ''")
+}
+
+test "commands decode stdin and named flags while parsing" {
+    let note = parse_command(["note", "--check", "-"], "bmem")?
+    assert(note is .Note { text: .Stdin, check_only: true })
+    assert(note.reads_stdin())
+    let nap = parse_command(["nap", "0-1", "summary"], "bmem")?
+    assert(nap is .Nap { block: Block { lo: 0, hi: 2 }, text: .Inline("summary"), check_only: false })
+    assert(!nap.reads_stdin())
+    assert(parse_command(["nap", "--check", "0-1", "-"], "bmem")?.reads_stdin())
+    assert(parse_command(["forget", "--dry-run", "0-1"], "bmem")? is .Forget { block: Block { lo: 0, hi: 2 }, dry_run: true })
+    assert(parse_command(["wake", "--for=-"], "bmem")?.reads_stdin())
+    assert(!parse_command(["wake"], "bmem")?.reads_stdin())
+    let .Wake(req) = parse_command(["wake", "--for", "-2days"], "bmem")? else {
+        fail AppError { message: "expected wake" }
+    }
+    assert(req.task == .Some(.Inline("-2days")))
+    provide { std.sys.Host } {
+        assert(read_text_operand(.Inline("-"), Config {})? == "-")
+        assert(read_task(.Inline("-"), "bmem")? == ("-", false))
+    }
+}
+
+test "config distinguishes an explicit default value from a reset" {
+    let .Config(changes) = parse_command(["config", "WAKE_LINES=160", "ENTRY_CHARS="], "bmem")? else {
+        fail AppError { message: "expected config" }
+    }
+    assert(changes.len() == 2)
+    assert(changes[0].value == .Set(DEFAULT_WAKE_LINES))
+    assert(changes[1].value == .ResetDefault)
 }
 
 test "the command table lists nine commands, and each parses its own examples" {
@@ -769,6 +849,9 @@ test "printed input hides credentials and control characters" {
     assert(redact("the proxy uses managed identity") == "the proxy uses managed identity")
     assert(redact("${token[0..9]}\u{1b}${token[9..token.len()]}") == REDACTED)
     assert(redact("a\tb\u{1b}[2J\n") == "a\tb\\x1b[2J\\n")
+    let tabs = "\té\t\t\r\n\u{7f}\t"
+    assert(redact(tabs) == "\té\t\t\\r\\n\\x7f\t")
+    assert(escape_controls(tabs) == "\\té\\t\\t\\r\\n\\x7f\\t")
     assert(one_line(" a\u{7}b \n c ") == "a b c")
     assert(MemoryRecord { id: 3, date: token, text: "row" }.shown() == "#3 [invalid date] [redacted]")
     assert(MemoryRecord { id: 3, date: "soon", text: "row" }.shown() == "#3 [invalid date] soon row")

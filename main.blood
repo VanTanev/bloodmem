@@ -139,8 +139,8 @@ priv fn cmd_init(d: str, me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
 priv fn cmd_wake(d: str, me: str, cfg: Config, req: WakeRequest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
     let task: Option<str> = .None
     let sensitive = req.sensitive
-    if req.task is .Some(raw) {
-        let (t, s) = read_task(raw, me)?
+    if req.task is .Some(source) {
+        let (t, s) = read_task(source, me)?
         task = .Some(t)
         if s {
             sensitive = true
@@ -160,9 +160,9 @@ priv fn cmd_wake(d: str, me: str, cfg: Config, req: WakeRequest) needs { std.sys
     }
 }
 
-priv fn checked_line(raw: str, me: str, sub: str, cfg: Config) -> str needs { std.sys.Stdio } fails { AppError } {
+priv fn checked_line(source: TextSource, me: str, sub: str, cfg: Config) -> str needs { std.sys.Stdio } fails { AppError } {
     try {
-        check_memory_text(read_text_operand(raw, cfg)?, cfg)?
+        check_memory_text(read_text_operand(source, cfg)?, cfg)?
     } catch {
         AppError { message } => fail AppError {
             message: "$message\nNothing was saved. With a corrected line, run: ${handover(me, sub, LINE_PLACEHOLDER)}",
@@ -170,8 +170,8 @@ priv fn checked_line(raw: str, me: str, sub: str, cfg: Config) -> str needs { st
     }
 }
 
-priv fn cmd_note(d: str, me: str, cfg: Config, raw: str, check_only: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
-    let text = checked_line(raw, me, if check_only { "note --check" } else { "note" }, cfg)?
+priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let text = checked_line(source, me, if check_only { "note --check" } else { "note" }, cfg)?
     if check_only {
         write_stdout_line("The line fits: ${text.len()} of ${cfg.entry_chars} bytes. Nothing was saved.")?
         return
@@ -195,18 +195,18 @@ priv fn cmd_next_nap(d: str, me: str, cfg: Config) needs { std.sys.Env, std.sys.
     write_stdout_line(prompt ?? "Nothing left to compress: 0 pending.")?
 }
 
-priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, raw: str, check_only: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, check_only: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let total = log_len(d)?
     let id = "${blk.lo}-${blk.hi - 1}"
     if check_only {
-        let text = checked_line(raw, me, "nap --check $id", cfg)?
+        let text = checked_line(source, me, "nap --check $id", cfg)?
         let todo = pending_blocks(d, total, 1)?
         let .Some(first) = todo.get_cloned(0) else {
             write_stdout_line("The line fits (${text.len()} of ${cfg.entry_chars} bytes), and nothing is left to compress: 0 pending. Nothing was saved.")?
             return
         }
         if blk != first {
-            if blk.hi > total || (tree_get(d, me, blk.lo, blk.hi)? is .None) {
+            if blk.hi > total || !(tree_get(d, me, blk.lo, blk.hi)? is .Present(_)) {
                 fail AppError {
                     message: "Wrong block: $id. Blocks are built in order; the next is ${first.lo}-${first.hi - 1}. Run: $me nap",
                 }
@@ -223,14 +223,14 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, raw: str, check_only: 
         return
     }
     if blk != first {
-        if blk.hi > total || (tree_get(d, me, blk.lo, blk.hi)? is .None) {
+        if blk.hi > total || !(tree_get(d, me, blk.lo, blk.hi)? is .Present(_)) {
             fail AppError {
                 message: "Wrong block: $id. Blocks are built in order; the next is ${first.lo}-${first.hi - 1}. Run: $me nap",
             }
         }
         write_stdout_line("$id is already settled. Nothing was saved.")?
     } else {
-        let text = checked_line(raw, me, "nap $id", cfg)?
+        let text = checked_line(source, me, "nap $id", cfg)?
         if !tree_put(d, blk.lo, blk.hi, text)? {
             write_stdout_line("$id was settled or forgotten meanwhile. Nothing was saved.")?
         } else {
@@ -260,14 +260,20 @@ priv fn cmd_config(d: str, me: str, changes: [ConfigChange]) needs { std.sys.Env
         let name = change.knob.as_name()
         let old = over.get_cloned(name)
         let was = old ?? change.knob.default_value()
-        let now = change.value ?? change.knob.default_value()
-        if old != change.value {
-            is_changed = true
-        }
-        if change.value is .Some(v) {
-            over.insert(name.clone(), v)
-        } else {
-            let _ = over.remove(name)
+        let now = match change.value {
+            .Set(v) => {
+                if old != .Some(v) {
+                    is_changed = true
+                }
+                over.insert(name.clone(), v)
+                v
+            }
+            .ResetDefault => {
+                if over.remove(name) is .Some(_) {
+                    is_changed = true
+                }
+                change.knob.default_value()
+            }
         }
         report.push(if was == now { "Unchanged $name: $now." } else { "Changed $name: $was to $now." })
     }
@@ -375,7 +381,7 @@ priv fn cmd_zoom(d: str, me: str, blk: Block) needs { std.sys.Env, std.sys.Fs, s
             continue
         }
         let half = "${h.lo}-${h.hi - 1}"
-        if tree_get(d, me, h.lo, h.hi)? is .Some(summary) {
+        if tree_get(d, me, h.lo, h.hi)? is .Present(summary) {
             out.push("#$half ${redact(summary)}")
             out.push("  To open it, run: $me zoom $half")
         } else {
@@ -469,8 +475,8 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
     if cmd.reads_stdin() && std.sys.Stdio.is_tty(0) {
         let example = match cmd {
             .Wake(_) => command_line(me, ["wake", "--for", "proxy rotation"]),
-            .Nap(blk, _, check_only) => handover(me, "nap ${if check_only { "--check " } else { "" }}${blk.lo}-${blk.hi - 1}", LINE_PLACEHOLDER),
-            .Note(_, true) => handover(me, "note --check", LINE_PLACEHOLDER),
+            .Nap { block: blk, check_only, .. } => handover(me, "nap ${if check_only { "--check " } else { "" }}${blk.lo}-${blk.hi - 1}", LINE_PLACEHOLDER),
+            .Note { check_only: true, .. } => handover(me, "note --check", LINE_PLACEHOLDER),
             _ => handover(me, "note", LINE_PLACEHOLDER),
         }
         fail AppError { message: "- reads stdin, but stdin is a terminal, and this command never waits for typing. Pass the text as one argument, or pipe it in. Run: $example" }
@@ -487,8 +493,8 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
         _ => {}
     }
     let is_write = match cmd {
-        .Note(_, check_only) => !check_only,
-        .Nap(_, _, check_only) => !check_only,
+        .Note { check_only, .. } => !check_only,
+        .Nap { check_only, .. } => !check_only,
         .Import(_) => true,
         _ => false,
     }
@@ -498,12 +504,12 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
         .Help(_) => {}
         .Init => {}
         .Wake(req) => cmd_wake(d, me, cfg, req)?,
-        .Note(text, check_only) => cmd_note(d, me, cfg, text, check_only)?,
+        .Note { text, check_only } => cmd_note(d, me, cfg, text, check_only)?,
         .NextNap => cmd_next_nap(d, me, cfg)?,
-        .Nap(blk, text, check_only) => cmd_nap(d, me, cfg, blk, text, check_only)?,
+        .Nap { block, text, check_only } => cmd_nap(d, me, cfg, block, text, check_only)?,
         .Recall(req) => cmd_recall(d, me, cfg, req)?,
         .Zoom(blk) => cmd_zoom(d, me, blk)?,
-        .Forget(blk, dry_run) => cmd_forget(d, me, blk, dry_run)?,
+        .Forget { block, dry_run } => cmd_forget(d, me, block, dry_run)?,
         .Config(changes) => cmd_config(d, me, changes.view_of())?,
         .Import(path) => cmd_import(d, me, cfg, path)?,
     }

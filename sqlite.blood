@@ -432,12 +432,15 @@ priv fn fts_quote(word: str) -> str {
     "\"$esc\""
 }
 
+priv fn sql_limit_clause(scope: IdScope) -> str {
+    if scope.is_filtered() { "" } else { " LIMIT 1" }
+}
+
 pub fn SearchIndex.has_keyword(idx: SearchIndex, word: str, scope: IdScope) -> bool needs { SqliteNative } fails { SqliteError } {
     if word.is_empty() || scope.len() == 0 {
         return false
     }
-    let cap = if scope.is_filtered() { "" } else { " LIMIT 1" }
-    let st = idx.db.prepare("SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<?$cap")?
+    let st = idx.db.prepare("SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<?${sql_limit_clause(scope)}")?
     defer { SqliteStmt.finalize(move st) }
     st.bind_str(1, fts_quote(word))?
     st.bind_i64(2, scope.total.to_i64())?

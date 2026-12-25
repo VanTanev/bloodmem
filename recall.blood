@@ -147,7 +147,7 @@ pub fn literal_term(pattern: str) -> Option<str> {
 pub struct Listing {
     pub req: RecallRequest,
     pub me: str,
-    pub place: str,
+    pub store_label: str,
     pub ids: Vec<u64>,
     pub total: u64,
     pub searched: u64,
@@ -207,9 +207,9 @@ pub fn Listing.start(l: Listing) -> u64 fails { AppError } {
 
 priv fn Listing.scope(l: Listing) -> str {
     if l.req.since is .Some(date) {
-        return "${l.searched} of ${plural(l.total, "memory")} in ${l.place}, dated $date or later"
+        return "${l.searched} of ${plural(l.total, "memory")} in ${l.store_label}, dated $date or later"
     }
-    "${plural(l.searched, "memory")} in ${l.place}, all dates"
+    "${plural(l.searched, "memory")} in ${l.store_label}, all dates"
 }
 
 priv fn Listing.engine_label(l: Listing) -> str {
@@ -335,18 +335,27 @@ priv fn Listing.too_small(l: Listing, cap: u64, need: u64, part_chars: u64) -> A
     }
 }
 
-pub fn Listing.empty_page(l: Listing, output: Option<u64>, part_chars: u64) -> str fails { AppError } {
+priv fn required_page_bytes(initial: u64, measure: u64 -> u64) -> u64 {
+    let need = initial
+    for _ in 0..4 {
+        let size = measure(need)
+        if size <= need {
+            break
+        }
+        need = size
+    }
+    need
+}
+
+pub fn Listing.empty_page(l: Listing, total_output_bytes: Option<u64>, part_chars: u64) -> str fails { AppError } {
     let text = l.empty_result()
-    let .Some(cap) = output else {
+    let .Some(cap) = total_output_bytes else {
         return text
     }
     if text.len() < cap {
         return text
     }
-    let need = text.len() + 1
-    for _ in 0..4 {
-        need = std.num.max(need, l.empty_result_with(.Some(need)).len() + 1)
-    }
+    let need = required_page_bytes(text.len() + 1) { bytes => l.empty_result_with(.Some(bytes)).len() + 1 }
     fail l.too_small(cap, need, part_chars)
 }
 
@@ -354,17 +363,21 @@ pub fn Listing.empty_page(l: Listing, output: Option<u64>, part_chars: u64) -> s
 pub struct PageBudget {
     pub body_bytes: u64,
     pub rows: u64,
-    pub output: Option<u64>,
+    pub total_output_bytes: Option<u64>,
 }
 
 priv const CUT_PREFIX_MIN: u64 = 32
+
+priv fn cut_tail(row: str, id: u64, me: str) -> str {
+    let full = command_line(me, ["recall", "--regex", "--full", "^#$id "])
+    "... (cut, ${row.len()} bytes). Full row. Run: $full"
+}
 
 priv fn cut_row(row: str, id: u64, me: str, avail: u64) -> Option<str> {
     if row.len() <= avail {
         return .Some(row.clone())
     }
-    let full = command_line(me, ["recall", "--regex", "--full", "^#$id "])
-    let tail = "... (cut, ${row.len()} bytes). Full row. Run: $full"
+    let tail = cut_tail(row, id, me)
     if avail < tail.len() + CUT_PREFIX_MIN {
         return .None
     }
@@ -372,10 +385,17 @@ priv fn cut_row(row: str, id: u64, me: str, avail: u64) -> Option<str> {
     .Some("${row[0..end]}$tail")
 }
 
+priv fn RecallMode.display_index(mode: RecallMode, i: u64, count: u64) -> u64 {
+    match mode {
+        .Regex => count - 1 - i,
+        .Search => i,
+    }
+}
+
 priv fn Listing.page_text(l: Listing, frame: Frame, rows: [str]) -> str {
     let out = frame.head.clone()
     for i in 0..rows.len() {
-        let at = if l.req.mode == RecallMode.Regex { rows.len() - 1 - i } else { i }
+        let at = l.req.mode.display_index(i, rows.len())
         out.push(rows[at].clone())
     }
     for line in frame.foot {
@@ -385,19 +405,9 @@ priv fn Listing.page_text(l: Listing, frame: Frame, rows: [str]) -> str {
 }
 
 pub fn Listing.min_bytes(l: Listing, offset: u64, row: str) -> u64 {
-    let id = l.ids[offset]
-    let smallest = row.len()
-    for avail in CUT_PREFIX_MIN..row.len() {
-        if cut_row(row, id, l.me, avail) is .Some(cut) {
-            smallest = std.num.max(cut.len(), avail)
-            break
-        }
-    }
-    let need: u64 = 1
-    for _ in 0..4 {
-        need = std.num.max(need, l.frame_with(offset, 1, false, .Some(need)).size() + smallest + 1)
-    }
-    need
+    let tail = cut_tail(row, l.ids[offset], l.me)
+    let row_bytes = std.num.min(row.len(), tail.len() + CUT_PREFIX_MIN)
+    required_page_bytes(1) { bytes => l.frame_with(offset, 1, false, .Some(bytes)).size() + row_bytes + 1 }
 }
 
 pub fn Listing.page(l: Listing, offset: u64, rows: [str], budget: PageBudget) -> str fails { AppError } {
@@ -407,8 +417,8 @@ pub fn Listing.page(l: Listing, offset: u64, rows: [str], budget: PageBudget) ->
         body += rows[take].len() + 1
         take += 1
     }
-    let hints = if budget.output is .Some(cap) { cap >= 2000 } else { true }
-    if budget.output is .Some(cap) {
+    let hints = if budget.total_output_bytes is .Some(cap) { cap >= 2000 } else { true }
+    if budget.total_output_bytes is .Some(cap) {
         while take > 0 && l.frame(offset, take, hints).size() + body > cap {
             take -= 1
             body -= rows[take].len() + 1
@@ -419,7 +429,7 @@ pub fn Listing.page(l: Listing, offset: u64, rows: [str], budget: PageBudget) ->
     }
     let frame = l.frame(offset, 1, false)
     let id = l.ids[offset]
-    let .Some(cap) = budget.output else {
+    let .Some(cap) = budget.total_output_bytes else {
         let avail = budget.body_bytes
         let cut = cut_row(rows[0], id, l.me, avail)
         while cut is .None {
@@ -492,6 +502,10 @@ priv fn read_rows(d: str, ids: [u64], offset: u64, budget: PageBudget) -> Vec<st
     rows
 }
 
+priv fn RecallRequest.should_backfill_vectors(req: RecallRequest) -> bool {
+    req.page is .None
+}
+
 pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError } {
     let total = log_len(d)?
     if req.page is .Some(cursor) {
@@ -512,8 +526,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
     if req.mode == RecallMode.Regex {
         ids = regex_ids(d, scope, req.query, me, req.since)?
     } else {
-        let backfill = req.page is .None
-        let res = search_memories(d, req.query, scope, std.u64.MAX, Set.new(), backfill) catch {
+        let res = search_memories(d, req.query, scope, std.u64.MAX, Set.new(), req.should_backfill_vectors()) catch {
             AppError { message } => fail AppError {
                 message: "Search failed: $message\nTo match the words as written, run: ${exact_phrase_command(me, req.shown_query(), req.since, req.is_sensitive())}",
             }
@@ -536,7 +549,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
     Listing {
         req: req.clone(),
         me: me.clone(),
-        place: redact(pretty_path(d)),
+        store_label: redact(pretty_path(d)),
         ids: ids,
         total: total,
         searched: scope.len(),
@@ -561,7 +574,7 @@ priv fn write_full_batch_to_stdout(d: str, listing: Listing, frame: Frame) needs
     while pos < n {
         let hi = std.num.min(n, pos + FULL_STREAM_BATCH)
         for i in pos..hi {
-            let at = if listing.req.mode == RecallMode.Regex { n - 1 - i } else { i }
+            let at = listing.req.mode.display_index(i, n)
             write_stdout_line(log_get(d, listing.ids[at])?.shown())?
         }
         pos = hi
@@ -582,7 +595,7 @@ priv fn write_full_to_handoff(d: str, listing: Listing, frame: Frame) -> (str, u
     while pos < n {
         let hi = std.num.min(n, pos + FULL_STREAM_BATCH)
         for i in pos..hi {
-            let at = if listing.req.mode == RecallMode.Regex { n - 1 - i } else { i }
+            let at = listing.req.mode.display_index(i, n)
             w.write_line(log_get(d, listing.ids[at])?.shown())?
         }
         pos = hi
@@ -613,7 +626,7 @@ pub fn emit_full_recall(d: str, me: str, listing: Listing) needs { std.sys.Env, 
     }
     if !overflow {
         for i in 0..n {
-            let at = if listing.req.mode == RecallMode.Regex { n - 1 - i } else { i }
+            let at = listing.req.mode.display_index(i, n)
             let row = log_get(d, listing.ids[at])?.shown()
             bytes += row.len() + 1
             buf.push(move row)
@@ -656,11 +669,11 @@ pub fn recall_text(d: str, me: str, config: Config, req: RecallRequest) -> str n
     let listing = run_listing(d, me, req)?
     let offset = listing.start()?
     if listing.ids.is_empty() {
-        let output: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, config.part_chars)) } else { .None }
-        return listing.empty_page(output, config.part_chars)?
+        let total_output_bytes: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, config.part_chars)) } else { .None }
+        return listing.empty_page(total_output_bytes, config.part_chars)?
     }
     if req.full {
-        let all = PageBudget { body_bytes: std.u64.MAX, rows: std.u64.MAX, output: .None }
+        let all = PageBudget { body_bytes: std.u64.MAX, rows: std.u64.MAX, total_output_bytes: .None }
         return listing.full_text(read_rows(d, listing.ids.view_of(), 0, all)?.view_of())
     }
     let agy = in_antigravity()
@@ -674,11 +687,11 @@ pub fn recall_text(d: str, me: str, config: Config, req: RecallRequest) -> str n
     } else {
         RECALL_HITS
     }
-    let output: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, body_bytes)) } else { .None }
+    let total_output_bytes: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, body_bytes)) } else { .None }
     let budget = PageBudget {
         body_bytes: body_bytes,
         rows: std.num.min(req.limit ?? default_limit, max_rows),
-        output: output,
+        total_output_bytes: total_output_bytes,
     }
     let rows = read_rows(d, listing.ids.view_of(), offset, budget)?
     listing.page(offset, rows.view_of(), budget)?

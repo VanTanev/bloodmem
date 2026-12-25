@@ -2,7 +2,7 @@ namespace bloodmem;
 
 pub struct OptionSpec {
     pub flag: str,
-    pub value: str,
+    pub value: Option<str>,
     pub help: str,
 }
 
@@ -42,8 +42,18 @@ pub struct RecallRequest {
     pub full: bool,
 }
 
+@derive(std.Eq, std.Show)
+pub enum TextSource {
+    Inline(str),
+    Stdin,
+}
+
+priv fn TextSource.from_arg(move arg: str) -> TextSource {
+    if arg == "-" { .Stdin } else { .Inline(move arg) }
+}
+
 pub struct WakeRequest {
-    pub task: Option<str>,
+    pub task: Option<TextSource>,
     pub sensitive: bool,
     pub bytes: Option<u64>,
     pub plan: Option<str>,
@@ -51,22 +61,28 @@ pub struct WakeRequest {
     pub total: Option<u64>,
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum ConfigValue {
+    Set(u64),
+    ResetDefault,
+}
+
 @derive(Copy)
 pub struct ConfigChange {
     pub knob: Knob,
-    pub value: Option<u64>,
+    pub value: ConfigValue,
 }
 
 pub enum Command {
     Help(str),
     Init,
     Wake(WakeRequest),
-    Note(str, bool),
+    Note { text: TextSource, check_only: bool },
     NextNap,
-    Nap(Block, str, bool),
+    Nap { block: Block, text: TextSource, check_only: bool },
     Recall(RecallRequest),
     Zoom(Block),
-    Forget(Block, bool),
+    Forget { block: Block, dry_run: bool },
     Config(Vec<ConfigChange>),
     Import(str),
 }
@@ -77,11 +93,11 @@ priv const STDIN_MAX: u64 = 65536
 pub const CURSOR_DIGEST_LEN: u64 = 16
 
 priv fn switch_option(flag: str, help: str) -> OptionSpec {
-    OptionSpec { flag: flag.clone(), value: "", help: help.clone() }
+    OptionSpec { flag: flag.clone(), value: .None, help: help.clone() }
 }
 
 priv fn value_option(flag: str, value: str, help: str) -> OptionSpec {
-    OptionSpec { flag: flag.clone(), value: value.clone(), help: help.clone() }
+    OptionSpec { flag: flag.clone(), value: .Some(value.clone()), help: help.clone() }
 }
 
 pub fn command_table() -> Vec<CommandSpec> {
@@ -304,7 +320,7 @@ pub fn CommandSpec.help(spec: CommandSpec, me: str) -> str {
     out.push("")
     out.push("Options:")
     for opt in spec.options {
-        let shown = if opt.value.is_empty() { opt.flag.clone() } else { "${opt.flag} ${opt.value}" }
+        let shown = if opt.value is .Some(label) { "${opt.flag} $label" } else { opt.flag.clone() }
         let line = "  "
         std.text.push_pad_end(mut line, shown, 20, std.text.Char(32u32))
         line.push(" ${opt.help}")
@@ -394,7 +410,15 @@ priv fn unknown_option(spec: CommandSpec, token: str, args: [str], me: str) -> A
 }
 
 priv fn is_dashed(token: str) -> bool {
-    token.len() > 1 && token.byte(0) == 45u8
+    token.len() > 1 && token.starts_with("-")
+}
+
+priv fn starts_negative_number(token: str) -> bool {
+    is_dashed(token) && std.text.is_ascii_digit(token.byte(1))
+}
+
+priv fn is_option_token(token: str) -> bool {
+    is_dashed(token) && !starts_negative_number(token)
 }
 
 priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails { AppError } {
@@ -423,7 +447,7 @@ priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails 
         let .Some(opt) = spec.option(flag) else {
             fail unknown_option(spec, token, args, me)
         }
-        if opt.value.is_empty() {
+        let .Some(label) = opt.value else {
             if eq < token.len() {
                 fail AppError { message: "$flag takes no value, but got ${echo_input(token)}. Run: ${spec.retry(args, me)}" }
             }
@@ -438,7 +462,7 @@ priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails 
             value = token[eq + 1..token.len()].clone()
         } else if i < args.len() {
             let next = args[i]
-            let is_option = is_dashed(next) && (next.byte(1) < 48u8 || next.byte(1) > 57u8)
+            let is_option = is_option_token(next)
             if is_option && next != "--" && next != "-h" && next != "--help" {
                 let next_eq = next.find("=") catch {
                     NotFound { .. } => next.len()
@@ -453,7 +477,7 @@ priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails 
             }
         }
         if value.trim().is_empty() {
-            fail AppError { message: "$flag needs a value, ${opt.value}: ${opt.help}. Run: ${spec.example(me)}" }
+            fail AppError { message: "$flag needs a value, $label: ${opt.help}. Run: ${spec.example(me)}" }
         }
         values.insert(move flag, value)
     }
@@ -546,7 +570,14 @@ priv fn parse_wake(spec: CommandSpec, p: ParsedArgs, me: str) -> WakeRequest fai
             message: "Part $part needs the --plan digest that part 1 printed so BloodMem can verify continuity. Start again at part 1. Run: ${wake_command(me, task, sensitive, bytes)}",
         }
     }
-    WakeRequest { task: task, sensitive: sensitive, bytes: bytes, plan: plan, part: part, total: total }
+    WakeRequest {
+        task: task.map { move raw => TextSource.from_arg(move raw) },
+        sensitive: sensitive,
+        bytes: bytes,
+        plan: plan,
+        part: part,
+        total: total,
+    }
 }
 
 priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest fails { AppError } {
@@ -632,10 +663,10 @@ priv fn parse_config(p: ParsedArgs, me: str) -> Vec<ConfigChange> fails { AppErr
             fail AppError { message: "${knob.as_name()} is given twice. Give it once. Run: $me config" }
         }
         let raw = a[eq + 1..a.len()].trim()
-        let value: Option<u64> = if raw.is_empty() {
-            .None
+        let value: ConfigValue = if raw.is_empty() {
+            .ResetDefault
         } else {
-            .Some(validate_knob(knob, raw, "") catch {
+            .Set(validate_knob(knob, raw, "") catch {
                 AppError { message } => fail AppError { message: "$message Run: $me config" }
             })
         }
@@ -682,7 +713,10 @@ pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
     let p = split_args(spec, rest, me)?
     match name {
         "wake" => Command.Wake(parse_wake(spec, p, me)?),
-        "note" => Command.Note(only_operand(spec, p, rest, "line of text, quoted as one argument", me)?, p.has("--check")),
+        "note" => Command.Note {
+            text: TextSource.from_arg(only_operand(spec, p, rest, "line of text, quoted as one argument", me)?),
+            check_only: p.has("--check"),
+        },
         "nap" => {
             if p.operands.is_empty() && !p.has("--check") {
                 return Command.NextNap
@@ -695,11 +729,18 @@ pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
             if p.operands[1].trim().is_empty() {
                 fail AppError { message: "nap got a blank line of text. Run: ${spec.retry(rest, me)}" }
             }
-            Command.Nap(block_operand(spec, p.operands[0], me)?, p.operands[1].clone(), p.has("--check"))
+            Command.Nap {
+                block: block_operand(spec, p.operands[0], me)?,
+                text: TextSource.from_arg(p.operands[1].clone()),
+                check_only: p.has("--check"),
+            }
         }
         "recall" => Command.Recall(parse_recall(spec, p, me)?),
         "zoom" => Command.Zoom(block_operand(spec, only_operand(spec, p, rest, "block", me)?, me)?),
-        "forget" => Command.Forget(block_operand(spec, only_operand(spec, p, rest, "block", me)?, me)?, p.has("--dry-run")),
+        "forget" => Command.Forget {
+            block: block_operand(spec, only_operand(spec, p, rest, "block", me)?, me)?,
+            dry_run: p.has("--dry-run"),
+        },
         "config" => Command.Config(parse_config(p, me)?),
         "import" => Command.Import(only_operand(spec, p, rest, "file", me)?),
         _ => {
@@ -713,9 +754,9 @@ pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
 
 pub fn Command.reads_stdin(cmd: Command) -> bool {
     match cmd {
-        .Wake(req) => if req.task is .Some(t) { t == "-" } else { false },
-        .Note(text, _) => text == "-",
-        .Nap(_, text, _) => text == "-",
+        .Wake(req) => req.task is .Some(.Stdin),
+        .Note { text, .. } => text is .Stdin,
+        .Nap { text, .. } => text is .Stdin,
         _ => false,
     }
 }
@@ -743,9 +784,9 @@ priv fn read_stdin_bounded(max_bytes: u64) -> Option<str> needs { std.sys.Stdio 
     .None
 }
 
-pub fn read_text_operand(arg: str, config: Config) -> str needs { std.sys.Stdio } fails { AppError } {
-    if arg != "-" {
-        return arg.clone()
+pub fn read_text_operand(source: TextSource, config: Config) -> str needs { std.sys.Stdio } fails { AppError } {
+    if source is .Inline(text) {
+        return text.clone()
     }
     let cap = 4 * config.entry_chars + 2
     let refusal = "Too long: more than $cap characters on stdin, limit ${config.entry_chars} bytes. Compress it further."
@@ -758,14 +799,16 @@ pub fn read_text_operand(arg: str, config: Config) -> str needs { std.sys.Stdio 
     text
 }
 
-pub fn read_task(raw: str, me: str) -> (str, bool) needs { std.sys.Stdio } fails { AppError } {
+pub fn read_task(source: TextSource, me: str) -> (str, bool) needs { std.sys.Stdio } fails { AppError } {
     let example = "Run: $me wake --for ${host_shell().quote("proxy rotation")}"
-    let text = raw.clone()
-    if raw == "-" {
-        let .Some(piped) = read_stdin_bounded(STDIN_MAX)? else {
-            fail AppError { message: "The task on stdin is over $STDIN_MAX bytes. Give 4 to 10 concrete terms. $example" }
+    let text = match source {
+        .Inline(raw) => raw,
+        .Stdin => {
+            let .Some(piped) = read_stdin_bounded(STDIN_MAX)? else {
+                fail AppError { message: "The task on stdin is over $STDIN_MAX bytes. Give 4 to 10 concrete terms. $example" }
+            }
+            piped
         }
-        text = piped
     }
     let sensitive = is_sensitive_query(text)
     let task = one_line(text)
