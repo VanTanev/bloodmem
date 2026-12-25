@@ -326,7 +326,7 @@ pub fn wake_text(
     if output_cap is .Some(cap) {
         let around = frame.widest(if pending > 0 { short_nap.len() + 1 } else { 0 })
         needed = std.num.max(cover_needed, around + longest)
-        if cap >= around + search_longest {
+        if !use_files && cap >= around + search_longest {
             search_cap_chars = cap - around
         } else {
             use_files = true
