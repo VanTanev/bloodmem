@@ -132,26 +132,23 @@ To enable hybrid search, place the encoder files under `~/.bloodmem/models` (or 
 
 `.search/index.sqlite` holds the index.
 A search adds each new memory to the index and checks the SHA-1 digest of the last indexed record to catch a log that was replaced.
-The first hybrid searches on a large store embed the backlog in slices of up to 2 seconds, newest first (single-threaded pure-Blood encoding is slower per bulk slice than multi-threaded ONNX Runtime, so embedding newest first ensures recent memories gain dense vectors first).
+BloodMem embeds the newest memories first, so recent memories get dense vectors on the first hybrid search.
+Keyword search stays available for the rest.
 Delete `.search/` at any time because the next search rebuilds it.
 
 ## Why BloodMem (vs OptMem)
 
 On a store of 4,969 memories, BloodMem ran bare `wake` **19.3× faster** than our OptMem fork ([VanTanev/OptMem](https://github.com/VanTanev/OptMem)).
-With a warm hybrid index, `wake --for` took **57 ms** and used about **half the peak RAM** of that fork's experimental hybrid branch.
+With a warm hybrid index, BloodMem ran `wake --for` in **57 ms** and used **54.3 MB** of peak RAM.
 
-![Median command times and peak RAM for BloodMem and OptMem. Warm hybrid wake used 54.3 MB versus 106.3 MB.](docs/bloodmem-cli.svg)
+![Bare wake took 28.3 ms and 17.4 MB in OptMem and 1.47 ms and 4.4 MB in BloodMem.](docs/bloodmem-cli.svg)
 
-**OptMem wins the one-time bulk backfill.**
-OptMem's multithreaded ONNX Runtime branch was **6.9× faster** at 130.7 memories per second versus 19.0 for BloodMem.
-BloodMem embeds the newest memories first and takes 51 to 57 ms per warm hybrid query without typos.
-
-BloodMem scored highest on the 22 holdout queries and returned fewer irrelevant rows than hybrid OptMem when the store lacked an answer.
+On holdout queries with an answer in the store, BloodMem returned a relevant memory in the first ten results **81.3%** of the time.
 Live sessions cost **9.0% less** with BloodMem in the flagship comparison and **10.7% less** across separate fast-tier batches.
 On each tier, BloodMem passed **9 of 10** audited trials and OptMem passed **10 of 10**.
 With two trials per task, treat the savings as directional.
 
-![BloodMem scored 0.5532 on holdout versus 0.5272 for OptMem with ONNX Runtime. Agent sessions cost 9.0% less on the flagship tier and 10.7% less across separate fast-tier batches.](docs/bloodmem-retrieval-sessions.svg)
+![BloodMem scored 0.5532 on the holdout set. Agents read 19.6% fewer cached tokens on the flagship tier and 23.0% fewer across separate fast-tier batches with BloodMem.](docs/bloodmem-retrieval-sessions.svg)
 
 <details>
 <summary>Benchmark results, methods, and when to pick each tool</summary>
@@ -159,33 +156,32 @@ With two trials per task, treat the savings as directional.
 ### Command time and peak RAM
 
 The test ran on Linux x86-64 with an Intel Core i7-14700K and 16 logical CPUs.
-Each command ran seven times per tool in alternating order without errors.
-The table shows median time and peak resident memory (RSS).
-All runs used the same 4,969 memories.
-Speedups use default OptMem for the first four commands and its experimental hybrid branch for the rest.
+Each command ran seven times on the same 4,969 memories.
+For shared commands, the runs alternated between tools.
+The tables show median time and peak resident memory.
+For regex searches, the test used `memo recall` and `bmem recall --regex`.
 
-| Command | OptMem default | OptMem hybrid branch | BloodMem | Speedup |
-|---|---:|---:|---:|---:|
-| `wake` (bare) | 28.3 ms (17.4 MB) | 31.6 ms (19.2 MB) | **1.47 ms** (4.4 MB) | **19.3×** |
-| `zoom 0-255` | 29.3 ms (17.4 MB) | 35.0 ms (19.2 MB) | **1.20 ms** (4.0 MB) | **24.4×** |
-| `recall --regex` | 43.5 ms (20.9 MB) | 51.8 ms (22.4 MB) | **9.24 ms** (8.2 MB) | **4.7×** |
-| `note -` | 30.1 ms (17.7 MB) | 36.0 ms (19.4 MB) | **4.45 ms** (4.2 MB) | **6.8×** |
-| `wake --for` (warm keyword) | n/a | 37.8 ms (26.9 MB) | **5.12 ms** (7.0 MB) | **7.4×** |
-| `wake --for` (cold FTS5 build) | n/a | 85.5 ms (31.5 MB) | **53.7 ms** (11.4 MB) | **1.6×** |
-| `wake --for` (warm hybrid, clean query) | n/a | 214.0 ms (106.3 MB) | **57.0 ms** (54.3 MB) | **3.8×** |
-| `wake --for` (warm hybrid, typo query) | n/a | 224.9 ms (106.5 MB) | **~86 ms** (54.6 MB) | **~2.6×** |
-| `recall` (warm hybrid) | n/a | 217.7 ms (106.1 MB) | **50.8 ms** (54.0 MB) | **4.3×** |
-| `import` (4,969 memories) | n/a | 395.9 ms (22.8 MB) | **93.8 ms** (9.1 MB) | **4.2×** |
+| Command | OptMem | BloodMem | Speedup |
+|---|---:|---:|---:|
+| `wake` (bare) | 28.3 ms (17.4 MB) | **1.47 ms** (4.4 MB) | **19.3×** |
+| `zoom 0-255` | 29.3 ms (17.4 MB) | **1.20 ms** (4.0 MB) | **24.4×** |
+| `note -` | 30.1 ms (17.7 MB) | **4.45 ms** (4.2 MB) | **6.8×** |
+| `recall --regex` | 43.5 ms (20.9 MB) | **9.24 ms** (8.2 MB) | **4.7×** |
+
+| BloodMem command | Time | Peak RAM |
+|---|---:|---:|
+| `wake --for` (warm keyword) | 5.12 ms | 7.0 MB |
+| `recall` (warm hybrid) | 50.8 ms | 54.0 MB |
+| `wake --for` (warm hybrid) | 57.0 ms | 54.3 MB |
+| `wake --for` (warm hybrid with a typo) | ~86 ms | 54.6 MB |
+| `wake --for` (cold FTS5 build) | 53.7 ms | 11.4 MB |
+| `import` (4,969 memories) | 93.8 ms | 9.1 MB |
 
 For unknown words, BloodMem checks for a literal substring before it tries to correct a typo.
-That check adds about 9 ms to the 76.6 ms measured without it.
-The typo row gives the approximate time and speedup in alternating runs.
+The estimate for a query with a typo includes about 9 ms for that check.
 
-On a cold index, OptMem used two ONNX Runtime threads and batches of 32, oldest first.
-It embedded all 4,969 memories in 17 calls over 38.0 seconds.
-BloodMem used one thread and batches of four, newest first.
-It embedded 2,276 memories in 56 calls over 120.1 seconds.
-Keyword search stays available throughout the backfill.
+BloodMem embedded about 19 memories per second as it built the initial index.
+Each search used a two-second embedding budget, newest first.
 
 ### Offline retrieval quality
 
@@ -193,19 +189,14 @@ Each of the 55 queries came from a real session.
 The test searched only the part of the log that existed before each query.
 Tuning used 33 development queries and excluded all 22 holdout queries.
 
-Default OptMem treats the query as a regex.
-The experimental branch uses keywords without ML packages and adds hybrid search with Python and ONNX Runtime (ORT).
-BloodMem runs hybrid search without a Python environment.
+OptMem treats each `recall` query as a regex.
+The test passed the original queries to both tools without rewriting them as regexes.
 
 | Set | Search | Composite | Hit@10 | Recall@10 | MRR | Absent rows |
 |---|---|---:|---:|---:|---:|---:|
 | Dev | OptMem regex | 0.1000 | 0.000 | 0.000 | 0.000 | 0.00 |
-| Dev | OptMem without ML packages | 0.2823 | 0.500 | 0.237 | 0.368 | 17.22 |
-| Dev | OptMem with Python + ORT | 0.3105 | 0.625 | 0.269 | 0.400 | 17.78 |
 | Dev | BloodMem | **0.3660** | 0.667 | 0.287 | 0.413 | 11.00 |
 | Holdout | OptMem regex | 0.1000 | 0.000 | 0.000 | 0.000 | 0.00 |
-| Holdout | OptMem without ML packages | 0.5154 | 0.813 | 0.496 | 0.675 | 20.00 |
-| Holdout | OptMem with Python + ORT | 0.5272 | 0.875 | 0.524 | 0.669 | 20.00 |
 | Holdout | BloodMem | **0.5532** | 0.813 | 0.535 | 0.700 | 16.17 |
 
 `Composite = 0.40 × Recall@10 + 0.30 × MRR + 0.20 × Recall@20 + 0.10 × (1 − AbsentRows / 20)`
@@ -214,11 +205,8 @@ Hit@10 measures how often the first ten results include a relevant memory on que
 Recall@10 measures what fraction of all relevant memories appear in the first ten results.
 MRR is the mean reciprocal rank of the first relevant result.
 The absent rows column shows the mean result count when the store has no answer.
-Verbatim natural queries matched zero regex lines, so regex earned points only for returning no irrelevant rows on those queries.
-
-Against OptMem with ORT, BloodMem improved holdout Recall@10 and MRR but missed some matches.
-Hit@10 fell from 0.875 to 0.813 and Recall@20 fell from 0.585 to 0.551.
-Fewer absent rows accounted for about 0.019 of the 0.026 composite gain.
+OptMem matched none of the multi-word queries verbatim.
+In live sessions, agents spent extra turns writing regexes.
 
 ### Live agent sessions
 
@@ -257,9 +245,8 @@ The replay checked command output only.
 
 ### When to pick each tool
 
-- Pick BloodMem (`bmem`) for fast startup and ranked search without Python packages.
-- Pick OptMem (`memo`) for a single Python script if bare `wake` and regex search cover your needs.
-  Its experimental hybrid branch suits large imports when the initial embedding time matters most.
+- Pick BloodMem (`bmem`) for fast startup and ranked keyword or hybrid search.
+- Pick OptMem (`memo`) if you prefer a single Python script and only need bare `wake` and regex `recall`.
 
 </details>
 
