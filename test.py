@@ -1079,6 +1079,33 @@ if MODELS_ENV:
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))
     shutil.rmtree(dh)
 
+    # Partial-backfill regression: unembedded older keyword matches survive while newest rows embed
+    dp = tempfile.mkdtemp(prefix="optmem-partial-hybrid-")
+    with open(os.path.join(dp, "seed.txt"), "w", encoding="utf-8") as f:
+        f.write("2026-01-01 quokka enclosure gate needs the zirconium hinge replaced\n")
+        f.write("2026-01-02 quokka gate hinge inspection scheduled before spring\n")
+        for idx in range(2, 500):
+            f.write("2026-02-01 filler memory number %d recorded for backfill test\n" % idx)
+    check(run("import", os.path.join(dp, "seed.txt"), store=dp).returncode == 0, "partial hybrid import failed")
+    rp = run("recall", "quokka enclosure", store=dp, models=MODELS_ENV)
+    p_vec = sqlite3.connect(os.path.join(dp, ".search", "index.sqlite")).execute(
+        "SELECT count(*) FROM vec").fetchone()[0]
+    check(rp.returncode == 0 and 0 < p_vec < 500 and "hybrid search" in rp.stdout
+          and "#0 " in rp.stdout and "The 20 best matches" in rp.stdout,
+          "partial hybrid backfill (vecs=%d) applied floor prematurely:\n%s%s" % (p_vec, rp.stdout, rp.stderr))
+    shutil.rmtree(dp)
+
+    # Substring preservation under hybrid search: "graph" matches GraphQL and must not rewrite to "grape"
+    dg = tempfile.mkdtemp(prefix="optmem-sub-hybrid-")
+    run("note", "GraphQL outage broke schema traffic on port 4000", store=dg)
+    run("note", "green grape harvest started early in autumn", store=dg)
+    run("note", "purple grape varieties stored in cellar", store=dg)
+    rg = run("recall", "graph outage", store=dg, models=MODELS_ENV)
+    check(rg.returncode == 0 and "hybrid search" in rg.stdout and rg.stdout.startswith("#0 ")
+          and "#1 " not in rg.stdout and "#2 " not in rg.stdout,
+          "hybrid substring query rewrote graph to grape:\n" + rg.stdout + rg.stderr)
+    shutil.rmtree(dg)
+
 # URL parsing in search queries
 du = tempfile.mkdtemp(prefix="optmem-url-")
 with open(os.path.join(du, "seed.txt"), "w", encoding="utf-8") as f:
