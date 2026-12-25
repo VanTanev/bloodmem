@@ -379,9 +379,12 @@ test "SearchIndex.sync indexes across chunks and rolls back a failed rebuild" {
         std.sys.Fs.write(log_path(d), good)?
         assert(idx.sync()? == n)
 
-        // A log that lost its tail reports fewer records than asked for
+        // A log that lost its tail reports fewer records than asked for. In one transaction, as
+        // in sync: on its own, each insert is a commit that waits for the disk.
+        idx.db.exec("BEGIN IMMEDIATE")?
         idx.db.exec("DELETE FROM fts")?
         assert(index_records(idx, SYNC_CHUNK, n + 3)? == n - SYNC_CHUNK)
+        idx.db.exec("ROLLBACK")?
     }
 }
 
