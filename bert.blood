@@ -719,11 +719,12 @@ priv fn layer_norm_inplace(mut x: Vec<f32>, seq_len: u64, ln: LayerNormParams) {
     }
 }
 
-priv fn multi_head_attention(q: [f32], k: [f32], v: [f32], seq_len: u64, mut out_v: Vec<f32>) {
-    let blocks = (seq_len + 31) / 32
-    let padded_len = blocks * 32
-    let keys_buf = zeros_f32(padded_len * BERT_HEAD_DIM)
-    let scores_buf = zeros_f32(padded_len)
+priv fn pad_to_lanes(seq_len: u64) -> u64 {
+    (seq_len + 31) / 32 * 32
+}
+
+priv fn multi_head_attention(q: [f32], k: [f32], v: [f32], seq_len: u64, mut keys_buf: Vec<f32>, mut scores_buf: Vec<f32>, mut out_v: Vec<f32>) {
+    let padded_len = pad_to_lanes(seq_len)
     let keys_by_dim = keys_buf.items.slice_mut(0, padded_len * BERT_HEAD_DIM)
     let padded_scores = scores_buf.items.slice_mut(0, padded_len)
     for h in 0..BERT_HEADS {
@@ -735,7 +736,7 @@ priv fn multi_head_attention(q: [f32], k: [f32], v: [f32], seq_len: u64, mut out
         }
         for i in 0..seq_len {
             let i_off = i * BERT_HIDDEN + h_off
-            for c in 0..blocks {
+            for c in 0..(padded_len / 32) {
                 let dot: [simd<f32, 8>; 4] = [std.simd.f32x8.splat(0.0); 4]
                 for d in 0..BERT_HEAD_DIM {
                     let qd = std.simd.f32x8.splat(q[i_off + d])
@@ -809,6 +810,8 @@ pub fn BertEncoder.embed_one(enc: BertEncoder, text: str) -> Vec<i8> {
     let q_buf = zeros_f32(seq_len * BERT_HIDDEN)
     let k_buf = zeros_f32(seq_len * BERT_HIDDEN)
     let v_buf = zeros_f32(seq_len * BERT_HIDDEN)
+    let keys_buf = zeros_f32(pad_to_lanes(seq_len) * BERT_HEAD_DIM)
+    let scores_buf = zeros_f32(pad_to_lanes(seq_len))
     let attn_buf = zeros_f32(seq_len * BERT_HIDDEN)
     let proj_buf = zeros_f32(seq_len * BERT_HIDDEN)
     let ff_buf = zeros_f32(seq_len * BERT_INTERMEDIATE)
@@ -824,6 +827,8 @@ pub fn BertEncoder.embed_one(enc: BertEncoder, text: str) -> Vec<i8> {
             k_buf.view_of(),
             v_buf.view_of(),
             seq_len,
+            mut keys_buf,
+            mut scores_buf,
             mut attn_buf,
         )
         let (s1, z1) = dyn_quantize(attn_buf.view_of(), mut xq)

@@ -341,7 +341,7 @@ test "bert matmul_q8 gives the scalar bits for every token tail and at the int8 
     for seq_len in 1..=9 {
         let xq: Vec<i16> = []
         for i in 0..(seq_len * k_dim) {
-            xq.push(if i < k_dim { 255i16 } else { ((i * 37 + 13) % 256).to_i16() })
+            xq.push(if i < k_dim { 255i16 } else { ((i * 37 + i / k_dim * 91 + 13) % 256).to_i16() })
         }
         let want: Vec<f32> = []
         for t in 0..seq_len {
@@ -364,8 +364,10 @@ priv fn assert_attention(seq_len: u64, amp: f32) {
     let q = modular_sequence(n, 1, amp)
     let k = modular_sequence(n, 2, amp)
     let v = modular_sequence(n, 3, 2.0)
+    let stale_keys = modular_sequence(pad_to_lanes(seq_len) * BERT_HEAD_DIM, 5, 9.0)
+    let stale_scores = modular_sequence(pad_to_lanes(seq_len), 6, 9.0)
     let out_with_stale_values = modular_sequence(n, 4, 9.0)
-    multi_head_attention(q.view_of(), k.view_of(), v.view_of(), seq_len, mut out_with_stale_values)
+    multi_head_attention(q.view_of(), k.view_of(), v.view_of(), seq_len, mut stale_keys, mut stale_scores, mut out_with_stale_values)
     assert_same_bits(out_with_stale_values.view_of(), scalar_attention(q.view_of(), k.view_of(), v.view_of(), seq_len).view_of())
 }
 
@@ -382,12 +384,13 @@ test "bert attention gives the scalar bits for every length class and score rang
 }
 
 priv const SAMPLE_STEP_PRIME: u64 = 4099
+priv const F32_PATTERNS: u64 = 0x1_0000_0000
 
 @overflow(wrap)
 priv fn sweep_mismatches(start: u64, step: u64) -> u64 {
     let bad: u64 = 0
     let bits = start
-    while bits < 0x1_0000_0000 {
+    while bits < F32_PATTERNS {
         let v = std.f32.from_bits(bits.to_u32())
         if v == v {
             let want = 0.5 * v * (1.0 + std.f32.erf(v * BERT_INV_SQRT2))
@@ -410,8 +413,10 @@ test "bert gelu_branchless and exp_nonpos_branchless give the std bits for every
         let step = SAMPLE_STEP_PRIME
         if std.sys.Env.var("BLOODMEM_SWEEP") is .Some(shard) {
             let parts = shard.split("/")
+            assert(parts.len() == 2)
             start = std.num.parse_u64(parts[0])?
             step = std.num.parse_u64(parts[1])?
+            assert(start < step && step <= F32_PATTERNS)
         }
         assert(sweep_mismatches(start, step) == 0)
     }
