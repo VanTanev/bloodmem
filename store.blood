@@ -884,7 +884,7 @@ priv fn read_span(fd: std.os.Fd, rec: u64, first: u64, count: u64) -> RecordSpan
     RecordSpan { first: first, rec: rec, raw: std.bytes.Bytes.into_vec(move buf) }
 }
 
-priv fn RecordSpan.get(s: RecordSpan, idx: u64) -> Option<[u8]> {
+priv fn RecordSpan.as_record(s: RecordSpan, idx: u64) -> Option<[u8]> {
     if idx < s.first || idx - s.first >= s.raw.len() / s.rec {
         return .None
     }
@@ -930,7 +930,7 @@ priv fn read_log_clusters(d: str, ids: [u64]) -> Map<u64, Vec<u8>> needs { std.s
         }
         let span = read_span(fd, LOG_REC, first, order[end - 1] + 1 - first)
         for k in at..end {
-            if span.get(order[k]) is .Some(raw) {
+            if span.as_record(order[k]) is .Some(raw) {
                 raws.insert(order[k], raw.to_vec())
             }
         }
@@ -944,27 +944,23 @@ priv fn read_log_clusters(d: str, ids: [u64]) -> Map<u64, Vec<u8>> needs { std.s
 /// A run is read when its first block is asked for, and each record is decoded when it is asked
 /// for, so failures come in the order of the blocks.
 pub struct CoverReader {
+    pub blocks: Vec<Block>,
     priv dir: str,
-    priv blocks: Vec<Block>,
     /// The grouped read of `blocks[from..to]`.
     priv span: RecordSpan,
     priv from: u64,
     priv to: u64,
 }
 
-pub fn CoverReader.new(d: str, blocks: [Block]) -> CoverReader {
-    let own: Vec<Block> = Vec.with_capacity(blocks.len())
-    for blk in blocks {
-        own.push(blk)
-    }
-    CoverReader { dir: d.clone(), blocks: own, span: RecordSpan { first: 0, rec: LOG_REC, raw: [] }, from: 0, to: 0 }
+pub fn CoverReader.from_blocks(d: str, move blocks: Vec<Block>) -> CoverReader {
+    CoverReader { dir: d.clone(), blocks: move blocks, span: RecordSpan { first: 0, rec: LOG_REC, raw: [] }, from: 0, to: 0 }
 }
 
 /// The memory at `blocks[i]`, a block of size 1. Fails as `log_get` would.
 pub fn CoverReader.memory(mut r: CoverReader, i: u64) -> MemoryRecord needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     r.fetch(i)
     let id = r.blocks[i].lo
-    if r.span.get(id) is .Some(raw) {
+    if r.span.as_record(id) is .Some(raw) {
         decode_log_record(raw)?
     } else {
         log_get(r.dir, id)?
@@ -975,7 +971,7 @@ pub fn CoverReader.memory(mut r: CoverReader, i: u64) -> MemoryRecord needs { st
 pub fn CoverReader.summary(mut r: CoverReader, me: str, i: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     r.fetch(i)
     let blk = r.blocks[i]
-    if r.span.get(blk.lo / (blk.hi - blk.lo)) is .Some(raw) {
+    if r.span.as_record(blk.lo / (blk.hi - blk.lo)) is .Some(raw) {
         decode_tree_record(raw, me, blk.lo, blk.hi)?
     } else {
         tree_get(r.dir, me, blk.lo, blk.hi)?

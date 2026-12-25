@@ -386,10 +386,9 @@ priv fn cmd_wake(d: str, me: str, cfg: Config, args: [str]) -> u8 needs { std.sy
     }
     let lines: Vec<str> = []
     let shown: Set<u64> = Set.new()
-    let blocks = cover(total, budget)
-    let reader = CoverReader.new(d, blocks.view_of())
-    for i in 0..blocks.len() {
-        let blk = blocks[i]
+    let reader = CoverReader.from_blocks(d, cover(total, budget))
+    for i in 0..reader.blocks.len() {
+        let blk = reader.blocks[i]
         if blk.hi - blk.lo == 1 {
             let rec = reader.memory(i)?
             lines.push("#${rec.id} ${rec.date} ${rec.text}")

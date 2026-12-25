@@ -436,7 +436,7 @@ priv layer ProbedFs: std.sys.Fs needs { std.sys.Fs, FsProbe } {
 /// its message. `grouped` picks `CoverReader`; otherwise each block has its own open and read.
 priv fn cover_outcome(d: str, blocks: [Block], grouped: bool) -> str needs { std.sys.Env, std.sys.Fs } {
     let out = std.bytes.Bytes.new()
-    let reader = CoverReader.new(d, blocks)
+    let reader = CoverReader.from_blocks(d, blocks.to_vec())
     let res = try {
         for i in 0..blocks.len() {
             let blk = blocks[i]
@@ -554,13 +554,13 @@ test "grouped search hits share one open, bound each read, and fail as single re
         // Rank order in, rank order out; the far pair needs a second read, all share one open.
         let ids: Vec<u64> = [3010, 5, 3000, 9]
         FsProbe.set_state(ProbeState {})
-        assert(hits_outcome(d, ids.view_of(), true) == "memory 3010\nmemory 5\nmemory 3000\nmemory 9")
+        let healthy = "memory 3010\nmemory 5\nmemory 3000\nmemory 9"
+        assert(hits_outcome(d, ids.view_of(), true) == healthy)
         assert(FsProbe.state().opens == 1 && FsProbe.state().reads == 2)
 
         // An unreadable record between two hits is nobody's problem.
         FsProbe.set_state(ProbeState { bad_byte: .Some(7 * LOG_REC) })
-        assert(hits_outcome(d, ids.view_of(), true) == hits_outcome(d, ids.view_of(), false))
-        assert(hits_outcome(d, ids.view_of(), true).ends_with("memory 9"))
+        assert(hits_outcome(d, ids.view_of(), true) == healthy)
 
         // Several bad hits: the first one in rank order is reported, whatever its position.
         FsProbe.set_state(ProbeState { bad_byte: .Some(9 * LOG_REC) })
