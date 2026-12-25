@@ -46,7 +46,7 @@ priv fn recall_regex_matches(pat: CompiledRecallRegex, rec: MemoryRecord, me: st
 priv fn RecallRequest.shown_query(req: RecallRequest) -> str {
     match req.mode {
         .Regex => escape_controls(req.query),
-        .Search => std.text.join(std.text.split_whitespace(req.query), " "),
+        .Search => one_line(req.query),
     }
 }
 
@@ -80,9 +80,11 @@ pub fn RecallRequest.command(req: RecallRequest, me: str, page: Option<str>) -> 
     command_line(me, args.view_of())
 }
 
-priv fn RecallRequest.with_bytes(req: RecallRequest, bytes: u64) -> RecallRequest {
+/// The same page as `req` with a byte cap, which `--full` does not take.
+pub fn RecallRequest.with_bytes(req: RecallRequest, bytes: u64) -> RecallRequest {
     let out = req.clone()
     out.bytes = .Some(bytes)
+    out.full = false
     out
 }
 
@@ -290,7 +292,7 @@ pub fn Listing.empty_result(l: Listing) -> str {
         out.push("To search all dates, run: ${all_dates.command(l.me, .None)}")
     }
     if l.total == 0 {
-        out.push("The store has no memories yet. Record the first with: ${handover(l.me, "note", "<one line>")}")
+        out.push("The store has no memories yet. Record the first with: ${handover(l.me, "note", FIRST_PLACEHOLDER)}")
     } else if is_sensitive_query(l.req.query) {
         out.push("Try a word that names the topic, like: ${command_line(l.me, ["recall", "--search", "proxy rotation"])}")
     } else if l.req.mode == RecallMode.Regex {
@@ -300,6 +302,38 @@ pub fn Listing.empty_result(l: Listing) -> str {
         out.push("Try broader words or run: ${exact_phrase_command(l.me, l.req.shown_query())}")
     }
     std.text.join(out, "\n")
+}
+
+/// Refuses `--bytes $cap` with the command of the same page at a size that holds `need` bytes.
+priv fn Listing.too_small(l: Listing, cap: u64, need: u64, part_chars: u64) -> AppError {
+    if need > part_chars {
+        return AppError {
+            message: "PART_CHARS=$part_chars is too small for --bytes: this page needs at least $need bytes. Run: ${l.me} config PART_CHARS=$need",
+        }
+    }
+    let page: Option<str> = if l.req.page is .Some(c) { .Some(c.to_str()) } else { .None }
+    AppError {
+        message: "--bytes $cap is too small: this page needs at least $need bytes. Run: ${l.req.with_bytes(need).command(l.me, page)}",
+    }
+}
+
+/// Renders the scoped zero within the byte cap `output`.
+pub fn Listing.empty_page(l: Listing, output: Option<u64>, part_chars: u64) -> str fails { AppError } {
+    let text = l.empty_result()
+    let .Some(cap) = output else {
+        return text
+    }
+    if text.len() < cap {
+        return text
+    }
+    let need = text.len() + 1
+    // The size is part of the printed commands, so repeat until its digits settle.
+    for _ in 0..4 {
+        let sized = l.clone()
+        sized.req.bytes = .Some(need)
+        need = std.num.max(need, sized.empty_result().len() + 1)
+    }
+    fail l.too_small(cap, need, part_chars)
 }
 
 /// Limits of one page. `output` also covers the header, commands, and newlines.
@@ -395,15 +429,7 @@ pub fn Listing.page(l: Listing, offset: u64, rows: [str], budget: PageBudget) ->
         }
     }
     let need = l.min_bytes(offset, rows[0])
-    if need > budget.body_bytes {
-        fail AppError {
-            message: "PART_CHARS=${budget.body_bytes} is too small for --bytes: this page needs at least $need bytes. Run: ${l.me} config PART_CHARS=$need",
-        }
-    }
-    let page: Option<str> = if l.req.page is .Some(c) { .Some(c.to_str()) } else { .None }
-    fail AppError {
-        message: "--bytes $cap is too small: this page needs at least $need bytes. Run: ${l.req.with_bytes(need).command(l.me, page)}",
-    }
+    fail l.too_small(cap, need, budget.body_bytes)
 }
 
 pub fn Listing.full_text(l: Listing, rows: [str]) -> str {
@@ -522,7 +548,8 @@ pub fn recall_text(d: str, me: str, config: Config, req: RecallRequest) -> str n
     let listing = run_listing(d, me, req)?
     let offset = listing.start()?
     if listing.ids.is_empty() {
-        return listing.empty_result()
+        let output: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, config.part_chars)) } else { .None }
+        return listing.empty_page(output, config.part_chars)?
     }
     if req.full {
         let all = PageBudget { body_bytes: std.u64.MAX, rows: std.u64.MAX, output: .None }

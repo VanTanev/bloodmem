@@ -21,9 +21,26 @@ priv fn temp_dir_base() -> str needs { std.sys.Env } {
     std.path.temp_base_of_in(flavor, from_env)
 }
 
+/// Removes a handoff file that its reader will never hear about. Returns whether it is gone,
+/// which callers may ignore, because the failure that led here is the one to report.
+pub fn drop_handoff(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 /// Writes `text` to a new file that only this user can read, and returns its path.
+/// A failure leaves no file behind.
 pub fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let base = temp_dir_base()
+    if redact(base) != base {
+        fail AppError {
+            message: "The temporary folder ${echo_input(base)} cannot be printed, so the output was not written there. Set TMPDIR to another folder.",
+        }
+    }
     let (pid, seed0) = std.sys.Fs.temp_seed(prefix)
     let seed = seed0
     let body = std.bytes.of_str(text)
@@ -37,6 +54,7 @@ pub fn write_handoff(prefix: str, text: str) -> str needs { std.sys.Env, std.sys
                 let wr = try { std.sys.Fs.write_all(fd, body.view_of())? }
                 std.sys.Fs.close_quiet(move fd)
                 if wr is .Err(e) {
+                    let _ = drop_handoff(full)
                     fail io_app_error(e, full)
                 }
                 return full

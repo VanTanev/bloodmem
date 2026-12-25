@@ -108,7 +108,7 @@ priv fn task_lines(
 priv fn wake_command(me: str, task: Option<str>, bytes: Option<u64>) -> str {
     let args: Vec<str> = ["wake"]
     if task is .Some(t) {
-        let shown = if is_sensitive(t) { "<the same task>" } else { t }
+        let shown = if is_sensitive_query(t) { "<the same task>" } else { t }
         if shown.starts_with("-") {
             args.push("--for=$shown")
         } else {
@@ -184,20 +184,68 @@ priv fn build_body(
 pub struct WakeOutput {
     pub text: str,
     pub warning: Option<str>,
+    /// The file that `text` points to.
+    pub handoff: Option<str>,
 }
 
-priv fn handoff_part(
-    text: str,
-    me: str,
-    again: str,
-    frame: WakeFrame,
-    k: u64,
-    rows: u64,
-) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let path = write_handoff("bloodmem-wake-", "$text\n") catch {
-        AppError { message } => fail AppError { message: "$message\nTo print the parts instead, run: $again --bytes 7500" }
+/// Digests the rows and the page breaks, which every part of one wake must share.
+priv fn plan_digest(parts: [Vec<str>]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for rows in parts {
+        for row in rows {
+            buf.push_str(row)
+            buf.push_byte(10u8)
+        }
+        buf.push_byte(12u8)
     }
+    hex_sha1(buf.view_of())
+}
+
+/// The name of one wake: its task, its size limit, and its memory count.
+priv fn plan_key(total: u64, task: Option<str>, bytes: Option<u64>) -> str {
+    let limit = if bytes is .Some(n) { "$n" } else { "none" }
+    let topic = if task is .Some(t) { "for $t" } else { "bare" }
+    let buf = std.bytes.of_str("$total\n$limit\n$topic")
+    hex_sha1(buf.view_of())
+}
+
+/// Part 1 leaves its digest here. Wakes share 256 slots, so the cache stays small.
+priv fn plan_path(d: str, key: str) -> str {
+    std.path.join(std.path.join(d, SEARCH_DIR), "wake-${key[0..2]}")
+}
+
+/// Returns whether part 1 could leave its digest. A read-only store still wakes, and its next part
+/// then warns that it could not compare.
+priv fn save_plan(d: str, key: str, plan: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(d, SEARCH_DIR))?
+        std.sys.Fs.write(plan_path(d, key), std.bytes.of_str("$key $plan\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// The digest that part 1 of the wake `key` left, unless another wake took its slot.
+priv fn saved_plan(d: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let line = std.sys.Fs.read_text(plan_path(d, key)) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let fields = std.text.split_whitespace(line)
+    if fields.len() == 2 && fields[0] == key { .Some(fields[1].clone()) } else { .None }
+}
+
+priv fn handoff_note(path: str, text: str, frame: WakeFrame, k: u64, rows: u64) -> str {
     "Not awake yet. Part $k of ${frame.parts} (${plural(rows, "line")}, ${plural(frame.total, "memory")}, ${text.len() + 1} bytes) was written to:\n  $path\nRead the entire file with read_file before doing anything else."
+}
+
+/// Refuses `--bytes $cap` with the wake command that has room for `needed` bytes.
+priv fn too_small(me: str, task: Option<str>, cap: u64, needed: u64, config: Config) -> AppError {
+    if needed > config.part_chars {
+        return AppError { message: "PART_CHARS=${config.part_chars} is too small for --bytes: this wake needs at least $needed bytes. Run: $me config PART_CHARS=$needed" }
+    }
+    AppError { message: "--bytes $cap is too small: this wake needs at least $needed bytes. Run: ${wake_command(me, task, .Some(needed))}" }
 }
 
 pub fn wake_text(
@@ -223,10 +271,14 @@ pub fn wake_text(
         if k > 1 {
             fail AppError { message: "No part $k: the memory has 1 part. Run: $again" }
         }
-        return WakeOutput {
-            text: "No memories yet. Record the first with:\n${handover(me, "note", "<one line>")}\nYou are awake.",
-            warning: .None,
+        let text = "No memories yet. Record the first with:\n${handover(me, "note", FIRST_PLACEHOLDER)}\nYou are awake."
+        if req.bytes is .Some(n) {
+            let cap = std.num.min(n, config.part_chars)
+            if text.len() + 1 > cap {
+                fail too_small(me, task, cap, text.len() + 1, config)
+            }
         }
+        return WakeOutput { text: text, warning: .None, handoff: .None }
     }
     let body = build_body(d, me, config, total, task, k, again)?
     let longest: u64 = 0
@@ -265,6 +317,19 @@ pub fn wake_text(
         paginate(body.lines.view_of(), row_cap, config.part_lines)
     }
     frame.parts = parts.len()
+    let warning: Option<str> = .None
+    let key = plan_key(total, task, req.bytes)
+    if k > 1 {
+        if saved_plan(d, key) is .Some(plan) {
+            if plan != plan_digest(parts.view_of()) {
+                fail AppError { message: "The memory context changed after part 1 was printed, so part $k no longer lines up with it. Start again at part 1. Run: $again" }
+            }
+        } else if req.total is .Some(_) {
+            warning = .Some("Could not check that part $k continues the part 1 you read. If a line number is missing, start again. Run: $again")
+        }
+    } else if parts.len() > 1 {
+        let _ = save_plan(d, key, plan_digest(parts.view_of()))
+    }
     if k > parts.len() {
         fail AppError { message: "No part $k: the memory has ${plural(parts.len(), "part")}. Run: $again" }
     }
@@ -281,21 +346,25 @@ pub fn wake_text(
             text.push(if has_room { "\n\n$nap" } else { "\n$short_nap" })
         }
     }
-    let warning: Option<str> = .None
     if body.search_error is .Some(message) {
         warning = .Some("Search for your task failed: $message\nThe memory cover was delivered without it. To search again, run: ${topic_search_command(me, task ?? "<topic words>", .None)}")
     }
     if use_files || (agy && text.len() > AGY_STDOUT_CHARS) {
-        let note = handoff_part(text, me, again, frame, k, rows)?
-        if output_cap is .Some(cap) {
-            if note.len() + 1 > cap {
-                if needed > config.part_chars {
-                    fail AppError { message: "PART_CHARS=${config.part_chars} is too small for --bytes: this wake needs at least $needed bytes. Run: $me config PART_CHARS=$needed" }
-                }
-                fail AppError { message: "--bytes $cap is too small: this wake needs at least $needed bytes. Run: ${wake_command(me, task, .Some(needed))}" }
+        let path = write_handoff("bloodmem-wake-", "$text\n") catch {
+            AppError { message } => {
+                // A long task can need more than the usual size, because every part repeats it.
+                let size = std.num.max(7500, needed)
+                fail AppError { message: "$message\nTo print the parts instead, run: ${wake_command(me, task, .Some(size))}" }
             }
         }
-        return WakeOutput { text: note, warning: warning }
+        let note = handoff_note(path, text, frame, k, rows)
+        if output_cap is .Some(cap) {
+            if note.len() + 1 > cap {
+                let _ = drop_handoff(path)
+                fail too_small(me, task, cap, needed, config)
+            }
+        }
+        return WakeOutput { text: note, warning: warning, handoff: .Some(path) }
     }
-    WakeOutput { text: text, warning: warning }
+    WakeOutput { text: text, warning: warning, handoff: .None }
 }

@@ -654,7 +654,7 @@ test "a cursor of other results or a damaged cursor is refused" {
     assert(digest != listing_digest("/other", 47, "last", base, [1, 2]))
     assert(digest != listing_digest("/store", 48, "last", base, [1, 2]))
     assert(digest != listing_digest("/store", 47, "replaced", base, [1, 2]))
-    for bad in ["", "20", "20.47", "0.47.0123456789abcdef", "20.47.0123", "20.47.0123456789abcdef.1"] {
+    for bad in ["", "20", "20.47", "0.47.0123456789abcdef", "20.47.0123", "20.47.0123456789abcdef.1", "20.47.0123456789abcdeg", "20.47.0123456789ABCDEF"] {
         assert(parse_cursor(bad) is .None)
     }
 }
@@ -696,6 +696,11 @@ test "printed commands quote for POSIX shells and for PowerShell" {
     assert(me == "& \"$$env:USERPROFILE\\.bloodmem\\bmem.exe\"")
     assert(powershell_tool("D:/it's/bmem.exe", "C:\\Users\\ivan") == "& 'D:\\it''s\\bmem.exe'")
     assert(powershell_tool("C:/Users/ivanka/bmem.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivanka\\bmem.exe'")
+    // A quote in the suffix would end the double-quoted form, so the absolute path is used.
+    for quote in ["\"", "\u{201C}", "\u{201D}", "\u{201E}"] {
+        assert(powershell_tool("C:/Users/ivan/a${quote}b/bmem.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivan\\a${quote}b\\bmem.exe'")
+    }
+    assert(powershell_tool("C:/Users/ivan/it’s/bmem.exe", "C:\\Users\\ivan") == "& \"$$env:USERPROFILE\\it’s\\bmem.exe\"")
     assert(Shell.PowerShell.command(me, ["recall", "--regex", "deepseek|opencode"]) == "$me recall --regex 'deepseek|opencode'")
     assert(Shell.PowerShell.handover(me, "note", "Keep the proxy's $$id `x` ’q’.") == "$me note 'Keep the proxy''s $$id `x` ’’q’’.'")
     assert(Shell.PowerShell.command(me, ["nap", "16-31", ""]) == "$me nap 16-31 ''")
@@ -726,6 +731,11 @@ test "printed input hides credentials and control characters" {
     assert(echo_input(token) == REDACTED)
     assert(echo_input(token.replace("_", "\\_")) == REDACTED)
     assert(redact("the proxy uses managed identity") == "the proxy uses managed identity")
+    assert(redact("${token[0..9]}\u{1b}${token[9..token.len()]}") == REDACTED)
+    assert(redact("a\tb\u{1b}[2J\n") == "a\tb\\x1b[2J\\n")
+    assert(one_line(" a\u{7}b \n c ") == "a b c")
+    assert(MemoryRecord { id: 3, date: token, text: "row" }.shown() == "#3 [invalid date] [redacted]")
+    assert(MemoryRecord { id: 3, date: "soon", text: "row" }.shown() == "#3 [invalid date] soon row")
     assert(echo_input("a\tb\u{1b}[0m\n") == "a\\tb\\x1b[0m\\n")
     assert(echo_input(std.text.repeat("é", 150)).ends_with("... (cut, 300 bytes)"))
 }

@@ -15,6 +15,10 @@ pub const DEFAULT_ENTRY_CHARS: u64 = 280
 pub const DEFAULT_PART_CHARS: u64 = 25000
 pub const DEFAULT_PART_LINES: u64 = 500
 
+/// What a printed command shows where the caller's own line belongs. Neither can be saved.
+pub const LINE_PLACEHOLDER: str = "<your line>"
+pub const FIRST_PLACEHOLDER: str = "<one line>"
+
 /// User-facing command failure reported on stderr with exit code 1.
 @derive(std.Eq, std.Show)
 pub struct AppError {
@@ -35,6 +39,8 @@ pub struct Config {
 pub fn Config.target_words(c: Config) -> u64 {
     c.entry_chars / BYTES_PER_ENGLISH_WORD
 }
+
+priv const INVALID_DATE: str = "[invalid date]"
 
 /// One decoded record from `LOG.txt`.
 @derive(std.Eq, std.Show)
@@ -455,6 +461,9 @@ pub fn check_memory_text(raw: str, config: Config) -> str fails { AppError } {
             message: "Too long: $n bytes, $over over the limit of ${config.entry_chars}. Cut about ${plural(cut, "word")}.",
         }
     }
+    if text == LINE_PLACEHOLDER || text == FIRST_PLACEHOLDER {
+        fail AppError { message: "$text stands for your own line. Replace it." }
+    }
     let is_cred = has_credential(text) catch {
         CredentialError { detail } => fail AppError {
             message: "Could not verify credential safety ($detail). Refusing to save.",
@@ -538,9 +547,9 @@ pub fn read_overrides(d: str) -> Map<str, u64> needs { std.sys.Env, std.sys.Fs }
             }
             fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
         }
-        std.Malformed { .. } => fail AppError { message: "${pretty_path(p)} is not UTF-8 text." },
+        std.Malformed { .. } => fail AppError { message: "${redact(pretty_path(p))} is not UTF-8 text." },
     }
-    let pretty_p = pretty_path(p)
+    let pretty_p = redact(pretty_path(p))
     let lines = splitlines_py(content)
     for idx in 0..lines.len() {
         let raw = lines[idx]
@@ -694,8 +703,17 @@ pub fn repair_file(path: str, rec: u64) needs { std.sys.Env, std.sys.Fs } fails 
     }
 }
 
+/// The date of a memory for a message. Another tool may have written anything there.
+pub fn MemoryRecord.shown_date(rec: MemoryRecord) -> str {
+    if is_calendar_date(rec.date) { rec.date.clone() } else { INVALID_DATE }
+}
+
 /// Renders a memory as `#ID YYYY-MM-DD text`, with a credential from an older tool replaced.
+/// A field that is no date is shown as part of the text.
 pub fn MemoryRecord.shown(rec: MemoryRecord) -> str {
+    if !is_calendar_date(rec.date) {
+        return "#${rec.id} $INVALID_DATE ${redact("${rec.date} ${rec.text}")}"
+    }
     "#${rec.id} ${rec.date} ${redact(rec.text)}"
 }
 
@@ -818,7 +836,7 @@ priv fn log_append_inner(
             let prev = log_get(d, base - 1)?
             if items[0].date < prev.date {
                 fail AppError {
-                    message: "line $line_no: date ${items[0].date} precedes the previous memory (${prev.date}).",
+                    message: "line $line_no: date ${items[0].date} precedes the previous memory (${prev.shown_date()}).",
                 }
             }
         }
@@ -1081,7 +1099,7 @@ pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, pending: u64, bri
     }
     let sep = if brief { ", " } else { ".\n" }
     let sub = "nap $lo-${hi - 1}"
-    let order = handover(me, sub, "<your line>")
+    let order = handover(me, sub, LINE_PLACEHOLDER)
     "${plural(pending, "compression")} pending. This one is $lo-${hi - 1}.\nDistill memories #$lo-${hi - 1} (${hi - lo} memories) into one line of at most ${config.target_words()} words (bmem refuses more than ${config.entry_chars} bytes)$sep$rules\n$body\n\nRun: $order"
 }
 

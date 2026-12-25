@@ -119,6 +119,7 @@ pub fn command_table() -> Vec<CommandSpec> {
             details: [
                 "PART  the part to print, from 1. The default is 1.",
                 "T     the number of memories to wake with, from 0 to the current count, so that parts stay stable.",
+                "The matches for TASK are the best ones by rank, listed oldest first, so their order says nothing about rank.",
                 "Read every part until you see \"You are awake.\" If a tool cuts the output, start again at part 1 with --bytes 7500.",
             ],
             examples: [["wake"], ["wake", "--for", "proxy rotation"], ["wake", "--for", "proxy rotation", "--bytes", "7500", "2", "296"]],
@@ -175,7 +176,8 @@ pub fn command_table() -> Vec<CommandSpec> {
                 "WORD...  the words, joined by one space. A pattern matches the whole row: #ID YYYY-MM-DD text.",
                 "Without --search or --regex, text with regex syntax or without a two-letter word runs as a regex.",
                 "To finish a sweep, run each printed continuation until \"End of ranked results.\" or \"End of regex matches.\"",
-                "A ranked list holds the candidates that search kept, not every relevant memory, so also sweep with --regex.",
+                "A ranked list is best first, unlike the oldest-first matches of wake --for.",
+                "It holds the candidates that search kept, not every relevant memory, so also sweep with --regex.",
                 "--limit and --bytes may change between pages.",
             ],
             examples: [["recall", "--search", "--limit", "50", "proxy rotation"], ["recall", "--regex", "proxy|gateway"]],
@@ -336,10 +338,66 @@ priv fn ParsedArgs.has(p: ParsedArgs, flag: str) -> bool {
     p.values.contains(flag)
 }
 
-priv fn unknown_option(spec: CommandSpec, token: str, me: str) -> AppError {
-    let msg = "${echo_input(token)} is not an option of ${spec.name}. Options: ${spec.option_names()}. Run: ${spec.example(me)}"
+/// Whether `args` asks only for a check, so that a retry must ask for one too.
+priv fn is_check(args: [str]) -> bool {
+    for a in args {
+        if a == "--" {
+            return false
+        }
+        if a == "--check" {
+            return true
+        }
+    }
+    false
+}
+
+/// The arguments of `args` that a retry with a new line of text repeats, or `.None` when nap has no block.
+priv fn CommandSpec.text_target(spec: CommandSpec, args: [str], with_check: bool) -> Option<str> {
+    let target = if with_check { "${spec.name} --check" } else { spec.name.clone() }
+    if spec.name != "nap" {
+        return .Some(target)
+    }
+    for a in args {
+        if (try parse_block_id(a)).is_ok() {
+            return .Some("$target $a")
+        }
+    }
+    .None
+}
+
+/// The command to run after a refused call. Run as printed, it changes no memory, summary, or size.
+priv fn CommandSpec.retry(spec: CommandSpec, args: [str], me: str) -> str {
+    match spec.name {
+        "note" | "nap" => {
+            let .Some(target) = spec.text_target(args, is_check(args)) else {
+                return "$me nap"
+            }
+            handover(me, target, LINE_PLACEHOLDER)
+        }
+        "config" => "$me config",
+        "zoom" | "forget" | "import" => "$me ${spec.name} --help",
+        _ => spec.example(me),
+    }
+}
+
+/// Shows where `--` goes. The sample text is only ever checked, not saved.
+priv fn CommandSpec.dash_hint(spec: CommandSpec, args: [str], me: str) -> str {
+    let hint = "\nFor text that starts with a dash, put -- before it."
+    let sample = host_shell().quote("-O2 is on")
+    if spec.name == "recall" {
+        return "$hint Run: $me recall -- $sample"
+    }
+    let .Some(target) = spec.text_target(args, true) else {
+        return "$hint Give the block that nap asks for, like: nap <lo>-<hi> -- TEXT"
+    }
+    let drop = if is_check(args) { "" } else { "\nTo save the text, leave out --check." }
+    "$hint Run: $me $target -- $sample$drop"
+}
+
+priv fn unknown_option(spec: CommandSpec, token: str, args: [str], me: str) -> AppError {
+    let msg = "${echo_input(token)} is not an option of ${spec.name}. Options: ${spec.option_names()}. Run: ${spec.retry(args, me)}"
     if spec.takes_text {
-        msg.push("\nFor text that starts with a dash, put -- before it. Run: $me ${spec.name} -- ${host_shell().quote("-O2 is on")}")
+        msg.push(spec.dash_hint(args, me))
     } else if spec.option("--for") is .Some(_) {
         msg.push("\nFor a task that starts with a dash, use --for=TASK. Run: $me ${spec.name} ${host_shell().quote("--for=-O2 build")}")
     }
@@ -375,11 +433,11 @@ priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails 
         }
         let flag = token[0..eq].clone()
         let .Some(opt) = spec.option(flag) else {
-            fail unknown_option(spec, token, me)
+            fail unknown_option(spec, token, args, me)
         }
         if opt.value.is_empty() {
             if eq < token.len() {
-                fail AppError { message: "$flag takes no value, but got ${echo_input(token)}. Run: ${spec.example(me)}" }
+                fail AppError { message: "$flag takes no value, but got ${echo_input(token)}. Run: ${spec.retry(args, me)}" }
             }
             values.insert(move flag, "")
             continue
@@ -392,13 +450,14 @@ priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails 
             value = token[eq + 1..token.len()].clone()
         } else if i < args.len() {
             let next = args[i]
-            let is_option = is_dashed(next) && !is_ascii_digits(next[1..2])
+            // A negative number is a wrong value, not an option.
+            let is_option = is_dashed(next) && (next.byte(1) < 48u8 || next.byte(1) > 57u8)
             if is_option && next != "--" && next != "-h" && next != "--help" {
                 let next_eq = next.find("=") catch {
                     NotFound { .. } => next.len()
                 }
                 if spec.option(next[0..next_eq]) is .None {
-                    fail unknown_option(spec, next, me)
+                    fail unknown_option(spec, next, args, me)
                 }
             }
             if !is_option {
@@ -441,9 +500,19 @@ pub fn PageCursor.to_str(cursor: PageCursor) -> str {
     "${cursor.offset}.${cursor.total}.${cursor.digest}"
 }
 
+priv fn is_lower_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn parse_cursor(raw: str) -> Option<PageCursor> {
     let fields = raw.split(".")
-    if fields.len() != 3 || fields[2].len() != CURSOR_DIGEST_LEN {
+    if fields.len() != 3 || fields[2].len() != CURSOR_DIGEST_LEN || !is_lower_hex(fields[2]) {
         return .None
     }
     let .Some(offset) = parse_positive_u64(fields[0]) else {
@@ -508,6 +577,12 @@ priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest
             mode = RecallMode.Regex
         }
     }
+    if mode == RecallMode.Search {
+        query = one_line(query)
+        if query.is_empty() {
+            fail AppError { message: "recall needs words or a pattern. Run: ${spec.example(me)}" }
+        }
+    }
     let since = p.values.get_cloned("--since")
     if since is .Some(date) {
         if !is_calendar_date(date) {
@@ -542,22 +617,22 @@ priv fn parse_config(p: ParsedArgs, me: str) -> Vec<ConfigChange> fails { AppErr
     for a in p.operands {
         let eq = a.find("=") catch {
             NotFound { .. } => fail AppError {
-                message: "${echo_input(a)} is not an assignment. Use NAME=N, or NAME= for the default. Names: ${knob_names_csv()}. Run: $me config FOR_LINES=90",
+                message: "${echo_input(a)} is not an assignment. Use NAME=N, or NAME= for the default. Names: ${knob_names_csv()}. Run: $me config",
             }
         }
         let name = std.text.ascii_upper_str(a[0..eq].trim())
         if !is_valid_knob(name) {
-            fail AppError { message: "${echo_input(a[0..eq])} is not a size. Names: ${knob_names_csv()}. Run: $me config FOR_LINES=90" }
+            fail AppError { message: "${echo_input(a[0..eq])} is not a size. Names: ${knob_names_csv()}. Run: $me config" }
         }
         if !seen.insert(name.clone()) {
-            fail AppError { message: "$name is given twice. Give it once. Run: $me config FOR_LINES=90" }
+            fail AppError { message: "$name is given twice. Give it once. Run: $me config" }
         }
         let raw = a[eq + 1..a.len()].trim()
         let value: Option<u64> = if raw.is_empty() {
             .None
         } else {
             .Some(validate_knob(name, raw, "") catch {
-                AppError { message } => fail AppError { message: "$message Run: $me config $name=${default_knob(name)}" }
+                AppError { message } => fail AppError { message: "$message Run: $me config" }
             })
         }
         out.push(ConfigChange { name: name, value: value })
@@ -565,19 +640,19 @@ priv fn parse_config(p: ParsedArgs, me: str) -> Vec<ConfigChange> fails { AppErr
     out
 }
 
-priv fn only_operand(spec: CommandSpec, p: ParsedArgs, what: str, me: str) -> str fails { AppError } {
+priv fn only_operand(spec: CommandSpec, p: ParsedArgs, args: [str], what: str, me: str) -> str fails { AppError } {
     if p.operands.len() == 1 {
         if p.operands[0].trim().is_empty() {
-            fail AppError { message: "${spec.name} got a blank argument, but needs a $what. Run: ${spec.example(me)}" }
+            fail AppError { message: "${spec.name} got a blank argument, but needs a $what. Run: ${spec.retry(args, me)}" }
         }
         return p.operands[0].clone()
     }
-    fail AppError { message: "${spec.name} needs exactly one $what, but got ${p.operands.len()}. Run: ${spec.example(me)}" }
+    fail AppError { message: "${spec.name} needs exactly one $what, but got ${p.operands.len()}. Run: ${spec.retry(args, me)}" }
 }
 
 priv fn block_operand(spec: CommandSpec, raw: str, me: str) -> Block fails { AppError } {
     parse_block_id(raw) catch {
-        AppError { message } => fail AppError { message: "$message Run: ${command_line(me, spec.examples[spec.examples.len() - 1].view_of())}" }
+        AppError { message } => fail AppError { message: "$message Run: $me ${if spec.name == "nap" { "nap" } else { "wake" }}" }
     }
 }
 
@@ -604,26 +679,26 @@ pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
     let p = split_args(spec, rest, me)?
     match name {
         "wake" => Command.Wake(parse_wake(spec, p, me)?),
-        "note" => Command.Note(only_operand(spec, p, "line of text, quoted as one argument", me)?, p.has("--check")),
+        "note" => Command.Note(only_operand(spec, p, rest, "line of text, quoted as one argument", me)?, p.has("--check")),
         "nap" => {
             if p.operands.is_empty() && !p.has("--check") {
                 return Command.NextNap
             }
             if p.operands.len() != 2 {
                 fail AppError {
-                    message: "nap needs a block and one line of text, quoted as one argument, but got ${p.operands.len()} operands. Run: ${command_line(me, spec.examples[1].view_of())}\nTo see the next compression, run: $me nap",
+                    message: "nap needs a block and one line of text, quoted as one argument, but got ${p.operands.len()} operands. Run: ${spec.retry(rest, me)}\nTo see the next compression, run: $me nap",
                 }
             }
             if p.operands[1].trim().is_empty() {
-                fail AppError { message: "nap got a blank line of text. Run: ${command_line(me, spec.examples[1].view_of())}" }
+                fail AppError { message: "nap got a blank line of text. Run: ${spec.retry(rest, me)}" }
             }
             Command.Nap(block_operand(spec, p.operands[0], me)?, p.operands[1].clone(), p.has("--check"))
         }
         "recall" => Command.Recall(parse_recall(spec, p, me)?),
-        "zoom" => Command.Zoom(block_operand(spec, only_operand(spec, p, "block", me)?, me)?),
-        "forget" => Command.Forget(block_operand(spec, only_operand(spec, p, "block", me)?, me)?, p.has("--dry-run")),
+        "zoom" => Command.Zoom(block_operand(spec, only_operand(spec, p, rest, "block", me)?, me)?),
+        "forget" => Command.Forget(block_operand(spec, only_operand(spec, p, rest, "block", me)?, me)?, p.has("--dry-run")),
         "config" => Command.Config(parse_config(p, me)?),
-        "import" => Command.Import(only_operand(spec, p, "file", me)?),
+        "import" => Command.Import(only_operand(spec, p, rest, "file", me)?),
         _ => {
             if !p.operands.is_empty() {
                 fail AppError { message: "init takes no operands, but got ${echo_input(p.operands[0])}. Run: $me init" }
@@ -692,7 +767,7 @@ pub fn read_task(raw: str, me: str) -> str needs { std.sys.Stdio } fails { AppEr
         }
         text = piped
     }
-    let task = std.text.join(std.text.split_whitespace(text), " ")
+    let task = one_line(text)
     if task.is_empty() {
         fail AppError { message: "The task on stdin is empty. $example" }
     }

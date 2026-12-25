@@ -64,13 +64,19 @@ pub fn posix_tool(shown: str) -> str {
     shlex_quote(shown)
 }
 
-/// Renders the PowerShell invocation of the executable at `path`, relative to `profile` when it is inside.
+/// PowerShell also ends a double-quoted string at a typographic double quote.
+priv fn has_double_quote(s: str) -> bool {
+    s.contains("\"") || s.contains("\u{201C}") || s.contains("\u{201D}") || s.contains("\u{201E}")
+}
+
+/// Renders the PowerShell invocation of the executable at `path`, relative to `profile` when it is
+/// inside and a double-quoted string can hold it.
 pub fn powershell_tool(path: str, profile: str) -> str {
     let full = path.replace("/", "\\")
     let base = profile.replace("/", "\\")
     let is_inside = !base.is_empty()
         && std.text.ascii_lower_str(full).starts_with("${std.text.ascii_lower_str(base)}\\")
-    if is_inside {
+    if is_inside && !has_double_quote(full) {
         let tail = full[base.len()..full.len()].clone().replace("`", "``").replace("$$", "`$$")
         return "& \"$$env:USERPROFILE$tail\""
     }
