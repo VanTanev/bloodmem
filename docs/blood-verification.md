@@ -35,7 +35,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
 ## Verification layers
 
 - **Contracts (`requires` and `ensures`)** guard dyadic cover bounds and record padding alignment.
-- **Native Blood tests (`bloodmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `layer_norm_inplace`, bit equality of `dyn_quantize`, `matmul_q8` and `multi_head_attention` with their scalar forms, `gelu` and `exp_nonpos` against `std` on a million `f32` patterns, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
+- **Native Blood tests (`bloodmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `layer_norm_inplace`, bit equality of `dyn_quantize`, `matmul_q8` and `multi_head_attention` with their scalar forms, `gelu_branchless` and `exp_nonpos_branchless` against `std` on a million `f32` patterns, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
 - **Black-box CLI suite (`python3 test.py --bin target/bmem`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, `~/.bloodmem` and `~/.optmem` fallback precedence, symlinked `PATH` tool path (skipping directories and non-executable files), stdout write failure exit status, multibyte stdin truncation, Unicode/spaces paths, and real-model hybrid search when `BLOODMEM_MODELS` or `OPTMEM_MODELS` is set.
 - **Generator checks** (`python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`) verify both generated Blood files match their pinned upstream definitions (`gen_unicode_bert.py` pins Unicode `16.0.0`, requiring Python 3.14+).
 
@@ -51,7 +51,7 @@ python3 tools/gen_credentials.py --check
 python3 tools/gen_unicode_bert.py --check
 ```
 
-After a change to `gelu` or `exp_nonpos`, compare all 2^32 `f32` patterns (two shards, about 2 minutes each on one core):
+After a change to `gelu_branchless` or `exp_nonpos_branchless`, compare all 2^32 `f32` patterns (two shards, about 2 minutes each on one core):
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 BLOODMEM_SWEEP=0/2 blood test --release --timeout 1800 -k 'std bits for every f32'
