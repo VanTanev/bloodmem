@@ -29,7 +29,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
 6. **Zero leaked SQLite handles.**
    Every `SqliteDb`, `SqliteStmt`, and `SearchIndex` handle is `linear` and consumed via `defer` or explicit close on every normal and error exit path.
 7. **Grouped reads never change an answer.**
-   `wake` and search hits read neighbouring records with one read of at most `SPAN_BYTES` (`CoverReader`, `log_get_many`).
+   `wake` and search hits read neighbouring records with one read of at most `MAX_SPAN_BYTES` (`CoverReader`, `log_get_many`).
    A record that the grouped read did not deliver in full is read again on its own by `log_get` or `tree_get`, and records are decoded in the order they are shown.
    So a missing, corrupt, blank or unreadable record gives the same error as one read per record, and a bad record that nobody asked for gives none.
 

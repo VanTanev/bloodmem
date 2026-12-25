@@ -392,7 +392,6 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
     }
 }
 
-/// Counts the opens and reads that reach the file system, and fails reads that touch a bad byte.
 priv shareable service FsProbe {
     fn state() -> ProbeState;
     fn set_state(state: ProbeState);
@@ -432,19 +431,23 @@ priv layer ProbedFs: std.sys.Fs needs { std.sys.Fs, FsProbe } {
     ..
 }
 
-/// What `wake` would show for `blocks`: every line, or the lines before the first failure and
-/// its message. `grouped` picks `CoverReader`; otherwise each block has its own open and read.
-priv fn cover_outcome(d: str, blocks: [Block], grouped: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+@derive(Copy, std.Eq)
+priv enum Reads {
+    Grouped,
+    Single,
+}
+
+priv fn cover_outcome(d: str, blocks: [Block], reads: Reads) -> str needs { std.sys.Env, std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     let reader = CoverReader.from_blocks(d, blocks.to_vec())
     let res = try {
         for i in 0..blocks.len() {
             let blk = blocks[i]
             if blk.hi - blk.lo == 1 {
-                let rec = if grouped { reader.memory(i)? } else { log_get(d, blk.lo)? }
+                let rec = if reads == Reads.Grouped { reader.memory(i)? } else { log_get(d, blk.lo)? }
                 out.push_str("#${rec.id} ${rec.date} ${rec.text}\n")
             } else {
-                let summary = if grouped { reader.summary("bmem", i)? } else { tree_get(d, "bmem", blk.lo, blk.hi)? }
+                let summary = if reads == Reads.Grouped { reader.summary("bmem", i)? } else { tree_get(d, "bmem", blk.lo, blk.hi)? }
                 out.push_str("#${blk.lo}-${blk.hi - 1} ${summary ?? "none"}\n")
             }
         }
@@ -455,9 +458,9 @@ priv fn cover_outcome(d: str, blocks: [Block], grouped: bool) -> str needs { std
     out.to_str() ?? "not UTF-8"
 }
 
-priv fn hits_outcome(d: str, ids: [u64], grouped: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn hits_outcome(d: str, ids: [u64], reads: Reads) -> str needs { std.sys.Env, std.sys.Fs } {
     try {
-        let recs = if grouped { log_get_many(d, ids)? } else { [log_get(d, id)? for id in ids] }
+        let recs = if reads == Reads.Grouped { log_get_many(d, ids)? } else { [log_get(d, id)? for id in ids] }
         std.text.join([rec.text.clone() for rec in recs], "\n")
     } catch {
         AppError { message } => message
@@ -479,7 +482,6 @@ priv fn fill_store(d: str, total: u64) needs { std.sys.Env, std.sys.Fs } fails {
     }
 }
 
-/// Overwrites `bytes` at `at`, runs both readers, and puts the file back.
 priv fn assert_same_with_bytes(d: str, blocks: [Block], path: str, at: u64, bytes: [u8]) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let before = std.sys.Fs.read(path)?
     let changed = before.clone()
@@ -487,18 +489,17 @@ priv fn assert_same_with_bytes(d: str, blocks: [Block], path: str, at: u64, byte
         changed[at + i] = bytes[i]
     }
     std.sys.Fs.write(path, changed)?
-    assert(cover_outcome(d, blocks, true) == cover_outcome(d, blocks, false))
+    assert(cover_outcome(d, blocks, .Grouped) == cover_outcome(d, blocks, .Single))
     std.sys.Fs.write(path, before)?
 }
 
-test "grouped cover reads cost one open and one read per run and fail as single reads do" {
+test "a cover costs one open and one read per run of neighbouring blocks" {
     provide { std.sys.Host, FsProbe.Memory, ProbedFs } {
         let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
         let d = tmp.path()
-        let total: u64 = 90
-        fill_store(d, total)?
-        let blocks = cover(total, 24)
+        fill_store(d, 90)?
+        let blocks = cover(90, 24)
         let runs: u64 = 1
         for i in 1..blocks.len() {
             if blocks[i].hi - blocks[i].lo != blocks[i - 1].hi - blocks[i - 1].lo {
@@ -508,42 +509,52 @@ test "grouped cover reads cost one open and one read per run and fail as single 
         assert(runs > 3 && runs * 2 < blocks.len())
 
         FsProbe.set_state(ProbeState {})
-        let healthy = cover_outcome(d, blocks.view_of(), true)
+        let healthy = cover_outcome(d, blocks.view_of(), .Grouped)
         let cost = FsProbe.state()
         assert(cost.opens == runs && cost.reads == runs)
-        assert(healthy == cover_outcome(d, blocks.view_of(), false))
+        assert(healthy == cover_outcome(d, blocks.view_of(), .Single))
         assert(healthy.contains("memory 89") && !healthy.contains("none"))
+    }
+}
 
+test "grouped cover reads fail as single reads do on every damaged block" {
+    provide { std.sys.Host, FsProbe.Memory, ProbedFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        fill_store(d, 90)?
+        let blocks = cover(90, 24)
+        let healthy = cover_outcome(d, blocks.view_of(), .Single)
         for blk in blocks {
             let size = blk.hi - blk.lo
             let (path, rec) = if size == 1 { (log_path(d), LOG_REC) } else { (tree_path(d, size), TREE_REC) }
             let at = blk.lo / size * rec
-            // A record that cannot be read, one that is not UTF-8, and one that is blank.
-            FsProbe.set_state(ProbeState { bad_byte: .Some(at + 7) })
-            let broken = cover_outcome(d, blocks.view_of(), true)
-            assert(broken == cover_outcome(d, blocks.view_of(), false) && broken != healthy)
+            let mid_record = at + 9
+            let next_record = at + rec
+            let not_utf8: [u8; 1] = [0xFFu8]
+            FsProbe.set_state(ProbeState { bad_byte: .Some(mid_record) })
+            let broken = cover_outcome(d, blocks.view_of(), .Grouped)
+            assert(broken == cover_outcome(d, blocks.view_of(), .Single) && broken != healthy)
             FsProbe.set_state(ProbeState {})
-            assert_same_with_bytes(d, blocks.view_of(), path, at, [0xFFu8, 0xFEu8])?
+            assert_same_with_bytes(d, blocks.view_of(), path, at, not_utf8)?
             assert_same_with_bytes(d, blocks.view_of(), path, at, pad_record("", rec)?.view_of())?
-            // An unreadable record after a corrupt one of the same run must not hide it.
-            FsProbe.set_state(ProbeState { bad_byte: .Some(at + rec) })
-            assert_same_with_bytes(d, blocks.view_of(), path, at, [0xFFu8])?
+            FsProbe.set_state(ProbeState { bad_byte: .Some(next_record) })
+            assert_same_with_bytes(d, blocks.view_of(), path, at, not_utf8)?
             FsProbe.set_state(ProbeState {})
-            // The file ends in the middle of the record, then before it, then is gone.
             let whole = std.sys.Fs.read(path)?
-            for keep in [at + 9, at] {
+            for keep in [mid_record, at] {
                 std.sys.Fs.write(path, whole.slice(0, keep))?
-                assert(cover_outcome(d, blocks.view_of(), true) == cover_outcome(d, blocks.view_of(), false))
+                assert(cover_outcome(d, blocks.view_of(), .Grouped) == cover_outcome(d, blocks.view_of(), .Single))
             }
             std.sys.Fs.remove(path)?
-            assert(cover_outcome(d, blocks.view_of(), true) == cover_outcome(d, blocks.view_of(), false))
+            assert(cover_outcome(d, blocks.view_of(), .Grouped) == cover_outcome(d, blocks.view_of(), .Single))
             std.sys.Fs.write(path, whole)?
         }
-        assert(cover_outcome(d, blocks.view_of(), true) == healthy)
+        assert(cover_outcome(d, blocks.view_of(), .Grouped) == healthy)
     }
 }
 
-test "grouped search hits share one open, bound each read, and fail as single reads do" {
+test "grouped search hits keep rank order, share one open, and fail as single reads do" {
     provide { std.sys.Host, FsProbe.Memory, ProbedFs } {
         let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
@@ -551,31 +562,39 @@ test "grouped search hits share one open, bound each read, and fail as single re
         let total: u64 = 4000
         fill_store(d, total)?
 
-        // Rank order in, rank order out; the far pair needs a second read, all share one open.
         let ids: Vec<u64> = [3010, 5, 3000, 9]
         FsProbe.set_state(ProbeState {})
         let healthy = "memory 3010\nmemory 5\nmemory 3000\nmemory 9"
-        assert(hits_outcome(d, ids.view_of(), true) == healthy)
+        assert(hits_outcome(d, ids.view_of(), .Grouped) == healthy)
         assert(FsProbe.state().opens == 1 && FsProbe.state().reads == 2)
 
-        // An unreadable record between two hits is nobody's problem.
-        FsProbe.set_state(ProbeState { bad_byte: .Some(7 * LOG_REC) })
-        assert(hits_outcome(d, ids.view_of(), true) == healthy)
+        let between_hits: u64 = 7
+        FsProbe.set_state(ProbeState { bad_byte: .Some(between_hits * LOG_REC) })
+        assert(hits_outcome(d, ids.view_of(), .Grouped) == healthy)
 
-        // Several bad hits: the first one in rank order is reported, whatever its position.
-        FsProbe.set_state(ProbeState { bad_byte: .Some(9 * LOG_REC) })
-        for order in [[9u64, 4000u64, 5u64], [5u64, 4000u64, 9u64], [4000u64, 9u64, 5u64]] {
-            assert(hits_outcome(d, order, true) == hits_outcome(d, order, false))
+        let unreadable: u64 = 9
+        let missing = total
+        FsProbe.set_state(ProbeState { bad_byte: .Some(unreadable * LOG_REC) })
+        for order in [[unreadable, missing, 5], [5, missing, unreadable], [missing, unreadable, 5]] {
+            assert(hits_outcome(d, order, .Grouped) == hits_outcome(d, order, .Single))
         }
         FsProbe.set_state(ProbeState {})
-        assert(hits_outcome(d, [4000u64, 5u64], true) == "Memory #4000 not found.")
-        assert(hits_outcome(d, [], true) == "")
+        assert(hits_outcome(d, [missing, 5], .Grouped) == "Memory #4000 not found.")
+        assert(hits_outcome(d, [], .Grouped) == "")
+    }
+}
 
-        // No limit on WAKE_LINES or FOR_HITS may turn into one huge read.
+test "no grouped read is larger than MAX_SPAN_BYTES" {
+    provide { std.sys.Host, FsProbe.Memory, ProbedFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        let total: u64 = 4000
+        fill_store(d, total)?
         let all: Vec<u64> = [i for i in 0..total]
-        assert(hits_outcome(d, all.view_of(), true) == hits_outcome(d, all.view_of(), false))
+        assert(hits_outcome(d, all.view_of(), .Grouped) == hits_outcome(d, all.view_of(), .Single))
         let blocks = cover(total, total)
-        assert(cover_outcome(d, blocks.view_of(), true) == cover_outcome(d, blocks.view_of(), false))
-        assert(FsProbe.state().largest_read <= SPAN_BYTES)
+        assert(cover_outcome(d, blocks.view_of(), .Grouped) == cover_outcome(d, blocks.view_of(), .Single))
+        assert(FsProbe.state().largest_read <= MAX_SPAN_BYTES)
     }
 }

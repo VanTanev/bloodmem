@@ -866,8 +866,6 @@ check(r.returncode == 1 and "forget 0-1" in r.stderr,
       "corrupt summary must point at forget: " + r.stderr)
 shutil.rmtree(d5)
 
-# wake reads neighbouring records together: a damaged record is still reported alone, by the
-# first line that needs it, and a later one must not speak before an earlier one
 dg = tempfile.mkdtemp(prefix="optmem-grouped-")
 write_synthetic_store(dg, 2000)
 grouped_log = os.path.join(dg, "LOG.txt")
@@ -920,7 +918,6 @@ for keep in (off2 + 9, off2):
     with open(tree_, "wb") as f:
         f.write(whole_)
 
-# more lines than one grouped read may hold
 write_synthetic_store(dg, 8000)
 with open(os.path.join(dg, "config"), "w", encoding="utf-8") as f:
     f.write("WAKE_LINES = 7999\nPART_CHARS = 10000000\nPART_LINES = 10000\n")
