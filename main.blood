@@ -460,12 +460,6 @@ priv fn cmd_note(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Cloc
     }
 }
 
-priv fn refuse_lost_level(d: str, me: str) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    if lost_level_notice(d, me)? is .Some(notice) {
-        fail AppError { message: notice }
-    }
-}
-
 priv fn cmd_nap(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     refuse_lost_level(d, me)?
     let total = log_len(d)?
@@ -546,19 +540,18 @@ priv fn cmd_config(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs
 
 priv fn cmd_forget(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     if args.len() != 1 {
-        fail AppError { message: "usage: $me forget <lo>-<hi>" }
+        fail AppError { message: "usage: $me forget <lo>-<hi>   # or TREE/<n>, to give up a lost summary file" }
     }
-    if lost_level(d)? is .Some(size) && args[0] == "TREE/$size" {
-        restart_level(d, size)?
-        write_stdout_line("Started TREE/$size again, empty. No other summary was dropped. Run: $me nap")?
-        return
-    }
-    refuse_lost_level(d, me)?
     if args[0].starts_with("TREE/") {
+        if lost_level(d)? is .Some(size) && args[0] == "TREE/$size" && restart_level(d, size)? {
+            write_stdout_line("Started TREE/$size again, empty. No other summary was dropped. Run: $me nap")?
+            return
+        }
+        refuse_lost_level(d, me)?
         fail AppError { message: "${args[0]} is not a lost file, so nothing was dropped. Run: $me nap" }
     }
     let blk = parse_block_id(args[0])?
-    let gone = tree_drop(d, blk.lo, blk.hi)?
+    let gone = tree_drop(d, me, blk.lo, blk.hi)?
     if gone.is_empty() {
         fail AppError { message: "No summary at ${args[0]}." }
     }
@@ -765,6 +758,7 @@ priv fn cmd_zoom(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, 
     }
     let mid = (blk.lo + blk.hi) / 2
     let halves = [Block { lo: blk.lo, hi: mid }, Block { lo: mid, hi: blk.hi }]
+    let lost_notice: Option<str> = .None
     for h in halves {
         if h.lo >= total {
             continue
@@ -773,9 +767,16 @@ priv fn cmd_zoom(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, 
             let rec = log_get(d, h.lo)?
             write_stdout_line("#${rec.id} ${rec.date} ${rec.text}")?
         } else {
-            let summary = tree_get(d, me, h.lo, h.hi)? ?? "not compressed yet"
-            write_stdout_line("#${h.lo}-${h.hi - 1} $summary")?
+            let summary = tree_get(d, me, h.lo, h.hi)?
+            if summary is .None {
+                lost_notice = lost_level_notice(d, me)?
+            }
+            let absent = if lost_notice is .Some(_) { "no summary" } else { "not compressed yet" }
+            write_stdout_line("#${h.lo}-${h.hi - 1} ${summary ?? absent}")?
         }
+    }
+    if lost_notice is .Some(notice) {
+        write_stdout_line("\n$notice")?
     }
 }
 

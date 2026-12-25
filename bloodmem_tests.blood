@@ -62,15 +62,29 @@ test "tree_put refuses a level that was lost, until restart_level" {
 
         std.sys.Fs.write(tree_path(d, 8), pad_record("all", TREE_REC)?)?
         assert(lost_level(d)? == .Some(2))
+        let all_and_part = std.sys.Fs.read(tree_path(d, 8))?
+        all_and_part.push(65u8)
+        std.sys.Fs.write(tree_path(d, 8), all_and_part)?
         assert(!tree_put(d, 0, 2, "accident")?)
+        assert(!tree_put(d, 0, 8, "accident")?)
+        let refused = try {
+            let _ = tree_drop(d, "bmem", 0, 8)?
+            "dropped"
+        } catch {
+            AppError { message } => message
+        }
+        assert(refused.starts_with("TREE/2, a file of finished summaries, is missing"))
+        assert(!restart_level(d, 4)?)
         assert(std.sys.Fs.list(tree_dir(d))?.len() == 1)
+        assert(std.sys.Fs.read(tree_path(d, 8))? == all_and_part)
 
-        restart_level(d, 2)?
+        assert(restart_level(d, 2)?)
         assert(lost_level(d)? == .Some(4))
-        restart_level(d, 4)?
+        assert(restart_level(d, 4)?)
+        assert(tree_drop(d, "bmem", 0, 2)?.is_empty())
         assert(lost_level(d)? is .None)
         assert(tree_put(d, 0, 2, "on purpose")?)
-        restart_level(d, 2)?
+        assert(!restart_level(d, 2)?)
         assert(record_count(tree_path(d, 2), TREE_REC)? == 1)
         assert(record_count(tree_path(d, 8), TREE_REC)? == 1)
     }

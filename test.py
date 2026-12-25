@@ -583,6 +583,10 @@ for size_, wake_code in (("2", 1), ("16", 0)):
               ["forget", "TREE/4"]):
         check_lost(run(*c, store=dl), 1, lost_name, dl, " ".join(c))
     check_lost(run("nap", first, "-", store=dl, stdin_text="x\n"), 1, lost_name, dl, "nap from stdin")
+    r = run("zoom", "0-%d" % (2 * int(size_) - 1), store=dl)
+    check_lost(r, 0, lost_name, dl, "zoom")
+    check("#%s no summary" % first in r.stdout and "not compressed yet" not in r.stdout,
+          "zoom into a lost level: " + r.stdout + r.stderr)
     check(tree_bytes(dl) == left, "a command changed TREE while %s was lost" % lost_name)
 
     with open(lost_path, "wb") as f:
@@ -597,6 +601,9 @@ for size_, wake_code in (("2", 1), ("16", 0)):
     r = run("forget", lost_name, store=dl)
     check(r.returncode == 0 and "Started %s again" % lost_name in r.stdout and tree_bytes(dl) == dict(left, **{size_: b""}),
           "a deliberate restart must only create the lost file: " + r.stdout + r.stderr)
+    r = run("forget", first, store=dl)
+    check(r.returncode == 1 and "No summary at %s." % first in r.stderr and tree_bytes(dl) == dict(left, **{size_: b""}),
+          "forget of an absent summary dropped larger ones: " + r.stdout + r.stderr)
     shutil.rmtree(dl)
 
 dl = tempfile.mkdtemp(prefix="optmem-restart-")

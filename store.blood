@@ -860,9 +860,12 @@ pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env
     let size = hi - lo
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
+        if lost_level(d)? is .Some(_) {
+            return false
+        }
         let p = tree_path(d, size)
         repair_file(p, TREE_REC)?
-        if record_count(p, TREE_REC)? != lo / size || (lost_level(d)? is .Some(_)) {
+        if record_count(p, TREE_REC)? != lo / size {
             return false
         }
         let rec = pad_record(text, TREE_REC)?
@@ -884,11 +887,15 @@ pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env
     }
 }
 
-pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+pub fn tree_drop(d: str, me: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
+        refuse_lost_level(d, me)?
         let gone: Vec<Block> = []
         let size = hi - lo
+        if record_count(tree_path(d, size), TREE_REC)? <= lo / size {
+            return gone
+        }
         let total = log_len(d)?
         while size <= total {
             let p = tree_path(d, size)
@@ -976,14 +983,34 @@ pub fn lost_level_notice(d: str, me: str) -> Option<str> needs { std.sys.Env, st
     .Some("TREE/$size, a file of finished summaries, is missing from $d.\nAn unfinished sync can cause this: check that first.\nTo write its $summaries again on purpose, run: $me forget TREE/$size")
 }
 
-/// Creates the lost file of `size` empty, so that `nap` asks for its summaries again.
-/// Drops nothing, also when the lost file came back in the meantime.
-pub fn restart_level(d: str, size: u64) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let p = tree_path(d, size)
-    let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append) catch {
-        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+pub fn refuse_lost_level(d: str, me: str) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    if lost_level_notice(d, me)? is .Some(notice) {
+        fail AppError { message: notice }
     }
-    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Creates the lost file of `size` empty, so that `nap` asks for its summaries again.
+/// Returns false and changes nothing when `size` is not the lost level.
+pub fn restart_level(d: str, size: u64) -> bool needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let lp = lock_path(d)
+    std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
+        if lost_level(d)? != .Some(size) {
+            return false
+        }
+        let p = tree_path(d, size)
+        let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append) catch {
+            std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+        }
+        let sync_res = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+        std.sys.Fs.close_quiet(move fd)
+        if sync_res is .Err(e) {
+            fail io_app_error(e, p)
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp),
+        AppError { message } => fail AppError { message: message },
+    }
 }
 
 pub fn pending_blocks(d: str, total: u64, limit: u64) -> Vec<Block> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
