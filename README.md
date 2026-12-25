@@ -111,6 +111,7 @@ Both commands rank memories in one of two ways:
   Each memory has a 384-dimension int8 vector, and the scan reads all of them without an ANN index.
   A cold hybrid `recall` or `wake --for` runs in about 0.1 s on an i7-14700K VM.
 
+  Until every memory has a vector, a keyword match without one is ranked as if its text were as similar as the best match found, so recent memories do not push older ones down.
   Hybrid search drops weak matches once the full store is embedded, always keeping the top hit, so it can print fewer than 20.
 
 In both ways, newer memories receive a cubic recency bonus (up to `0.10`) with newest-first tie breaking.
