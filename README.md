@@ -1,238 +1,174 @@
 # BloodMem
 
-Permanent memory for AI agents.
-One native binary (`bmem`) written in [Blood](https://github.com/anomalyco/blood), with no need for Python or ONNX Runtime.
+Permanent local memory for AI agents.
+An agent starts every session with no knowledge of the sessions before it.
+BloodMem gives the agent three things: an append-only log that keeps every memory, a summary tree that fits the whole log into one read, and local search for the details that summaries hide.
+All three live in one native binary, `bmem`, written in [Blood](https://github.com/anomalyco/blood), with no Python, ONNX Runtime, or external shared libraries.
 
-Inspired by [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem), BloodMem keeps full byte-for-byte compatibility with OptMem's append-only fixed-width store format (`LOG.txt` and `TREE/`) and automatically reuses `~/.optmem/memory` if it exists.
-It includes:
+[Install](#install) · [Compare with OptMem](#how-bloodmem-compares-with-optmem) · [Enable hybrid search](#enable-hybrid-search) · [Read the agent prompt](#the-prompt)
 
-- `note`, `nap`, and `import` refuse text that looks like a credential.
-- `note` and `nap` read lines from a quoted heredoc, so the shell does not alter them.
-- Memory text has no dates because BloodMem records dates separately.
-- A nap distills by a ranked keep order.
-- Default `wake` is 160 lines (~12k to 17k tokens), and Antigravity sessions hand long `wake` and `recall` output through a temp file for `read_file` so middle-truncation does not drop lines.
-- A memory that contains a Unicode line separator is refused, and `wake` rebuilds a torn summary.
-- `wake --for '<task>'` and `recall <words>` rank memories by local search, using embedded SQLite FTS5 always plus a pure-Blood quantized BERT encoder when the model weights are present. See [Search](#search) and [Why BloodMem (vs OptMem)](#why-bloodmem-vs-optmem).
+![A scaled-down example with 16 memories and a 5-line wake cover. A wake prints three summaries that stand in for the 14 oldest memories, then the 2 newest memories in full. A search adds memories 2 and 5 in full.](docs/how-bloodmem-works.svg)
+
+## How it works
+
+1. **The log keeps every memory.**
+   `bmem note` appends one line of at most 280 bytes to `LOG.txt`.
+   No command edits or deletes a line.
+2. **The summary tree keeps a wake short.**
+   As the log grows, `bmem note` asks the agent to merge two neighboring ranges into a one-line summary with `bmem nap`.
+   The summaries form a binary tree in `TREE/`.
+   `bmem wake` prints one cover across the whole log, with coarser summaries for older work and the newest memories in full (the green blocks above).
+   The default wake is at most 160 lines (about 12k to 17k tokens), whatever the size of the log.
+3. **Search returns what summaries hide.**
+   `bmem recall <words>` ranks every memory in the log and prints up to 20 best matches in full (the amber cells above).
+   `bmem wake --for '<task>'` combines both jobs at session start, printing a 70-line recent cover plus up to 20 ranked older matches, displayed oldest first and skipping anything already shown verbatim.
+
+| Opening message | First command | What the agent reads by default |
+|---|---|---|
+| "Where did we leave off?" | `bmem wake` | Up to 160 lines of summaries and recent memories, with no search. |
+| "Fix upload retries in sync.py." | `bmem wake --for 'sync.py upload retries 429'` | Up to 70 lines of recent context plus up to 20 ranked older hits, shown oldest first. |
+
+`bmem zoom <lo>-<hi>` opens any summary into its two halves so the agent can also walk down the tree to raw memories.
+Keyword search works with zero extra files, and hybrid search adds a dense semantic scan when you download the encoder weights.
+Nothing runs in the background, because pending merges arrive one at a time in the output of `bmem note`.
+
+## How BloodMem compares with OptMem
+
+BloodMem is inspired by [OptMem](https://github.com/VictorTaelin/OptMem), a single Python script with the same append-only log and summary tree.
+OptMem offers bare `wake` and regex-only `recall`.
+BloodMem adds ranked local search to both commands in one native binary.
+The chart compares BloodMem against our OptMem fork, [VanTanev/OptMem](https://github.com/VanTanev/OptMem).
+
+![BloodMem against OptMem. Hit@10 on holdout questions is 0% for OptMem regex recall and 81.3% for BloodMem. Agents read 404.7k cached tokens with OptMem and 325.2k with BloodMem on the flagship tier, and 402.3k and 309.8k on the fast tier. Bare wake takes 28.3 ms in OptMem and 1.47 ms in BloodMem. BloodMem wake --for takes 5.12 ms with keyword search and 57.0 ms with hybrid search.](docs/bloodmem-vs-optmem.svg)
+
+- **A plain question finds the old memory.**
+  BloodMem handles natural phrasing, URLs, rare identifiers such as `sync.py` or `#322`, and single-edit typos.
+  On 22 unseen holdout queries from real sessions, BloodMem put a relevant memory in the top 10 on **81.3%** of answerable queries (**0.700 MRR**).
+  OptMem treats the same words as a regex and matched **0%** verbatim, so agents spend extra turns writing regexes.
+- **The same tasks read fewer cached tokens.**
+  In blinded sandboxed sessions across five buried-memory tasks, BloodMem cut cached token reads by **19.6%** on paired flagship runs and **23.0%** across separate fast-tier batches, with spend down **9.0%** and **10.7%**.
+  BloodMem passed **9 of 10** audited trials per tier and OptMem passed **10 of 10**.
+  Each task ran twice per tool (`k = 2`) and the fast-tier tools ran in separate batches, so treat the spend savings as directional.
+- **Fast native commands with zero migration.**
+  Bare `wake` took **1.47 ms** and **4.4 MB** RAM in BloodMem versus **28.3 ms** and **17.4 MB** in OptMem (**19.3× faster**), while warm `wake --for` took **5.12 ms** (keyword) or **57.0 ms** (hybrid).
+  Both tools share the exact same store format byte for byte, and `bmem` reads `~/.optmem/memory` automatically when `~/.bloodmem/memory` does not exist.
+  Pick OptMem if you prefer a single Python script and only need bare `wake` and regex `recall`.
+
+<details>
+<summary>Full benchmark tables and methodology</summary>
+
+### Offline retrieval quality
+
+Each of the 55 queries came from a real session.
+The test searched only the historical prefix of the 4,969-memory log that existed before each query.
+Tuning used 33 development queries and excluded all 22 holdout queries.
+OptMem treats each `recall` argument as a regex, and the test passed the original queries to both tools without rewriting them as regexes.
+
+| Set | Search | Composite | Hit@10 | Recall@10 | MRR | Absent rows |
+|---|---|---:|---:|---:|---:|---:|
+| Dev (33) | OptMem regex | 0.1000 | 0.000 | 0.000 | 0.000 | 0.00 |
+| Dev (33) | BloodMem hybrid | **0.3660** | 0.667 | 0.287 | 0.413 | 11.00 |
+| Holdout (22) | OptMem regex | 0.1000 | 0.000 | 0.000 | 0.000 | 0.00 |
+| Holdout (22) | BloodMem hybrid | **0.5532** | 0.813 | 0.535 | 0.700 | 16.17 |
+
+`Composite = 0.40 × Recall@10 + 0.30 × MRR + 0.20 × Recall@20 + 0.10 × (1 − AbsentRows / 20)`
+
+- Hit@10 counts how often the first ten results include a relevant memory on queries with answers.
+- Recall@10 measures the fraction of all relevant memories that appear in the first ten results.
+- MRR is the mean reciprocal rank of the first relevant result.
+- Absent rows is the mean result count when the store holds no answer (check the source before acting on weak matches).
+
+OptMem matched none of the multi-word queries verbatim.
+In live sessions, agents spent extra turns trying regexes.
+
+### Live agent sessions
+
+Each blinded trial ran in an isolated `bubblewrap` sandbox with a warm store and zero path leakage between tools.
+Five tasks needed buried older memories: policy lookup, CI authentication triage, a design audit, a location comparison, and a calendar draft.
+Each tool ran each task twice per model tier (`k = 2`), plus two open-ended control trials.
+
+Spend and cache reads total the ten positive trials per tool and tier.
+Mean turns cover the full session.
+Control spend reports both open-ended control trials together, separate from the positive totals.
+
+| Tier | Tool | Spend | Cache reads | Mean turns | Audited passes | Control spend |
+|---|---|---:|---:|---:|---:|---:|
+| Flagship reasoning | OptMem | $7.108 | 404.7k | 16.3 | 10/10 | $0.441 |
+| Flagship reasoning | BloodMem | **$6.466** | **325.2k** | 16.7 | 9/10 | $0.440 |
+| Fast-tier coding | OptMem | $3.069 | 402.3k | 13.1 | 10/10 | $0.245 |
+| Fast-tier coding | BloodMem | **$2.742** | **309.8k** | 13.3 | 9/10 | $0.235 |
+
+**Flagship reasoning.**
+In this direct paired comparison, BloodMem cost 9.0% less and read 19.6% fewer cached tokens.
+Median spend per trial was `$0.568` for OptMem and `$0.433` for BloodMem, and BloodMem took a median of 14.5 turns.
+
+**Fast-tier coding.**
+These rows compare the OptMem baseline and BloodMem runs from separate blinded batches on the same tasks.
+BloodMem cost 10.7% less, read 23.0% fewer cached tokens, and took a median of 11.5 turns.
+
+**Limits.**
+Run-to-run variation is real with two trials per task, so treat spend savings as directional.
+Mean turns did not fall, and BloodMem failed one audited trial per tier.
+
+**Controls and replay.**
+Every open-ended BloodMem trial ran bare `wake` without extra searches, keeping control spend flat.
+The evaluated prompt included one extra sentence discouraging repeated wake queries that the current prompt omits.
+Replaying all 45 distinct non-regex `wake --for` and `recall` queries from the evaluated BloodMem sessions on the current binary produced identical command output (command output only).
+
+### Command time and peak RAM
+
+Measured on Linux `x86_64` with an Intel Core i7-14700K and 16 logical CPUs over the same 4,969 memories, median of 7 runs with zero errors (alternating on shared commands).
+Regex tests compared `memo recall` with `bmem recall --regex`.
+
+| Shared command | OptMem | BloodMem | Speedup |
+|---|---:|---:|---:|
+| `wake` (bare) | 28.3 ms (17.4 MB) | **1.47 ms** (4.4 MB) | **19.3×** |
+| `zoom 0-255` | 29.3 ms (17.4 MB) | **1.20 ms** (4.0 MB) | **24.4×** |
+| `note -` | 30.1 ms (17.7 MB) | **4.45 ms** (4.2 MB) | **6.8×** |
+| `recall --regex` | 43.5 ms (20.9 MB) | **9.24 ms** (8.2 MB) | **4.7×** |
+
+| BloodMem command (not in OptMem) | Time | Peak RAM |
+|---|---:|---:|
+| `wake --for` (warm keyword) | 5.12 ms | 7.0 MB |
+| `recall` (warm hybrid) | 50.8 ms | 54.0 MB |
+| `wake --for` (warm hybrid) | 57.0 ms | 54.3 MB |
+| `wake --for` (warm hybrid with a typo) | ~86 ms | 54.6 MB |
+| `wake --for` (cold FTS5 build) | 53.7 ms | 11.4 MB |
+| `import` (4,969 memories) | 93.8 ms | 9.1 MB |
+
+The typo time is an estimate that includes about 9 ms for checking a literal substring before attempting correction.
+During initial hybrid index creation, BloodMem embedded about 19 memories per second using a two-second embedding budget per search, newest first.
+
+</details>
 
 ## Install
 
-The installer supports Linux on `x86_64` and `arm64` and macOS 15 or later on Apple Silicon.
-The Linux `x86_64` binary requires `x86-64-v3`.
-AVX2 alone is insufficient.
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/VanTanev/bloodmem/main/install.sh | sh
+export PATH="$HOME/.bloodmem:$PATH"
 ```
 
-Or with Homebrew (once published to `VanTanev/homebrew-tap`):
+The installer writes `~/.bloodmem/bmem` and runs `bmem init`.
+Paste the printed [`## Memory` block](#the-prompt) at the top of your agent's `AGENTS.md` (or `CLAUDE.md`).
+Run the install command again to update.
+
+Prebuilt binaries support Linux on `x86_64`, Linux on `arm64`, and Apple Silicon macOS (see [install.sh](install.sh) for the minimum macOS requirement).
+The Linux `x86_64` binary requires `x86-64-v3`.
+AVX2 alone is insufficient.
+The prebuilt macOS binary carries an ad-hoc signature and is not notarized by Apple.
+For native Windows, see [WINDOWS.md](WINDOWS.md).
+
+<details>
+<summary>Homebrew and build from source</summary>
+
+Once published to `VanTanev/homebrew-tap`:
 
 ```sh
 brew install VanTanev/tap/bloodmem
 bmem init
 ```
 
-The prebuilt macOS `arm64` binary has an ad-hoc signature.
-Apple has not notarized it.
-
-`bmem init` prints a `## Memory` block.
-Paste that block at the top of your agent's `AGENTS.md` (or `CLAUDE.md`), and you are done.
-Run the install command again to update.
-
-The installer puts the binary at `~/.bloodmem/bmem`.
-Put `~/.bloodmem` on `PATH` to type `bmem`.
-For native Windows, see [WINDOWS.md](WINDOWS.md).
-
-## Commands
-
-| | |
-|---|---|
-| `bmem wake` | read the memory, the first command of every session |
-| `bmem wake --for '<task>'` | a shorter wake, plus the old memories that match the task |
-| `bmem note - <<'MEMO'` | record one memory: one line, up to 280 bytes, then `MEMO` |
-| `bmem nap` | answer the merges that came due |
-| `bmem recall <words>` | up to 20 memories that best match the words |
-| `bmem recall --regex <regex>` | every memory that matches the regex, case ignored |
-| `bmem zoom <lo>-<hi>` | open a tree node into its two halves |
-| `bmem forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it |
-
-Merges arrive one at a time in the output of `note`.
-Nothing runs in the background.
-
-## Files
-
-```
-~/.bloodmem/
-  bmem          the native binary (embedded SQLite FTS5 + pure-Blood BERT)
-  memory/
-    LOG.txt     every memory, one per line, append-only, never edited
-    TREE/       the summaries: a cache, rebuildable from the log alone
-    .search/    the search index: a cache, rebuilt from the log when it differs
-    config      the sizes, written by `bmem config`
-  models/       optional: mdbr-leaf-ir weights and tokenizer for hybrid search
-```
-
-When `$MEMORY_DIR` is unset, `bmem` uses `~/.bloodmem/memory` if it exists, otherwise `~/.optmem/memory` if an existing OptMem store is present, and otherwise creates `~/.bloodmem/memory` on `bmem init`.
-
-```sh
-bmem config                  # show the sizes
-bmem config WAKE_LINES=300   # how many lines wake prints (160 by default)
-bmem config WAKE_LINES=      # back to the default
-```
-
-`WAKE_LINES` is the only size worth touching, and it is a reading budget, not a storage budget.
-Change it in either direction and nothing is recomputed.
-The default is `160` (~38 KB, ~12k to 17k tokens): in a 4-model blinded evaluation on a 4,956-memory store, `160` reached the top open-task scores (tying `240` on planning), hit 100% on superseded rules, more than doubled 2 to 5 day term survival, and typically fits Antigravity's single-read `read_file` window (while factual QA keeps rising at `240` and `400`).
-
-![why BloodMem defaults to 160 wake lines](docs/wake-160-eval.svg)
-
-## Search
-
-`bmem wake --for '<task>'` prints a cover of `FOR_LINES - FOR_HITS` lines (70 by default), then up to `FOR_HITS` raw memories (20) that match the task.
-A hit never repeats a memory that the cover already shows word for word.
-The hits are listed oldest first.
-The default of 90 lines fits one part of output, about 23 KB on a real store.
-A bare `bmem wake` does not search and is unchanged.
-
-`bmem recall <words>` prints up to 20 best matches, best first.
-`recall` treats its argument as a regex when it has regex syntax (`\ ^ $ * + [ ] { } |` or `(?`), or when it has no word of two letters, such as a date or an id.
-A query with an `http://` or `https://` URL always runs in search mode unless `--regex` is passed.
-Search parses URLs to drop scheme, TLD, and routing boilerplate (`https`, `www`, `user`, `posts`), keeps the site name, path slugs, and search query values as terms, and keeps normalized `host/path` and `owner/repo` strings as verbatim identifiers.
-Pass `--regex` or `--search` to choose the mode yourself.
-
-Both commands rank memories in one of two ways:
-
-- **Keyword search** works out of the box with zero extra files.
-  It ranks memories with statically linked SQLite 3.49.1 FTS5 (BM25, Porter stemming) and adds a bonus for each identifier of the query that a memory holds verbatim, such as `sync.py`, `#322`, or `GALLERY_LAYOUT`.
-  The fewer memories hold the identifier, the larger its bonus.
-  On a 1,920-memory store, a cold `wake --for` takes under 10 ms.
-- **Hybrid search** adds a dense scan when the encoder weights are present.
-  The encoder is [`MongoDB/mdbr-leaf-ir`](https://huggingface.co/MongoDB/mdbr-leaf-ir) at revision `4262131b`.
-  BloodMem parses the ONNX weights and runs the 6-layer 384-dimension quantized BERT forward pass and WordPiece tokenizer directly in Blood with SIMD instructions, with no Python, ONNX Runtime, or external shared libraries.
-  Each memory has a 384-dimension int8 vector, and the scan reads all of them without an ANN index.
-  A cold hybrid `recall` or `wake --for` runs in about 0.1 s on an i7-14700K VM.
-
-  Until every memory has a vector, a keyword match without one gets the similarity of the best match found, so it loses no points for the missing vector.
-  Hybrid search drops weak matches once the full store is embedded, always keeping the top hit, so it can print fewer than 20.
-
-In both ways, newer memories receive a cubic recency bonus (up to `0.10`) with newest-first tie breaking.
-A plain ASCII query word of five or more letters (not a stopword and not part of an identifier) that matches no memory by FTS5 or literal substring is replaced by the most frequent non-stopword in the log within one edit, seen at least twice, whose first letter (or second letter for query words of six or more letters) matches the query word's first letter.
-Identifiers stay verbatim across literal, keyword, phrase, and dense matching.
-
-If the model files are absent or unreadable, search falls back to keywords.
-Search never stops a `wake --for`.
-
-To enable hybrid search, place the encoder files under `~/.bloodmem/models` (or `~/.optmem/models`), set `$BLOODMEM_MODELS` (or `$OPTMEM_MODELS`) to a folder with the same layout, or put them in a `models/` directory beside the `bmem` binary:
-
-```
-~/.bloodmem/models/mdbr-leaf-ir/tokenizer.json
-~/.bloodmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx
-~/.bloodmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx_data
-```
-
-`.search/index.sqlite` holds the index.
-A search adds each new memory to the index and checks the SHA-1 digest of the last indexed record to catch a log that was replaced.
-The first hybrid searches on a large store embed the backlog in slices of up to 2 seconds, newest first (single-threaded pure-Blood encoding is slower per bulk slice than multi-threaded ONNX Runtime, so embedding newest first ensures recent memories gain dense vectors first).
-Delete `.search/` at any time because the next search rebuilds it.
-
-## Why BloodMem (vs OptMem)
-
-Our OptMem fork, [VanTanev/OptMem](https://github.com/VanTanev/OptMem) (`main`, commit `4167ef0`, forked from [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem)), is a single Python script with bare `wake` and regex-only `recall`.
-That design keeps OptMem simple, but it leaves three costs on the table once a store reaches several thousand memories:
-
-1. **Every session pays the full wake budget and hunts by regex.**
-   Without `wake --for` or ranked search, an agent opens a 160-line wake on focused tasks and then spends extra turns guessing regexes for buried notes.
-2. **Adding hybrid search in Python requires extra ML packages.**
-   OptMem's experimental hybrid branch (`6262e1e`) imports `numpy`, `onnxruntime`, and `tokenizers` from a virtualenv or `sys.path`.
-   Without those packages, it falls back to keyword search.
-   With them, hybrid search calls pay Python and ONNX Runtime startup overhead (about 215 ms and 106 MB RSS), while ordinary commands (`wake`, `zoom`, `note`, `--regex`) stay pure Python.
-3. **Python startup slows down every CLI call.**
-   Bare `wake`, `zoom`, `note`, and `recall` each take 28 to 44 ms in Python versus 1 to 9 ms in a native binary.
-
-BloodMem keeps OptMem's exact file format (`LOG.txt` and `TREE/`) and moves search and encoding into one self-contained native binary with embedded SQLite FTS5 and pure-Blood SIMD quantized BERT.
-
-### CLI speed and memory footprint
-
-Measured on an Intel Core i7-14700K (Linux x86-64, 16 logical CPUs) over a real 4,969-memory store, median of 7 alternating runs per command with peak RSS and zero errors:
-
-| Command | OptMem `main` (Python) | OptMem hybrid branch (Python + ORT) | BloodMem (`bmem`, native) | Speedup vs OptMem |
-|---|---:|---:|---:|---:|
-| `wake` (bare) | 28.3 ms (17.4 MB) | 31.6 ms (19.2 MB) | **1.47 ms** (4.4 MB) | **19.3×** vs `main` |
-| `zoom 0-255` | 29.3 ms (17.4 MB) | 35.0 ms (19.2 MB) | **1.20 ms** (4.0 MB) | **24.4×** vs `main` |
-| `recall --regex` | 43.5 ms (20.9 MB) | 51.8 ms (22.4 MB) | **9.24 ms** (8.2 MB) | **4.7×** vs `main` |
-| `note -` | 30.1 ms (17.7 MB) | 36.0 ms (19.4 MB) | **4.45 ms** (4.2 MB) | **6.8×** vs `main` |
-| `wake --for` (warm keyword) | n/a | 37.8 ms (26.9 MB) | **5.12 ms** (7.0 MB) | **7.4×** vs hybrid |
-| `wake --for` (cold FTS5 build) | n/a | 85.5 ms (31.5 MB) | **53.7 ms** (11.4 MB) | **1.6×** vs hybrid |
-| `wake --for` (warm hybrid, clean query) | n/a | 214.0 ms (106.3 MB) | **57.0 ms** (54.3 MB) | **3.8×** vs hybrid |
-| `wake --for` (warm hybrid, typo query) | n/a | 224.9 ms (106.5 MB) | **76.6 ms** (54.6 MB) | **2.9×** vs hybrid |
-| `recall` (warm hybrid) | n/a | 217.7 ms (106.1 MB) | **50.8 ms** (54.0 MB) | **4.3×** vs hybrid |
-| `import` (4,969 memories) | n/a | 395.9 ms (22.8 MB) | **93.8 ms** (9.1 MB) | **4.2×** vs hybrid |
-
-**One-time cold bulk backfill is where OptMem's experimental hybrid branch (`6262e1e`) wins.**
-On an unindexed 4,969-memory store, that branch (2-thread ONNX Runtime, batch 32, oldest first) embedded all 4,969 memories in 17 calls and 38.0 s (**130.7 memories/s**).
-BloodMem (single-threaded pure-Blood BERT, batch 4, newest first) embeds at **19.0 memories/s** (2,276 memories in 56 calls and 120.1 s), so the experimental ONNX Runtime branch is **6.9× faster** on a cold bulk backfill.
-BloodMem compensates by embedding newest first so recent memories get dense vectors on the first call, keeping keyword search unfloored until the index is complete.
-Once warmed, clean hybrid queries run in about 51 to 57 ms with zero Python dependencies.
-The table above was measured on the pre-review v2 candidate.
-The final literal-substring guard adds about 9 ms on unknown words, keeping typo queries around 2.7× faster than OptMem's hybrid branch in alternating runs.
-
-### Offline retrieval quality
-
-Evaluated on 55 natural queries taken from real agent sessions against strict time-traveled historical prefixes of the 4,969-memory store (33 development queries and 22 holdout queries excluded from tuning and re-verified after final ranking fixes with unchanged scores):
-
-- Composite score combines `0.40 × Recall@10 + 0.30 × MRR + 0.20 × Recall@20 + 0.10 × (1 − AbsentRows / 20)`.
-- `AbsentRows` counts how many rows a search returns on queries whose true answer is not in memory (lower is better, because uncapped search pads to 20).
-
-| System | Dev Comp (33) | Dev Hit@10 | Dev Rec@10 | Dev MRR | Dev Absent | Holdout Comp (22) | Holdout Hit@10 | Holdout Rec@10 | Holdout MRR | Holdout Absent |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| OptMem `main` (regex only)* | 0.1000 | 0.000 | 0.000 | 0.000 | 0.00 | 0.1000 | 0.000 | 0.000 | 0.000 | 0.00 |
-| OptMem hybrid branch (no ML packages) | 0.2823 | 0.500 | 0.237 | 0.368 | 17.22 | 0.5154 | 0.813 | 0.496 | 0.675 | 20.00 |
-| OptMem hybrid branch (Python + ORT) | 0.3105 | 0.625 | 0.269 | 0.400 | 17.78 | 0.5272 | 0.875 | 0.524 | 0.669 | 20.00 |
-| **BloodMem (`bmem`, zero-venv hybrid)** | **0.3660** | **0.667** | **0.287** | **0.413** | **11.00** | **0.5532** | **0.813** | **0.535** | **0.700** | **16.17** |
-
-\* Passing multi-word natural queries verbatim to regex-only OptMem `main` matches zero lines, so agents using `main` rely on manual regex authoring across extra turns.
-
-BloodMem's gains over OptMem's hybrid branch come from four combined ranking rules: single-edit corpus typo correction, inverse-document-frequency weighting on verbatim identifiers, a cubic recency prior with newest-first tie breaking, and a calibrated hybrid score floor once the store is fully embedded.
-On the 22-query holdout split, the combined changes lifted Recall@10, MRR, composite score, and absent-query noise suppression (about `0.019` of the `+0.026` composite gain came from returning fewer absent rows), while trading away a few low-scoring tail matches (Hit@10 `0.875` to `0.813` and Recall@20 `0.585` to `0.551`).
-
-### Live blinded agent evaluation
-
-Evaluated in bubblewrap-isolated sandboxes with pre-warmed stores across 5 real buried-memory tasks (policy lookup, CI auth-outage triage, design-versus-code audit, multi-source location comparison, and read-only calendar drafting) plus 1 open-ended negative-control task (`k = 2` trials per cell, 108 total live sessions across two model tiers, zero path contamination).
-The live sessions ran against the pre-review v2 candidate, which also included an extra `bmem init` line discouraging repeated wake queries that was later removed as unhelpful.
-Replaying all 45 distinct non-regex `wake --for` and `recall` queries recorded across the v2-candidate sessions on the final binary produced identical outputs.
-Because `k = 2` has real run-to-run variance (for example, the prior BloodMem build swung from `$2.62` in phase 1 to `$3.06` in phase 2 on the fast-tier model, a 17% spread), treat single-phase cost deltas as directional rather than exact:
-
-- **Fast-tier coding model (72 runs across two separate blinded phases):**
-  In phase 1 (24 runs, prior BloodMem vs OptMem `main`), BloodMem cut positive-task API cost by **14.7%** (`$3.069` to `$2.618`), full-session cache reads by **24.8%** (`402.3k` to `302.6k`), cache creation by **15.0%** (`53.5k` to `45.5k`), and full-session mean turns by **5.3%** (`13.1` to `12.4`).
-  Raw automated checks passed `9/10` for OptMem and `4/10` for BloodMem before five deterministic grader bugs affecting six runs (one OptMem, five BloodMem) were fixed (`10/10` vs `9/10` after audit), and swapped blinded cross-vendor quality finished **6 to 4 (2 ties)** for BloodMem.
-  In phase 2 (a 48-run four-arm ablation, where the 24-run head-to-head of the v2 candidate vs prior BloodMem is reported here), the v2 candidate cut positive-task cost by **10.5%** (`$3.064` to `$2.742`), cache reads by **19.4%** (`384.6k` to `309.8k`), median full-session turns from `14.0` to `11.5` (mean `14.5` to `13.3`), lifted audited passes from `8/10` to `9/10`, and won swapped blinded cross-vendor quality **6 to 4 (2 ties, mean 4.70 vs 4.31 out of 5)**.
-- **Flagship reasoning model (36 runs, direct 3-way evaluation):**
-  Across the 10 positive runs per arm, OptMem `main` cost `$7.108` (median `$0.568`, mean `16.3` turns, `404.7k` cache reads, `10/10` audited), prior BloodMem cost `$7.176` (median `$0.582`, mean `16.9` turns, `354.9k` cache reads, `9/10` audited), and the v2 candidate cost **`$6.466`** (**-9.0%** vs OptMem `main`, median **`$0.433`**, mean `16.7` turns, median `14.5` turns, **`325.2k`** cache reads, `9/10` audited).
-  In swapped blinded cross-vendor quality against prior BloodMem on this model, the v2 candidate trailed **3 to 7 (2 ties, mean 4.30 vs 4.52 out of 5)**: losses occurred on both calendar trials (including drafting one invite on a past date), both design-audit trials (shallower follow-up sweeps), one location trial (missing the office), one CI outage trial, and one open-ended trial.
-- **Negative control (open-ended wake, totals across 2 trials per arm):**
-  Zero drift.
-  Every BloodMem session ran bare `bmem wake` with zero extra searches.
-  Flagship totals were `$0.440` for the v2 candidate vs `$0.458` prior BloodMem and `$0.441` OptMem `main`.
-  Fast-tier totals were `$0.235` for the v2 candidate vs `$0.240` prior BloodMem and `$0.245` OptMem `main`.
-
-### When to pick each tool
-
-- **Pick BloodMem (`bmem`)** for everyday agent sessions on Linux or macOS when you want `wake --for` and hybrid search with zero Python package setup, measured **1.6× to 24×** faster CLI commands (2.7× to 24× warm), half the hybrid RAM footprint, stronger typo-tolerant and recency-aware retrieval, and lower measured agent token and API spend across both model tiers.
-- **Pick OptMem (`memo`)** if you want a single readable Python script with zero compilation, only need bare `wake` and regex `recall`, or care most about one-time cold embedding speed across thousands of historical memories using the experimental ONNX Runtime branch (`6262e1e`).
-
-## Storage
-
-Records are fixed width (`LOG_REC = 320`, `TREE_REC = 288`, UTF-8), so position is identity and every lookup is one seek.
-Stores created by Python OptMem (`memo`) and BloodMem (`bmem`) are byte-for-byte compatible.
-
-Set `$MEMORY_DIR` to keep `memory/` elsewhere, such as a synced folder or git repository.
-
-`note`, `nap`, and `import` refuse text shaped like a credential, because the log is never edited and every wake would repeat it.
-The rules come from [betterleaks](https://github.com/betterleaks/betterleaks) and Microsoft's [security-utilities](https://github.com/microsoft/security-utilities), both MIT, pinned in `tools/gen_credentials.py`.
-Run `python3 tools/gen_credentials.py` to regenerate `credentials_generated.blood`, or pass `--check` to verify that it is current.
-
-## Build from source
-
-Requires Blood 0.0.22 (`0d07ddcf89721ce27cff19f8a346029fc0f28937`) and Clang 16+:
+To build from source, install Clang and the Blood compiler pinned in [.github/workflows/ci.yml](.github/workflows/ci.yml):
 
 ```sh
 blood pkg fetch
@@ -243,6 +179,95 @@ blood test
 blood build --release -o target/bmem
 python3 test.py --bin target/bmem
 ```
+
+</details>
+
+## Commands
+
+| Command | Action |
+|---|---|
+| `bmem init` | Create the memory directory and print the setup block |
+| `bmem wake` | Read the full recent memory arc at session start |
+| `bmem wake --for '<task>'` | Print a shorter recent cover plus up to 20 ranked older matches |
+| `bmem note - <<'MEMO'` | Append one memory (one line, up to 280 bytes, then `MEMO`) |
+| `bmem nap` | Show or save the tree merges that came due |
+| `bmem recall <words>` | Print up to 20 memories that best match the query |
+| `bmem recall --regex <regex>` | Print case-insensitive regex matches (keeps the newest matches and prints the total if output exceeds the limit) |
+| `bmem zoom <lo>-<hi>` | Open a tree summary node into its two halves |
+| `bmem forget <lo>-<hi>` | Drop a bad summary and its ancestors so the next `nap` rebuilds them |
+| `bmem config [NAME=N]` | Show or change reading-budget sizes |
+| `bmem import <file>` | Bulk-load dated memories (`YYYY-MM-DD <text>`) to start a store |
+
+## Search
+
+Keyword search works out of the box using statically linked SQLite FTS5 (BM25 and Porter stemming) plus an IDF-weighted bonus for verbatim query identifiers such as `sync.py`, `#322`, or `GALLERY_LAYOUT`.
+On a 1,920-memory store, a cold `wake --for` finishes in under 10 ms.
+
+### Enable hybrid search
+
+Hybrid search adds a 384-dimension `int8` dense scan powered by a pure-Blood SIMD 6-layer quantized BERT encoder and WordPiece tokenizer.
+Download [the encoder files](https://huggingface.co/MongoDB/mdbr-leaf-ir) and place them under `~/.bloodmem/models` (or `~/.optmem/models`):
+
+```text
+~/.bloodmem/models/mdbr-leaf-ir/tokenizer.json
+~/.bloodmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx
+~/.bloodmem/models/mdbr-leaf-ir/onnx/model_quantized.onnx_data
+```
+
+You can also point `$BLOODMEM_MODELS` (or `$OPTMEM_MODELS`) at a folder with the same layout, or place `models/` beside `bmem`.
+If model files are missing or unreadable, search falls back silently to keywords and never stops `wake --for`.
+
+<details>
+<summary>Query syntax, ranking rules, and index maintenance</summary>
+
+- **Cover and deduplication.** `bmem wake --for '<task>'` prints `FOR_LINES - FOR_HITS` lines (70 by default) plus up to `FOR_HITS` (20) older matches, oldest first, skipping memories already shown verbatim (about 23 KB total).
+- **Regex and URL handling.** `recall` switches to regex mode when the query contains regex syntax (`\ ^ $ * + [ ] { } |` or `(?`) or lacks two consecutive letters, unless you pass `--search` or `--regex`. Queries containing an `http://` or `https://` URL stay in search mode unless `--regex` is passed. The URL parser strips scheme, TLD, and routing boilerplate (`https`, `www`, `user`, `posts`), keeps site name, path slugs, and query values as terms, and keeps normalized `host/path` and `owner/repo` strings as verbatim identifiers.
+- **Recency and typo rules.** Both modes add a cubic recency bonus (up to `0.10`) with newest-first tie breaking and keep identifiers verbatim across literal, keyword, phrase, and dense matching. For plain ASCII words of five or more letters (non-stopword, not part of an identifier, matching nothing by FTS5 or literal substring), BloodMem substitutes the most frequent qualifying non-stopword seen at least twice within one edit. First letters must match, or for query words of six or more letters, the query word's first letter may match the candidate's second letter instead.
+- **Score floor and index maintenance.** Until every memory has an embedding, a keyword match without one gets the similarity of the best match found, so it loses no points for the missing embedding. Once every memory has an embedding, hybrid search drops weak tail matches while always keeping at least the top hit. `.search/index.sqlite` updates incrementally, verifies the SHA-1 digest of the last indexed record to detect a replaced log, and embeds newest memories first with a two-second budget per search while keyword search covers unembedded rows. Delete `.search/` at any time and the next search rebuilds it.
+
+</details>
+
+## Files, storage, and safety
+
+```text
+~/.bloodmem/
+  bmem          native binary (embedded SQLite FTS5 + pure-Blood BERT)
+  memory/
+    LOG.txt     append-only log, fixed-width 320-byte UTF-8 lines, never edited
+    TREE/       288-byte binary summary cache, rebuildable from LOG.txt alone
+    .search/    local search index cache, rebuilt automatically when out of sync
+    config      reading-budget sizes written by `bmem config`
+  models/       optional mdbr-leaf-ir weights and tokenizer for hybrid search
+```
+
+`bmem` picks the store in order: `$MEMORY_DIR` when set, `~/.bloodmem/memory` if it exists, `~/.optmem/memory` if an OptMem store is present, or a new `~/.bloodmem/memory` created by `bmem init`.
+Records are fixed width, so position is identity and every lookup is one seek.
+
+```sh
+bmem config                  # show current sizes
+bmem config WAKE_LINES=300   # change how many lines wake prints (default 160)
+bmem config WAKE_LINES=      # restore the default
+```
+
+`WAKE_LINES` is a reading budget, not a storage budget, so changing it recomputes nothing.
+The default is `160` lines (about 38 KB, or 12k to 17k tokens).
+
+<details>
+<summary>Why the default wake is 160 lines</summary>
+
+In a 4-model blinded evaluation on 4,956 memories, `160` reached the top open-task scores (tying `240` on planning), hit 100% on superseded rules, and more than doubled 2 to 5 day term survival.
+It also fits Antigravity's single-read `read_file` window, while factual QA keeps rising at `240` and `400`.
+
+![Evaluation of wake sizes supporting the default of 160 lines](docs/wake-160-eval.svg)
+
+</details>
+
+Because the log is never edited, BloodMem guards writes and output:
+
+- `note`, `nap`, and `import` refuse credential-shaped text and Unicode line separators. Credential rules come from [betterleaks](https://github.com/betterleaks/betterleaks) and [security-utilities](https://github.com/microsoft/security-utilities), both MIT, pinned in `tools/gen_credentials.py` (pass `--check` to verify).
+- `note` and `nap` read from quoted heredocs so the shell does not alter text, and dates are recorded separately.
+- `nap` distills by ranked keep order: rules and preferences, decisions with reasons, lasting system facts, then finished outcomes.
+- `wake` rebuilds torn summaries, and Antigravity sessions hand long `wake` and `recall` output through a temporary file for `read_file` so middle-truncation does not drop lines.
 
 ## The prompt
 
