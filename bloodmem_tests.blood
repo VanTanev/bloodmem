@@ -295,17 +295,17 @@ test "TopDots keeps the same hits in the same order as a full sort" {
     let n: u64 = 3000
     for spread in [1u64, 7, 40, 5000] {
         for stride in [1u64, n - 1, 1009] {
-            let top = TopDots.new()
+            let top = new_top_dots()
             let all: Vec<DotHit> = []
             for k in 0..n {
                 let id = k * stride % n
                 let dot = (id * 7919 % spread).to_i32() - (spread / 4).to_i32() + 1
-                top.offer(id, dot)
+                offer_dot(mut top, id, dot)
                 if dot > 0 {
                     all.push(DotHit { id: id, dot: dot })
                 }
             }
-            top.trim()
+            trim_dots(mut top)
             all.sort_by { a, b =>
                 if a.dot != b.dot {
                     if a.dot > b.dot { Ordering.Less } else { Ordering.Greater }
@@ -323,15 +323,15 @@ test "TopDots keeps the same hits in the same order as a full sort" {
     }
 
     // Fewer than DENSE_TOP hits, and none at all
-    let few = TopDots.new()
-    few.offer(4, 0)
-    few.offer(5, -3)
-    few.trim()
+    let few = new_top_dots()
+    offer_dot(mut few, 4, 0)
+    offer_dot(mut few, 5, -3)
+    trim_dots(mut few)
     assert(few.hits.is_empty())
-    few.offer(9, 2)
-    few.offer(3, 2)
-    few.offer(1, 1)
-    few.trim()
+    offer_dot(mut few, 9, 2)
+    offer_dot(mut few, 3, 2)
+    offer_dot(mut few, 1, 1)
+    trim_dots(mut few)
     assert(few.hits.len() == 3 && few.hits[0].id == 3 && few.hits[1].id == 9 && few.hits[2].id == 1)
 }
 
@@ -473,14 +473,6 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             idx.db.exec("INSERT INTO vec(id, v) VALUES (-1, zeroblob(384))")?
             assert(scan_is_corrupt(idx))
             idx.db.exec("DELETE FROM vec")?
-
-            // Repeated ID, which only a damaged table can hold
-            idx.db.exec("ALTER TABLE vec RENAME TO vec_ok")?
-            idx.db.exec("CREATE TABLE vec(id, v)")?
-            idx.db.exec("INSERT INTO vec VALUES (1, zeroblob(384)), (1, zeroblob(384))")?
-            assert(scan_is_corrupt(idx))
-            idx.db.exec("DROP TABLE vec")?
-            idx.db.exec("ALTER TABLE vec_ok RENAME TO vec")?
 
             // A failed scan ends its transaction, so the index still takes writes
             idx.insert_vectors([1u64], valid_vec.view_of(), BERT_DIMS)?

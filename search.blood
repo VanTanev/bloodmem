@@ -138,33 +138,33 @@ priv fn dot_i8_simd(mat: [u8], base: u64, qv: [i8], dims: u64) -> i32 {
 }
 
 @derive(Copy)
-pub struct DotHit {
-    pub id: u64,
-    pub dot: i32,
+priv struct DotHit {
+    priv id: u64,
+    priv dot: i32,
 }
 
 /// Keeps the `DENSE_TOP` largest positive dot products; ties go to the lower ID.
-pub struct TopDots {
-    pub hits: Vec<DotHit>,
-    pub floor: i32,
+priv struct TopDots {
+    priv hits: Vec<DotHit>,
+    priv floor: i32,
 }
 
-pub fn TopDots.new() -> TopDots {
+priv fn new_top_dots() -> TopDots {
     TopDots { hits: Vec.with_capacity(4 * DENSE_TOP), floor: 1 }
 }
 
-pub fn TopDots.offer(mut top: TopDots, id: u64, dot: i32) {
+priv fn offer_dot(mut top: TopDots, id: u64, dot: i32) {
     if dot < top.floor {
         return
     }
     top.hits.push(DotHit { id: id, dot: dot })
     if top.hits.len() == 4 * DENSE_TOP {
-        top.trim()
+        trim_dots(mut top)
     }
 }
 
 /// Sorts best first, drops all but the best `DENSE_TOP` and raises the floor to the last one kept.
-pub fn TopDots.trim(mut top: TopDots) {
+priv fn trim_dots(mut top: TopDots) {
     top.hits.sort_by { a, b =>
         if a.dot > b.dot {
             Ordering.Less
@@ -204,13 +204,13 @@ priv fn dense_search(
     // Embedded before the scan so the read snapshot, which blocks writers, stays short.
     let q_vec = enc.embed_one("${QUERY_PROMPT}${query}")
     let qv = q_vec.view_of()
-    let top = TopDots.new()
+    let top = new_top_dots()
     let compared = false
     let missing = idx.scan_vectors(BERT_DIMS) { id, row =>
         if id < total {
             compared = true
             if !skip.contains(id) {
-                top.offer(id, dot_i8_simd(row, 0, qv, BERT_DIMS))
+                offer_dot(mut top, id, dot_i8_simd(row, 0, qv, BERT_DIMS))
             }
         }
     }?
@@ -231,7 +231,7 @@ priv fn dense_search(
                 if rec.id < total {
                     compared = true
                     if !skip.contains(rec.id) {
-                        top.offer(rec.id, dot_i8_simd(flat.view_of(), base, qv, BERT_DIMS))
+                        offer_dot(mut top, rec.id, dot_i8_simd(flat.view_of(), base, qv, BERT_DIMS))
                     }
                 }
             }
@@ -239,7 +239,7 @@ priv fn dense_search(
             pos = hi
         }
     }
-    top.trim()
+    trim_dots(mut top)
     let inv_denom: f64 = 1.0 / (127.0 * 127.0)
     for rank in 0..top.hits.len() {
         let hit = top.hits[rank]

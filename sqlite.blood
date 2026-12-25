@@ -535,7 +535,9 @@ pub fn SearchIndex.scan_vectors(
 }
 
 /// Stores one `dims`-byte vector per ID, keeping any vector that is already there.
-pub fn SearchIndex.insert_vectors(idx: SearchIndex, ids: [u64], vecs: [u8], dims: u64) needs { SqliteNative } fails { SqliteError } {
+pub fn SearchIndex.insert_vectors(idx: SearchIndex, ids: [u64], vecs: [u8], dims: u64) needs { SqliteNative } fails { SqliteError }
+    requires vecs.len() == ids.len() * dims
+{
     if ids.len() == 0 {
         return
     }
