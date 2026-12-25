@@ -1,0 +1,776 @@
+namespace bloodmem;
+
+pub struct OptionSpec {
+    pub flag: str,
+    pub value: str,
+    pub help: str,
+}
+
+pub struct CommandSpec {
+    pub name: str,
+    pub synopsis: Vec<str>,
+    pub summary: str,
+    pub options: Vec<OptionSpec>,
+    pub details: Vec<str>,
+    pub examples: Vec<Vec<str>>,
+    pub status: str,
+    pub needs_args: bool,
+    pub takes_text: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RecallMode {
+    Regex,
+    Search,
+}
+
+@derive(std.Eq, std.Show)
+pub struct PageCursor {
+    pub offset: u64,
+    pub total: u64,
+    pub digest: str,
+}
+
+pub struct RecallRequest {
+    pub mode: RecallMode,
+    pub query: str,
+    pub sensitive: bool,
+    pub limit: Option<u64>,
+    pub bytes: Option<u64>,
+    pub since: Option<str>,
+    pub page: Option<PageCursor>,
+    pub full: bool,
+}
+
+pub struct WakeRequest {
+    pub task: Option<str>,
+    pub sensitive: bool,
+    pub bytes: Option<u64>,
+    pub plan: Option<str>,
+    pub part: u64,
+    pub total: Option<u64>,
+}
+
+@derive(Copy)
+pub struct ConfigChange {
+    pub knob: Knob,
+    pub value: Option<u64>,
+}
+
+pub enum Command {
+    Help(str),
+    Init,
+    Wake(WakeRequest),
+    Note(str, bool),
+    NextNap,
+    Nap(Block, str, bool),
+    Recall(RecallRequest),
+    Zoom(Block),
+    Forget(Block, bool),
+    Config(Vec<ConfigChange>),
+    Import(str),
+}
+
+priv const STATUS_RULE: str = "0 when the work is done, also for zero results or this help. 1 for invalid input or failed work, with the fix on stderr."
+priv const BLOCK_RULE: str = "<lo>-<hi>  one aligned block of 2, 4, 8, ... memories, both ends included, copied from wake, like 16-31."
+priv const STDIN_MAX: u64 = 65536
+pub const CURSOR_DIGEST_LEN: u64 = 16
+
+priv fn switch_option(flag: str, help: str) -> OptionSpec {
+    OptionSpec { flag: flag.clone(), value: "", help: help.clone() }
+}
+
+priv fn value_option(flag: str, value: str, help: str) -> OptionSpec {
+    OptionSpec { flag: flag.clone(), value: value.clone(), help: help.clone() }
+}
+
+pub fn command_table() -> Vec<CommandSpec> {
+    [
+        CommandSpec {
+            name: "init",
+            synopsis: ["init"],
+            summary: "create this memory, or find it, and print the setup block",
+            options: [],
+            details: [
+                "Takes no operands. It uses $$MEMORY_DIR if set, else ~/.bloodmem/memory if it exists,",
+                "else ~/.optmem/memory if it exists, else it creates ~/.bloodmem/memory.",
+            ],
+            examples: [["init"]],
+            status: STATUS_RULE,
+            needs_args: false,
+            takes_text: false,
+        },
+        CommandSpec {
+            name: "wake",
+            synopsis: ["wake [--for TASK] [--bytes N] [--plan DIGEST] [PART [T]]"],
+            summary: "read your memory, first in every session",
+            options: [
+                value_option("--for", "TASK", "a shorter cover plus the memories that match TASK; - reads TASK from stdin, at most $STDIN_MAX bytes"),
+                value_option("--bytes", "N", "print at most N bytes per part, headers included; a positive whole number"),
+                value_option("--plan", "DIGEST", "page-plan digest printed by part 1; verifies part continuations against drift"),
+            ],
+            details: [
+                "PART  the part to print, from 1. The default is 1.",
+                "T     the number of memories to wake with, from 0 to the current count, so that parts stay stable.",
+                "The matches for TASK are the best ones by rank, listed oldest first, so their order says nothing about rank.",
+                "Read every part until you see \"You are awake.\" If a tool cuts the output, start again at part 1 with --bytes 7500.",
+            ],
+            examples: [["wake"], ["wake", "--for", "proxy rotation"], ["wake", "--for", "proxy rotation", "--bytes", "7500", "--plan", "0123456789abcdef", "2", "296"]],
+            status: "0 when the requested part, or the file that holds it, was delivered. A failed search for TASK only warns on stderr. 1 for invalid input, a missing compression, or failed work.",
+            needs_args: false,
+            takes_text: false,
+        },
+        CommandSpec {
+            name: "note",
+            synopsis: ["note [--check] TEXT", "note [--check] -"],
+            summary: "record one memory",
+            options: [switch_option("--check", "report the bytes used and allowed, and save nothing")],
+            details: [
+                "TEXT  one nonempty line, as one argument, or - to read UTF-8 from stdin.",
+                "The limit is $DEFAULT_ENTRY_CHARS bytes by default. The ENTRY_CHARS row of the config command shows the limit in effect.",
+            ],
+            examples: [["note", "The proxy now uses managed identity."], ["note", "--check", "The proxy now uses managed identity."]],
+            status: STATUS_RULE,
+            needs_args: true,
+            takes_text: true,
+        },
+        CommandSpec {
+            name: "nap",
+            synopsis: ["nap", "nap [--check] <lo>-<hi> TEXT", "nap [--check] <lo>-<hi> -"],
+            summary: "show the next compression, or save it",
+            options: [switch_option("--check", "report the bytes used and allowed, and save nothing")],
+            details: [
+                BLOCK_RULE,
+                "TEXT       one nonempty line, as one argument, or - to read UTF-8 from stdin.",
+                "Blocks are built in order, so give the block that nap asks for.",
+            ],
+            examples: [["nap"], ["nap", "16-31", "The proxy now uses managed identity."]],
+            status: STATUS_RULE,
+            needs_args: false,
+            takes_text: true,
+        },
+        CommandSpec {
+            name: "recall",
+            synopsis: [
+                "recall [-i] [--search | --regex] [--since YYYY-MM-DD] [[--limit N] [--bytes N] [--page CURSOR] | --full] [--] WORD...",
+            ],
+            summary: "find old memories by words or by regex",
+            options: [
+                switch_option("-i", "accepted for compatibility; both modes ignore case already"),
+                switch_option("--search", "rank memories by the words, best first"),
+                switch_option("--regex", "list every match of exactly one pattern, oldest first, newest page first"),
+                value_option("--since", "YYYY-MM-DD", "only memories dated that day or later"),
+                value_option("--limit", "N", "at most N rows per page; a positive whole number; the default is $RECALL_HITS for --search, but $UNMATCHED_NUMBER_FIRST_PAGE_HITS on page 1 when no memory holds the number that the words name"),
+                value_option("--bytes", "N", "at most N bytes per page, headers included; a positive whole number"),
+                value_option("--page", "CURSOR", "the next page, with the CURSOR that the page before printed"),
+                switch_option("--full", "every row in one output; redirect a large one to a file"),
+            ],
+            details: [
+                "WORD...  the words, joined by one space. A pattern matches the whole row: #ID YYYY-MM-DD text.",
+                "Without --search or --regex, text with regex syntax or without a two-letter word runs as a regex.",
+                "To finish a sweep, run each printed continuation until \"End of ranked results.\" or \"End of regex matches.\"",
+                "A ranked list is best first, unlike the oldest-first matches of wake --for.",
+                "It holds the candidates that search kept, not every relevant memory, so also sweep with --regex.",
+                "--limit and --bytes may change between pages.",
+            ],
+            examples: [["recall", "--search", "--limit", "50", "proxy rotation"], ["recall", "--regex", "proxy|gateway"]],
+            status: STATUS_RULE,
+            needs_args: true,
+            takes_text: true,
+        },
+        CommandSpec {
+            name: "zoom",
+            synopsis: ["zoom <lo>-<hi>"],
+            summary: "open a summary into its two halves",
+            options: [],
+            details: [BLOCK_RULE],
+            examples: [["zoom", "16-31"]],
+            status: STATUS_RULE,
+            needs_args: true,
+            takes_text: false,
+        },
+        CommandSpec {
+            name: "forget",
+            synopsis: ["forget [--dry-run] <lo>-<hi>"],
+            summary: "drop a bad summary, so that nap rebuilds it",
+            options: [switch_option("--dry-run", "list what would be dropped, and change nothing")],
+            details: [
+                BLOCK_RULE,
+                "It also drops every later summary of the same size, and at each larger size the summary that covers the block and every later one.",
+                "No memory is lost. Run nap to rebuild the summaries.",
+            ],
+            examples: [["forget", "--dry-run", "16-31"], ["forget", "16-31"]],
+            status: STATUS_RULE,
+            needs_args: true,
+            takes_text: false,
+        },
+        CommandSpec {
+            name: "config",
+            synopsis: ["config [NAME=N | NAME=]..."],
+            summary: "show the sizes of this memory, or change them",
+            options: [],
+            details: [
+                "NAME=N  sets a size to a positive whole number. NAME= restores the default.",
+                "Names: ${knob_names_csv()}.",
+                "ENTRY_CHARS is at most 280. FOR_HITS must be smaller than FOR_LINES.",
+                "Nothing changes unless every assignment is valid.",
+            ],
+            examples: [["config"], ["config", "FOR_LINES=90", "FOR_HITS=20"]],
+            status: STATUS_RULE,
+            needs_args: false,
+            takes_text: false,
+        },
+        CommandSpec {
+            name: "import",
+            synopsis: ["import FILE"],
+            summary: "bulk-load dated memories, for a new store only",
+            options: [],
+            details: [
+                "FILE  UTF-8 text with one memory per nonblank line, as YYYY-MM-DD text, oldest first.",
+                "Every line is checked before any is saved.",
+                "Import a file once: a second run can append duplicates when its dates still pass.",
+            ],
+            examples: [["import", "./notes.txt"]],
+            status: STATUS_RULE,
+            needs_args: true,
+            takes_text: false,
+        },
+    ]
+}
+
+pub fn find_command(name: str) -> Option<CommandSpec> {
+    for spec in move command_table() {
+        if spec.name == name {
+            return .Some(move spec)
+        }
+    }
+    .None
+}
+
+priv fn CommandSpec.option(spec: CommandSpec, flag: str) -> Option<OptionSpec> {
+    for opt in spec.options {
+        if opt.flag == flag {
+            return .Some(opt.clone())
+        }
+    }
+    .None
+}
+
+priv fn CommandSpec.option_names(spec: CommandSpec) -> str {
+    let names: Vec<str> = ["-h", "--help"]
+    for opt in spec.options {
+        names.push(opt.flag.clone())
+    }
+    names.push("--")
+    std.text.join(names, ", ")
+}
+
+priv fn CommandSpec.example(spec: CommandSpec, me: str) -> str {
+    command_line(me, spec.examples[0].view_of())
+}
+
+pub fn root_help(me: str) -> str {
+    let out: Vec<str> = [
+        "BloodMem: a permanent, append-only memory for AI agents.",
+        "",
+        "usage: $me <command> [arguments]",
+        "",
+    ]
+    for spec in move command_table() {
+        let line = "  "
+        std.text.push_pad_end(mut line, spec.name, 8, std.text.Char(32u32))
+        line.push(spec.summary)
+        out.push(move line)
+    }
+    out.push("")
+    out.push("Start with: $me wake")
+    out.push("For the arguments of one command, run it with --help, like: $me recall --help")
+    out.push("The memories live in ~/.bloodmem/memory (or ~/.optmem/memory if present), or in $$MEMORY_DIR if set.")
+    out.push("Exit status: $STATUS_RULE")
+    out.push("See github.com/VanTanev/bloodmem.")
+    std.text.join(out, "\n")
+}
+
+pub fn CommandSpec.help(spec: CommandSpec, me: str) -> str {
+    let out: Vec<str> = []
+    for line in spec.synopsis {
+        out.push("usage: $me $line")
+    }
+    out.push("")
+    out.push("${spec.name}: ${spec.summary}.")
+    for line in spec.details {
+        out.push("  $line")
+    }
+    out.push("")
+    out.push("Options:")
+    for opt in spec.options {
+        let shown = if opt.value.is_empty() { opt.flag.clone() } else { "${opt.flag} ${opt.value}" }
+        let line = "  "
+        std.text.push_pad_end(mut line, shown, 20, std.text.Char(32u32))
+        line.push(" ${opt.help}")
+        out.push(move line)
+    }
+    out.push("  -h, --help           print this help and touch nothing")
+    out.push("  --                   treat everything after it as data")
+    out.push("")
+    out.push(if spec.examples.len() == 1 { "Example:" } else { "Examples:" })
+    for args in spec.examples {
+        out.push("  ${command_line(me, args.view_of())}")
+    }
+    out.push("")
+    out.push("Exit status: ${spec.status}")
+    std.text.join(out, "\n")
+}
+
+priv struct ParsedArgs {
+    values: Map<str, str>,
+    operands: Vec<str>,
+}
+
+priv fn ParsedArgs.has(p: ParsedArgs, flag: str) -> bool {
+    p.values.contains(flag)
+}
+
+priv fn is_check(args: [str]) -> bool {
+    for a in args {
+        if a == "--" {
+            return false
+        }
+        if a == "--check" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn CommandSpec.text_target(spec: CommandSpec, args: [str], with_check: bool) -> Option<str> {
+    let target = if with_check { "${spec.name} --check" } else { spec.name.clone() }
+    if spec.name != "nap" {
+        return .Some(target)
+    }
+    for a in args {
+        if (try parse_block_id(a)).is_ok() {
+            return .Some("$target $a")
+        }
+    }
+    .None
+}
+
+priv fn CommandSpec.retry(spec: CommandSpec, args: [str], me: str) -> str {
+    match spec.name {
+        "note" | "nap" => {
+            let .Some(target) = spec.text_target(args, is_check(args)) else {
+                return "$me nap"
+            }
+            handover(me, target, LINE_PLACEHOLDER)
+        }
+        "config" => "$me config",
+        "zoom" | "forget" | "import" => "$me ${spec.name} --help",
+        _ => spec.example(me),
+    }
+}
+
+priv fn CommandSpec.dash_hint(spec: CommandSpec, args: [str], me: str) -> str {
+    let hint = "\nFor text that starts with a dash, put -- before it."
+    let sample = host_shell().quote("-O2 is on")
+    if spec.name == "recall" {
+        return "$hint Run: $me recall -- $sample"
+    }
+    let .Some(target) = spec.text_target(args, true) else {
+        return "$hint Give the block that nap asks for, like: nap <lo>-<hi> -- TEXT"
+    }
+    let drop = if is_check(args) { "" } else { "\nTo save the text, leave out --check." }
+    "$hint Run: $me $target -- $sample$drop"
+}
+
+priv fn unknown_option(spec: CommandSpec, token: str, args: [str], me: str) -> AppError {
+    let msg = "${echo_input(token)} is not an option of ${spec.name}. Options: ${spec.option_names()}. Run: ${spec.retry(args, me)}"
+    if spec.takes_text {
+        msg.push(spec.dash_hint(args, me))
+    } else if spec.option("--for") is .Some(_) {
+        msg.push("\nFor a task that starts with a dash, use --for=TASK. Run: $me ${spec.name} ${host_shell().quote("--for=-O2 build")}")
+    }
+    AppError { message: msg }
+}
+
+priv fn is_dashed(token: str) -> bool {
+    token.len() > 1 && token.byte(0) == 45u8
+}
+
+priv fn split_args(spec: CommandSpec, args: [str], me: str) -> ParsedArgs fails { AppError } {
+    let values: Map<str, str> = Map.new()
+    let operands: Vec<str> = []
+    let options_ended = false
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i]
+        i += 1
+        if options_ended || !is_dashed(token) {
+            operands.push(token.clone())
+            continue
+        }
+        if token == "--" {
+            options_ended = true
+            continue
+        }
+        if token == "-h" || token == "--help" {
+            fail AppError { message: "$token must be the only argument. Run: $me ${spec.name} --help" }
+        }
+        let eq = token.find("=") catch {
+            NotFound { .. } => token.len()
+        }
+        let flag = token[0..eq].clone()
+        let .Some(opt) = spec.option(flag) else {
+            fail unknown_option(spec, token, args, me)
+        }
+        if opt.value.is_empty() {
+            if eq < token.len() {
+                fail AppError { message: "$flag takes no value, but got ${echo_input(token)}. Run: ${spec.retry(args, me)}" }
+            }
+            values.insert(move flag, "")
+            continue
+        }
+        if values.contains(flag) {
+            fail AppError { message: "$flag is given twice. Give it once. Run: ${spec.example(me)}" }
+        }
+        let value = ""
+        if eq < token.len() {
+            value = token[eq + 1..token.len()].clone()
+        } else if i < args.len() {
+            let next = args[i]
+            let is_option = is_dashed(next) && (next.byte(1) < 48u8 || next.byte(1) > 57u8)
+            if is_option && next != "--" && next != "-h" && next != "--help" {
+                let next_eq = next.find("=") catch {
+                    NotFound { .. } => next.len()
+                }
+                if spec.option(next[0..next_eq]) is .None {
+                    fail unknown_option(spec, next, args, me)
+                }
+            }
+            if !is_option {
+                value = next.clone()
+                i += 1
+            }
+        }
+        if value.trim().is_empty() {
+            fail AppError { message: "$flag needs a value, ${opt.value}: ${opt.help}. Run: ${spec.example(me)}" }
+        }
+        values.insert(move flag, value)
+    }
+    ParsedArgs { values: values, operands: operands }
+}
+
+priv fn count_value(spec: CommandSpec, p: ParsedArgs, flag: str, me: str) -> Option<u64> fails { AppError } {
+    let .Some(raw) = p.values.get_view(flag) else {
+        return .None
+    }
+    let .Some(n) = parse_positive_u64(raw) else {
+        fail AppError {
+            message: "$flag must be a whole number from 1 to ${std.u64.MAX}, not ${echo_input(raw)}. Run: ${spec.example(me)}",
+        }
+    }
+    .Some(n)
+}
+
+pub fn is_calendar_date(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != 45u8 || s.byte(7) != 45u8 {
+        return false
+    }
+    if !is_ascii_digits(s[0..4]) || !is_ascii_digits(s[5..7]) || !is_ascii_digits(s[8..10]) || s.starts_with("0000") {
+        return false
+    }
+    (try std.time.parse_date(s)).is_ok()
+}
+
+pub fn PageCursor.to_str(cursor: PageCursor) -> str {
+    "${cursor.offset}.${cursor.total}.${cursor.digest}"
+}
+
+priv fn is_lower_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_cursor(raw: str) -> Option<PageCursor> {
+    let fields = raw.split(".")
+    if fields.len() != 3 || fields[2].len() != CURSOR_DIGEST_LEN || !is_lower_hex(fields[2]) {
+        return .None
+    }
+    let .Some(offset) = parse_positive_u64(fields[0]) else {
+        return .None
+    }
+    let .Some(total) = parse_positive_u64(fields[1]) else {
+        return .None
+    }
+    .Some(PageCursor { offset: offset, total: total, digest: fields[2].clone() })
+}
+
+priv fn parse_wake(spec: CommandSpec, p: ParsedArgs, me: str) -> WakeRequest fails { AppError } {
+    if p.operands.len() > 2 {
+        fail AppError { message: "wake takes at most a part and a memory count, but got ${p.operands.len()} operands. Quote the task. Run: $me wake --for ${host_shell().quote("proxy rotation")}" }
+    }
+    let task = p.values.get_cloned("--for")
+    let sensitive = if task is .Some(t) { is_sensitive_query(t) } else { false }
+    let plan = p.values.get_cloned("--plan")
+    if plan is .Some(raw) {
+        if raw.len() != CURSOR_DIGEST_LEN || !is_lower_hex(raw) {
+            fail AppError { message: "${echo_input(raw)} is not a wake plan digest. Copy the whole command that part 1 printed, or start again. Run: $me wake" }
+        }
+    }
+    let part: u64 = 1
+    let total: Option<u64> = .None
+    if p.operands.get_view(0) is .Some(raw) {
+        let .Some(n) = parse_positive_u64(raw) else {
+            fail AppError { message: "${echo_input(raw)} is not a part. A part is a whole number from 1. Run: $me wake" }
+        }
+        part = n
+    }
+    if p.operands.get_view(1) is .Some(raw) {
+        if !is_ascii_digits(raw) {
+            fail AppError { message: "${echo_input(raw)} is not a memory count. Use the count that wake prints, a whole number. Run: $me wake" }
+        }
+        let n = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => fail AppError { message: "$raw is not a memory count. Run: $me wake" },
+            std.Overflow { .. } => fail AppError { message: "$raw is too large for a memory count. Run: $me wake" },
+        }
+        total = .Some(n)
+    }
+    let bytes = count_value(spec, p, "--bytes", me)?
+    if part > 1 && total is .Some(_) && plan is .None {
+        fail AppError {
+            message: "Part $part needs the --plan digest that part 1 printed so BloodMem can verify continuity. Start again at part 1. Run: ${wake_command(me, task, sensitive, bytes)}",
+        }
+    }
+    WakeRequest { task: task, sensitive: sensitive, bytes: bytes, plan: plan, part: part, total: total }
+}
+
+priv fn parse_recall(spec: CommandSpec, p: ParsedArgs, me: str) -> RecallRequest fails { AppError } {
+    if p.has("--search") && p.has("--regex") {
+        fail AppError { message: "--search and --regex conflict. Give one of them. Run: ${spec.example(me)}" }
+    }
+    for flag in ["--page", "--limit", "--bytes"] {
+        if p.has("--full") && p.has(flag) {
+            fail AppError { message: "--full and $flag conflict: --full prints every row. Give one of them. Run: ${spec.example(me)}" }
+        }
+    }
+    let query = std.text.join(p.operands, " ")
+    if query.trim().is_empty() {
+        fail AppError { message: "recall needs words or a pattern. Run: ${spec.example(me)}" }
+    }
+    let since = p.values.get_cloned("--since")
+    if since is .Some(date) {
+        if !is_calendar_date(date) {
+            fail AppError {
+                message: "--since must be a real date as YYYY-MM-DD, not ${echo_input(date)}. Run: $me recall --since 2026-12-01 ${host_shell().quote("proxy rotation")}",
+            }
+        }
+    }
+    let sensitive = is_sensitive_query(query)
+    let mode = RecallMode.Search
+    if p.has("--regex") {
+        if p.operands.len() != 1 {
+            fail AppError {
+                message: "--regex takes exactly one pattern, but got ${p.operands.len()}. Quote the pattern. Run: ${command_line(me, spec.examples[1].view_of())}",
+            }
+        }
+        compile_recall_regex(query, me, since)?
+        mode = RecallMode.Regex
+    } else if !p.has("--search") && looks_like_regex(query) {
+        if (try compile_recall_regex(query, me, since)).is_ok() {
+            mode = RecallMode.Regex
+        }
+    }
+    if mode == RecallMode.Search {
+        query = one_line(query)
+        if is_sensitive_query(query) {
+            sensitive = true
+        }
+        if query.is_empty() {
+            fail AppError { message: "recall needs words or a pattern. Run: ${spec.example(me)}" }
+        }
+    }
+    let req = RecallRequest {
+        mode: mode,
+        query: query,
+        sensitive: sensitive,
+        limit: count_value(spec, p, "--limit", me)?,
+        bytes: count_value(spec, p, "--bytes", me)?,
+        since: since,
+        page: .None,
+        full: p.has("--full"),
+    }
+    if p.values.get_cloned("--page") is .Some(raw) {
+        let .Some(cursor) = parse_cursor(raw) else {
+            fail AppError {
+                message: "${echo_input(raw)} is not a page cursor. Copy the whole command that the page before printed, or start again. Run: ${req.command(me, .None)}",
+            }
+        }
+        req.page = .Some(cursor)
+    }
+    req
+}
+
+priv fn parse_config(p: ParsedArgs, me: str) -> Vec<ConfigChange> fails { AppError } {
+    let out: Vec<ConfigChange> = []
+    let seen: Set<str> = Set.new()
+    for a in p.operands {
+        let eq = a.find("=") catch {
+            NotFound { .. } => fail AppError {
+                message: "${echo_input(a)} is not an assignment. Use NAME=N, or NAME= for the default. Names: ${knob_names_csv()}. Run: $me config",
+            }
+        }
+        let name = std.text.ascii_upper_str(a[0..eq].trim())
+        let .Some(knob) = Knob.from_name(name) else {
+            fail AppError { message: "${echo_input(a[0..eq])} is not a size. Names: ${knob_names_csv()}. Run: $me config" }
+        }
+        if !seen.insert(knob.as_name()) {
+            fail AppError { message: "${knob.as_name()} is given twice. Give it once. Run: $me config" }
+        }
+        let raw = a[eq + 1..a.len()].trim()
+        let value: Option<u64> = if raw.is_empty() {
+            .None
+        } else {
+            .Some(validate_knob(knob, raw, "") catch {
+                AppError { message } => fail AppError { message: "$message Run: $me config" }
+            })
+        }
+        out.push(ConfigChange { knob: knob, value: value })
+    }
+    out
+}
+
+priv fn only_operand(spec: CommandSpec, p: ParsedArgs, args: [str], what: str, me: str) -> str fails { AppError } {
+    if p.operands.len() == 1 {
+        if p.operands[0].trim().is_empty() {
+            fail AppError { message: "${spec.name} got a blank argument, but needs a $what. Run: ${spec.retry(args, me)}" }
+        }
+        return p.operands[0].clone()
+    }
+    fail AppError { message: "${spec.name} needs exactly one $what, but got ${p.operands.len()}. Run: ${spec.retry(args, me)}" }
+}
+
+priv fn block_operand(spec: CommandSpec, raw: str, me: str) -> Block fails { AppError } {
+    parse_block_id(raw) catch {
+        AppError { message } => fail AppError { message: "$message Run: $me ${if spec.name == "nap" { "nap" } else { "wake" }}" }
+    }
+}
+
+pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
+    if args.len() == 0 {
+        return Command.Help(root_help(me))
+    }
+    let name = args[0]
+    if name == "-h" || name == "--help" {
+        if args.len() > 1 {
+            fail AppError { message: "$name must be the only argument. Run: $me --help\nFor one command, put it first. Run: $me recall --help" }
+        }
+        return Command.Help(root_help(me))
+    }
+    let .Some(spec) = find_command(name) else {
+        let names = [c.name.clone() for c in command_table()]
+        fail AppError { message: "${echo_input(name)} is not a command. Commands: ${std.text.join(names, ", ")}. Run: $me --help" }
+    }
+    let rest = args[1..args.len()]
+    if (rest.len() == 0 && spec.needs_args) || (rest.len() == 1 && (rest[0] == "-h" || rest[0] == "--help")) {
+        return Command.Help(spec.help(me))
+    }
+    let p = split_args(spec, rest, me)?
+    match name {
+        "wake" => Command.Wake(parse_wake(spec, p, me)?),
+        "note" => Command.Note(only_operand(spec, p, rest, "line of text, quoted as one argument", me)?, p.has("--check")),
+        "nap" => {
+            if p.operands.is_empty() && !p.has("--check") {
+                return Command.NextNap
+            }
+            if p.operands.len() != 2 {
+                fail AppError {
+                    message: "nap needs a block and one line of text, quoted as one argument, but got ${p.operands.len()} operands. Run: ${spec.retry(rest, me)}\nTo see the next compression, run: $me nap",
+                }
+            }
+            if p.operands[1].trim().is_empty() {
+                fail AppError { message: "nap got a blank line of text. Run: ${spec.retry(rest, me)}" }
+            }
+            Command.Nap(block_operand(spec, p.operands[0], me)?, p.operands[1].clone(), p.has("--check"))
+        }
+        "recall" => Command.Recall(parse_recall(spec, p, me)?),
+        "zoom" => Command.Zoom(block_operand(spec, only_operand(spec, p, rest, "block", me)?, me)?),
+        "forget" => Command.Forget(block_operand(spec, only_operand(spec, p, rest, "block", me)?, me)?, p.has("--dry-run")),
+        "config" => Command.Config(parse_config(p, me)?),
+        "import" => Command.Import(only_operand(spec, p, rest, "file", me)?),
+        _ => {
+            if !p.operands.is_empty() {
+                fail AppError { message: "init takes no operands, but got ${echo_input(p.operands[0])}. Run: $me init" }
+            }
+            Command.Init
+        }
+    }
+}
+
+pub fn Command.reads_stdin(cmd: Command) -> bool {
+    match cmd {
+        .Wake(req) => if req.task is .Some(t) { t == "-" } else { false },
+        .Note(text, _) => text == "-",
+        .Nap(_, text, _) => text == "-",
+        _ => false,
+    }
+}
+
+priv fn strip_utf8_bom(s: str) -> str {
+    if s.starts_with("\u{FEFF}") {
+        return s[3..s.len()].clone()
+    }
+    s.clone()
+}
+
+priv fn read_stdin_bounded(max_bytes: u64) -> Option<str> needs { std.sys.Stdio } fails { AppError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    while buf.len() <= max_bytes {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { kind, .. } => fail AppError { message: "stdin: ${kind.message()}. Pass the text as one argument instead of -." }
+        }
+        if n == 0 {
+            let s = buf.to_str() catch {
+                std.Malformed { .. } => fail AppError { message: "stdin is not valid UTF-8. Convert it to UTF-8, then run the command again." }
+            }
+            return .Some(strip_utf8_bom(s))
+        }
+    }
+    .None
+}
+
+pub fn read_text_operand(arg: str, config: Config) -> str needs { std.sys.Stdio } fails { AppError } {
+    if arg != "-" {
+        return arg.clone()
+    }
+    let cap = 4 * config.entry_chars + 2
+    let refusal = "Too long: more than $cap characters on stdin, limit ${config.entry_chars} bytes. Compress it further."
+    let .Some(text) = read_stdin_bounded((cap + 1) * 4)? else {
+        fail AppError { message: refusal }
+    }
+    if count_chars(text) > cap {
+        fail AppError { message: refusal }
+    }
+    text
+}
+
+pub fn read_task(raw: str, me: str) -> (str, bool) needs { std.sys.Stdio } fails { AppError } {
+    let example = "Run: $me wake --for ${host_shell().quote("proxy rotation")}"
+    let text = raw.clone()
+    if raw == "-" {
+        let .Some(piped) = read_stdin_bounded(STDIN_MAX)? else {
+            fail AppError { message: "The task on stdin is over $STDIN_MAX bytes. Give 4 to 10 concrete terms. $example" }
+        }
+        text = piped
+    }
+    let sensitive = is_sensitive_query(text)
+    let task = one_line(text)
+    if task.is_empty() {
+        fail AppError { message: "The task on stdin is empty. $example" }
+    }
+    (task, sensitive || is_sensitive_query(task))
+}

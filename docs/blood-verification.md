@@ -22,7 +22,8 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Corrupt cache files, including negative FTS/vector rowids, out-of-range vector IDs, or wrong-length vector blobs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
    Read-only or locked cache directories fall back to `:memory:`.
    While vectors are missing, `credit_matches_without_vector` gives each keyword match without a vector the best similarity of the scan, so that the missing vector costs it no points.
-   Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `bmem wake` from waking a session.
+   Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `bmem wake` from waking a session: the cover is delivered, and a warning goes to stderr.
+   `recall --page` never embeds new vectors, because they would change the ranks that the cursor covers.
 5. **WordPiece and BERT numerical parity.**
    Pure-Blood WordPiece tokenization (`wordpiece.blood` + `wordpiece_unicode.blood`) preserves `added_tokens`, applies Unicode 16.0.0 NFD accent stripping (including algorithmic Hangul Jamo decomposition), strips `Cc` and `Cf` controls, splits on Unicode `P*` punctuation, and truncates at 126 content tokens.
    It tracks HuggingFace `tokenizers` closely on multilingual text, with minor differences on rare characters whose Unicode category differs across Unicode versions.

@@ -5,16 +5,19 @@ pub const QUERY_PROMPT: str = "Represent this sentence for searching relevant pa
 pub const EMBED_BATCH: u64 = 4
 pub const EMBED_BUDGET_NS: u64 = 2000000000
 pub const RECALL_HITS: u64 = 20
+pub const UNMATCHED_NUMBER_FIRST_PAGE_HITS: u64 = 3
 
 priv const RARE_IDENT_HITS: u64 = 50
-priv const BM25_WEIGHT: f64 = 0.25
+priv const BM25_WEIGHT: f64 = 0.35
 priv const BM25_WEIGHT_RARE_IDENT: f64 = 0.50
 priv const IDENT_BONUS: f64 = 0.30
 priv const IDENT_IDF_PIVOT: f64 = 15.0
 priv const IDENT_IDF_SMOOTH: f64 = 7.5
 priv const RECENCY_BONUS: f64 = 0.10
-priv const HYBRID_FLOOR_SCORE: f64 = 0.50
-priv const HYBRID_FLOOR_OF_BEST: f64 = 0.50
+priv const UPDATE_WINDOW: u64 = 8
+priv const UPDATE_NEAR_TIE: f64 = 0.90
+priv const HYBRID_FLOOR_SCORE: f64 = 0.55
+priv const HYBRID_FLOOR_OF_BEST: f64 = 0.60
 
 @derive(Copy, std.Eq, std.Show)
 pub enum SearchEngine {
@@ -22,10 +25,10 @@ pub enum SearchEngine {
     Hybrid,
 }
 
-pub fn SearchEngine.as_label(e: SearchEngine) -> str {
-    match e {
-        .Keyword => "keyword",
-        .Hybrid => "hybrid",
+pub fn search_engine_label(engine: SearchEngine, full_dense: bool) -> str {
+    match engine {
+        .Keyword => "keyword search",
+        .Hybrid => if full_dense { "hybrid search" } else { "partial hybrid search" },
     }
 }
 
@@ -33,6 +36,22 @@ pub struct SearchResult {
     pub hits: Vec<ScoredHit>,
     pub engine: SearchEngine,
     pub literal_count: u64,
+    pub eligible_count: u64,
+    pub searched_count: u64,
+    pub full_dense: bool,
+    pub best_score: Option<f64>,
+    pub unmatched_numbers: Vec<str>,
+    pub all_numbers_unmatched: bool,
+}
+
+pub fn SearchResult.is_weak(res: SearchResult) -> bool {
+    if !res.full_dense {
+        return false
+    }
+    if res.best_score is .Some(best) {
+        return best < HYBRID_FLOOR_SCORE
+    }
+    false
 }
 
 priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
@@ -162,20 +181,65 @@ priv fn count_above_hybrid_floor(ranked: [ScoredHit]) -> u64 {
     n
 }
 
+priv fn promote_adjacent_newer_ties(mut ranked: Vec<ScoredHit>, count: u64) {
+    for i in 1..count {
+        let at = i
+        while at > 0 {
+            let above = ranked[at - 1]
+            let hit = ranked[at]
+            let is_update = hit.id > above.id && hit.id - above.id <= UPDATE_WINDOW
+            if !is_update || hit.score < above.score * UPDATE_NEAR_TIE {
+                break
+            }
+            ranked[at - 1] = hit
+            ranked[at] = above
+            at -= 1
+        }
+    }
+}
+
+priv fn is_numbered(ident: str) -> bool {
+    if is_calendar_date(ident) {
+        return false
+    }
+    for i in 0..ident.len() {
+        if ident.byte(i) >= 48u8 && ident.byte(i) <= 57u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn unmatched_numbers(idents: [str], hits: [Vec<u64>]) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let any_matched = false
+    for i in 0..idents.len() {
+        if !is_numbered(idents[i]) {
+            continue
+        }
+        if !hits[i].is_empty() {
+            any_matched = true
+        } else {
+            out.push(idents[i].clone())
+        }
+    }
+    (out, !any_matched && !out.is_empty())
+}
+
 priv const VOCAB_CHUNK: u64 = 4096
 
 priv fn find_typo_fixes(
     idx: SearchIndex,
     words: [str],
-    total: u64,
+    scope: IdScope,
 ) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
     let fixes: Map<str, str> = Map.new()
-    if total == 0 {
+    if scope.len() == 0 {
         return fixes
     }
     let unknown: Vec<str> = []
     for w in words {
-        if !idx.has_keyword(w, total)? && idx.literal(w, total)?.is_empty() {
+        if !idx.has_keyword(w, scope)? && idx.literal(w, scope)?.is_empty() {
             unknown.push(w.clone())
         }
     }
@@ -184,10 +248,12 @@ priv fn find_typo_fixes(
     }
     let vocab: Map<str, u64> = Map.new()
     let pos: u64 = 0
-    while pos < total {
-        let hi = std.num.min(total, pos + VOCAB_CHUNK)
+    while pos < scope.total {
+        let hi = std.num.min(scope.total, pos + VOCAB_CHUNK)
         for rec in log_slice(idx.dir, pos, hi)? {
-            count_vocab(rec.text, mut vocab)
+            if scope.contains(rec.id) {
+                count_vocab(rec.text, mut vocab)
+            }
         }
         pos = hi
     }
@@ -274,14 +340,14 @@ priv fn dense_scan(
     idx: SearchIndex,
     enc: BertEncoder,
     query: str,
-    total: u64,
+    scope: IdScope,
     skip: Set<u64>,
     mut scores: Map<u64, f64>,
 ) -> DenseCoverage needs { SqliteNative } fails { SqliteError } {
-    let table = idx.load_vectors(total, BERT_DIMS)?
+    let table = idx.load_vectors(scope.total, BERT_DIMS)?
     let n = table.ids.len()
     let has_eligible = for row in 0..n {
-        if !skip.contains(table.ids[row]) {
+        if scope.contains(table.ids[row]) && !skip.contains(table.ids[row]) {
             break true
         }
     } else {
@@ -295,9 +361,14 @@ priv fn dense_scan(
     let mat = table.data.view_of()
     let inv_denom: f64 = 1.0 / (127.0 * 127.0)
 
+    let with_vector: u64 = 0
     let cand: Vec<ScoredHit> = Vec.with_capacity(n)
     for row in 0..n {
         let id = table.ids[row]
+        if !scope.contains(id) {
+            continue
+        }
+        with_vector += 1
         if skip.contains(id) {
             continue
         }
@@ -308,7 +379,7 @@ priv fn dense_scan(
         }
     }
     cand.sort_by { a, b => hit_order(a, b) }
-    if n < total && cand.len() > 0 {
+    if with_vector < scope.len() && cand.len() > 0 {
         credit_matches_without_vector(table.ids.view_of(), cand[0].score, mut scores)
     }
     let top_n = std.num.min(cand.len(), 100)
@@ -316,7 +387,7 @@ priv fn dense_scan(
         let c = cand[rank]
         add_score(mut scores, c.id, c.score + 0.05 / (11.0 + rank.to_f64()))
     }
-    DenseCoverage { scored_any: true, complete: n == total }
+    DenseCoverage { scored_any: true, complete: with_vector == scope.len() }
 }
 
 priv fn phrase_if_usable(cleaned: str) -> Option<str> {
@@ -341,7 +412,7 @@ priv fn phrase_if_usable(cleaned: str) -> Option<str> {
 priv fn run_search_on_index(
     idx: SearchIndex,
     query: str,
-    total: u64,
+    scope: IdScope,
     limit: u64,
     skip: Set<u64>,
     backfill: bool,
@@ -350,7 +421,7 @@ priv fn run_search_on_index(
     let typed = search_terms(query)
     let orig_cleaned = typed.cleaned.clone()
     let correctable = typed.correctable_words()
-    let fixes = find_typo_fixes(idx, correctable.view_of(), total)?
+    let fixes = find_typo_fixes(idx, correctable.view_of(), scope)?
     let query_rewritten = !fixes.is_empty()
     let terms = if query_rewritten { typed.corrected(fixes) } else { typed }
 
@@ -358,14 +429,14 @@ priv fn run_search_on_index(
     let ident_hits: Vec<Vec<u64>> = Vec.with_capacity(terms.idents.len())
     let has_rare_ident = false
     for ident in terms.idents {
-        let hits = idx.literal(ident, total)?
+        let hits = idx.literal(ident, scope)?
         if hits.len() > 0 && hits.len() <= RARE_IDENT_HITS {
             has_rare_ident = true
         }
         ident_hits.push(move hits)
     }
     let bm25_weight = if has_rare_ident { BM25_WEIGHT_RARE_IDENT } else { BM25_WEIGHT }
-    let kw_hits = idx.keywords(terms.words.view_of(), total)?
+    let kw_hits = idx.keywords(terms.words.view_of(), scope)?
     apply_ranked(kw_hits.view_of(), bm25_weight, 0.15, mut scores)
 
     let literal_count: u64 = 0
@@ -376,7 +447,7 @@ priv fn run_search_on_index(
         }
     }
     if phrase_if_usable(orig_cleaned) is .Some(orig_phrase) {
-        let orig_hits = idx.literal(orig_phrase, total)?
+        let orig_hits = idx.literal(orig_phrase, scope)?
         literal_count = orig_hits.len()
         for id in orig_hits {
             add_score(mut scores, id, 0.5)
@@ -384,7 +455,7 @@ priv fn run_search_on_index(
     }
     if query_rewritten && literal_count == 0 {
         if phrase_if_usable(terms.cleaned) is .Some(fixed_phrase) {
-            for id in idx.literal(fixed_phrase, total)? {
+            for id in idx.literal(fixed_phrase, scope)? {
                 add_score(mut scores, id, 0.5)
             }
         }
@@ -392,13 +463,13 @@ priv fn run_search_on_index(
 
     let engine = SearchEngine.Keyword
     let full_dense = false
-    if total > 0 {
+    if scope.len() > 0 {
         if load_encoder() is .Some(enc) {
             let cov = try {
                 if backfill && idx.persistent {
                     embed_backlog(idx, enc, EMBED_BUDGET_NS)?
                 }
-                dense_scan(idx, enc, terms.cleaned, total, skip, mut scores)?
+                dense_scan(idx, enc, terms.cleaned, scope, skip, mut scores)?
             } catch {
                 AppError { .. } => DenseCoverage { scored_any: false, complete: false },
                 SqliteError { code, message } => {
@@ -421,7 +492,7 @@ priv fn run_search_on_index(
             continue
         }
         let s = scores.get(k) catch { NotFound { .. } => 0.0 }
-        ranked.push(ScoredHit { id: k, score: s + recency_bonus(k, total) })
+        ranked.push(ScoredHit { id: k, score: s + recency_bonus(k, scope.total) })
     }
     ranked.sort_by { a, b => hit_order(a, b) }
     let kept = if engine == SearchEngine.Hybrid && full_dense {
@@ -429,20 +500,36 @@ priv fn run_search_on_index(
     } else {
         ranked.len()
     }
+    let searched = scope.len()
+    for id in skip.items_view() {
+        if scope.contains(id) {
+            searched -= 1
+        }
+    }
+    let best_score: Option<f64> = if ranked.is_empty() { .None } else { .Some(ranked[0].score) }
+    if full_dense {
+        promote_adjacent_newer_ties(mut ranked, kept)
+    }
     let take = std.num.min(kept, limit)
+    let (missing_nums, all_nums_missing) = unmatched_numbers(terms.idents.view_of(), ident_hits.view_of())
     SearchResult {
         hits: ranked.slice(0, take),
         engine: engine,
         literal_count: literal_count,
+        eligible_count: kept,
+        searched_count: searched,
+        full_dense: full_dense,
+        best_score: best_score,
+        unmatched_numbers: missing_nums,
+        all_numbers_unmatched: all_nums_missing,
     }
 }
 
-/// Searches `[0, total)` for the best-matching memories, excluding `skip`.
 /// Falls back to an in-memory SQLite index if the persistent cache fails mid-search.
 pub fn search_memories(
     d: str,
     query: str,
-    total: u64,
+    scope: IdScope,
     limit: u64,
     skip: Set<u64>,
     backfill: bool,
@@ -450,7 +537,7 @@ pub fn search_memories(
     let persistent_res: Option<SearchResult> = try {
         let idx = SearchIndex.open(d, false)?
         defer { SearchIndex.close(move idx) }
-        .Some(run_search_on_index(idx, query, total, limit, skip, backfill)?)
+        .Some(run_search_on_index(idx, query, scope, limit, skip, backfill)?)
     } catch {
         SqliteError { code, .. } => {
             if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
@@ -471,5 +558,5 @@ pub fn search_memories(
     }
     let mem_idx = SearchIndex.open(d, true)?
     defer { SearchIndex.close(move mem_idx) }
-    run_search_on_index(mem_idx, query, total, limit, skip, false)?
+    run_search_on_index(mem_idx, query, scope, limit, skip, false)?
 }

@@ -1,0 +1,685 @@
+namespace bloodmem;
+
+pub enum CompiledRecallRegex {
+    Linear { matcher: regex.Matcher },
+    Pcre { matcher: regex.PcreMatcher },
+}
+
+pub fn compile_recall_regex(pattern: str, me: str, since: Option<str>) -> CompiledRecallRegex fails { AppError } {
+    let ci_pat = "(?i)$pattern"
+    let lin = try {
+        regex.Matcher.compile(ci_pat, regex.CompileOptions {
+            unicode: true,
+            budget: regex.BudgetMode.Runtime,
+        })?
+    }
+    if lin is .Ok(m) {
+        return CompiledRecallRegex.Linear { matcher: m }
+    }
+    let pcre = regex.compile_pcre_with(pattern, regex.PcreOptions {
+        case_insensitive: true,
+        need_captures: false,
+    }) catch {
+        regex.Refused { .. } => fail AppError {
+            message: "${echo_input(pattern)} is not a valid regex. To match it as plain text, escape it. Run: ${exact_phrase_command(me, pattern, since, is_sensitive_query(pattern))}",
+        }
+    }
+    CompiledRecallRegex.Pcre { matcher: pcre }
+}
+
+priv fn recall_regex_matches(pat: CompiledRecallRegex, rec: MemoryRecord, me: str) -> bool fails { AppError } {
+    let line = "#${rec.id} ${rec.date} ${rec.text}"
+    match pat {
+        .Linear { matcher } => regex.is_match(matcher, line),
+        .Pcre { matcher } => {
+            let b = std.bytes.of_str(line)
+            matcher.try_is_match(b.view_of()) catch {
+                regex.MatchLimitExceeded { .. } => fail AppError {
+                    message: "The regex is too costly: it ran out of steps on memory #${rec.id}. Remove nested repeats. Run: $me recall --regex ${host_shell().quote("proxy|gateway")}",
+                }
+            }
+        }
+    }
+}
+
+priv fn RecallRequest.shown_query(req: RecallRequest) -> str {
+    match req.mode {
+        .Regex => escape_controls(req.query),
+        .Search => one_line(req.query),
+    }
+}
+
+pub fn RecallRequest.is_sensitive(req: RecallRequest) -> bool {
+    req.sensitive || is_sensitive_query(req.query)
+}
+
+priv fn RecallRequest.command_with_bytes(req: RecallRequest, me: str, page: Option<str>, bytes_override: Option<u64>) -> str {
+    let args: Vec<str> = ["recall", if req.mode == RecallMode.Regex { "--regex" } else { "--search" }]
+    if req.since is .Some(date) {
+        args.push("--since")
+        args.push(date.clone())
+    }
+    if req.limit is .Some(n) {
+        args.push("--limit")
+        args.push("$n")
+    }
+    let bytes: Option<u64> = if bytes_override is .Some(n) { .Some(n) } else { req.bytes }
+    if bytes is .Some(n) {
+        args.push("--bytes")
+        args.push("$n")
+    }
+    if page is .Some(cursor) {
+        args.push("--page")
+        args.push(cursor.clone())
+    }
+    let query = req.shown_query()
+    if req.is_sensitive() {
+        query = "<the same query>"
+    } else if query.starts_with("-") {
+        args.push("--")
+    }
+    args.push(move query)
+    command_line(me, args.view_of())
+}
+
+pub fn RecallRequest.command(req: RecallRequest, me: str, page: Option<str>) -> str {
+    req.command_with_bytes(me, page, .None)
+}
+
+pub fn RecallRequest.with_bytes(req: RecallRequest, bytes: u64) -> RecallRequest {
+    let out = req.clone()
+    out.bytes = .Some(bytes)
+    out.full = false
+    out
+}
+
+priv fn exact_phrase_command(me: str, phrase: str, since: Option<str>, sensitive: bool) -> str {
+    RecallRequest {
+        mode: RecallMode.Regex,
+        query: regex_escape(phrase),
+        sensitive: sensitive || is_sensitive_query(phrase),
+        limit: .None,
+        bytes: .None,
+        since: since.clone(),
+        page: .None,
+        full: false,
+    }.command(me, .None)
+}
+
+pub fn topic_search_command(me: str, topic: str, limit: Option<u64>, since: Option<str>, sensitive: bool) -> str {
+    RecallRequest {
+        mode: RecallMode.Search,
+        query: if topic.len() > 200 { "<topic words>" } else { topic.clone() },
+        sensitive: sensitive || is_sensitive_query(topic),
+        limit: limit,
+        bytes: .None,
+        since: since.clone(),
+        page: .None,
+        full: false,
+    }.command(me, .None)
+}
+
+pub fn literal_term(pattern: str) -> Option<str> {
+    let plain = ""
+    let i: u64 = 0
+    while i < pattern.len() {
+        let dec = std.text.decode_char(pattern, i)
+        if dec.c == 92u32 && i + 1 < pattern.len() {
+            let after = std.text.decode_char(pattern, i + 1)
+            plain.push(" ")
+            i += 1 + after.len
+        } else {
+            plain.push(pattern[i..i + dec.len])
+            i += dec.len
+        }
+    }
+    let best: Option<str> = .None
+    let best_len: u64 = 2
+    for w in move find_words(plain) {
+        if w.len() > best_len && !is_stopword(std.text.lower(w)) {
+            best_len = w.len()
+            best = .Some(move w)
+        }
+    }
+    best
+}
+
+pub struct Listing {
+    pub req: RecallRequest,
+    pub me: str,
+    pub place: str,
+    pub ids: Vec<u64>,
+    pub total: u64,
+    pub searched: u64,
+    pub engine: SearchEngine,
+    pub full_dense: bool,
+    pub is_weak: bool,
+    pub unmatched_numbers: Vec<str>,
+    pub all_numbers_unmatched: bool,
+    pub literal_count: u64,
+    pub digest: str,
+}
+
+priv struct Frame {
+    head: Vec<str>,
+    foot: Vec<str>,
+}
+
+priv fn lines_size(lines: [str]) -> u64 {
+    let n: u64 = 0
+    for l in lines {
+        n += l.len() + 1
+    }
+    n
+}
+
+priv fn Frame.size(f: Frame) -> u64 {
+    lines_size(f.head.view_of()) + lines_size(f.foot.view_of())
+}
+
+pub fn listing_digest(store: str, total: u64, last_record: str, req: RecallRequest, ids: [u64]) -> str {
+    let buf = std.bytes.Bytes.new()
+    let mode = if req.mode == RecallMode.Regex { "regex" } else { "search" }
+    buf.push_str("$store\n$total\n$last_record\n$mode\n${req.since ?? ""}\n${req.shown_query()}\n")
+    for id in ids {
+        buf.push_u64(id)
+        buf.push_byte(44u8)
+    }
+    fingerprint_hex(buf.view_of())
+}
+
+pub fn Listing.cursor_at(l: Listing, offset: u64) -> PageCursor {
+    let sum = std.bytes.of_str("${l.digest} $offset")
+    PageCursor { offset: offset, total: l.total, digest: fingerprint_hex(sum.view_of())[0..CURSOR_DIGEST_LEN].clone() }
+}
+
+pub fn Listing.start(l: Listing) -> u64 fails { AppError } {
+    let .Some(cursor) = l.req.page.clone() else {
+        return 0
+    }
+    if cursor.offset >= l.ids.len() || cursor != l.cursor_at(cursor.offset) {
+        fail AppError {
+            message: "--page ${echo_input(cursor.to_str())} does not match this store, query, filter, or ranking. Start again. Run: ${l.req.command(l.me, .None)}",
+        }
+    }
+    cursor.offset
+}
+
+priv fn Listing.scope(l: Listing) -> str {
+    if l.req.since is .Some(date) {
+        return "${l.searched} of ${plural(l.total, "memory")} in ${l.place}, dated $date or later"
+    }
+    "${plural(l.searched, "memory")} in ${l.place}, all dates"
+}
+
+priv fn Listing.engine_label(l: Listing) -> str {
+    match l.req.mode {
+        .Regex => "Regex, case ignored",
+        .Search => match l.engine {
+            .Keyword => "Keyword search",
+            .Hybrid => if l.full_dense { "Hybrid search" } else { "Partial hybrid search" },
+        },
+    }
+}
+
+priv fn Listing.count_line(l: Listing, offset: u64, take: u64) -> str {
+    let n = l.ids.len()
+    if l.is_weak {
+        return "1 weak suggestion, 0 above floor"
+    }
+    let is_part = take < n
+    match l.req.mode {
+        .Regex => {
+            let range = if is_part { " (${n - offset - take + 1}-${n - offset})" } else { "" }
+            "$take of ${plural(n, "match")}$range"
+        }
+        .Search => {
+            let range = if is_part { " (ranks ${offset + 1}-${offset + take})" } else { "" }
+            match l.engine {
+                .Keyword => "$take of ${plural(n, "keyword match")}$range, no score floor",
+                .Hybrid => if l.full_dense {
+                    "$take of ${plural(n, "match")} above floor$range"
+                } else {
+                    "$take of ${plural(n, "candidate")}$range, no score floor because some memories have no vector yet"
+                },
+            }
+        }
+    }
+}
+
+priv fn Listing.frame_with(l: Listing, offset: u64, take: u64, hints: bool, bytes_override: Option<u64>) -> Frame {
+    let n = l.ids.len()
+    let count = l.count_line(offset, take)
+    let order = if l.req.mode == RecallMode.Regex { "oldest first" } else { "best first" }
+    let head: Vec<str> = ["$count. ${l.engine_label()}, $order. Searched ${l.scope()}."]
+    let foot: Vec<str> = []
+    if !l.unmatched_numbers.is_empty() {
+        let named = echo_input(std.text.join(l.unmatched_numbers, ", "))
+        let what = if l.req.is_sensitive() { "a number of the query" } else { named }
+        let where_text = if l.req.since is .Some(date) { "No memory dated $date or later" } else { "No memory" }
+        let note = if l.all_numbers_unmatched {
+            "$where_text holds $what as written. These rows are only related, so they do not answer for it."
+        } else {
+            "$where_text holds $what as written; the rows below match other terms in your query."
+        }
+        head.push(note)
+    }
+    if l.is_weak {
+        foot.push("Weak match. The best score is below the hybrid floor. Verify the fact before using it.")
+        foot.push("Run: ${exact_phrase_command(l.me, l.req.shown_query(), l.req.since, l.req.is_sensitive())}")
+    }
+    if offset + take < n {
+        let next = l.req.command_with_bytes(l.me, .Some(l.cursor_at(offset + take).to_str()), bytes_override)
+        let label = if l.req.mode == RecallMode.Regex { "Older matches" } else { "Next page" }
+        head.push("$label. Run: $next")
+        let limit = l.req.limit ?? RECALL_HITS
+        if hints && offset == 0 && l.req.mode == RecallMode.Search && limit < 50 && take == limit {
+            let larger = l.req.clone()
+            larger.limit = .Some(50)
+            head.push("Larger first page. Run: ${larger.command_with_bytes(l.me, .None, bytes_override)}")
+        }
+        foot.push("$count. $label. Run: $next")
+    } else {
+        let what = if l.req.mode == RecallMode.Regex { "regex matches" } else { "ranked results" }
+        foot.push("$count. End of $what.")
+    }
+    if hints && offset == 0 && l.literal_count > take {
+        head.push("${l.literal_count} memories hold the words as written. Run: ${exact_phrase_command(l.me, l.req.shown_query(), l.req.since, l.req.is_sensitive())}")
+    }
+    if l.req.is_sensitive() {
+        foot.push("The query looks like a credential, so the commands above do not repeat it.")
+    }
+    Frame { head: head, foot: foot }
+}
+
+priv fn Listing.frame(l: Listing, offset: u64, take: u64, hints: bool) -> Frame {
+    l.frame_with(offset, take, hints, .None)
+}
+
+priv fn Listing.empty_result_with(l: Listing, bytes_override: Option<u64>) -> str {
+    let shown_q = if l.req.is_sensitive() { REDACTED } else { echo_input(l.req.shown_query()) }
+    let out: Vec<str> = [
+        "0 matches in ${plural(l.searched, "memory")} for \"$shown_q\". ${l.engine_label()}, ${l.scope()}.",
+    ]
+    if l.req.since is .Some(_) {
+        let all_dates = l.req.clone()
+        all_dates.since = .None
+        out.push("To search all dates, run: ${all_dates.command_with_bytes(l.me, .None, bytes_override)}")
+    }
+    if l.total == 0 {
+        out.push("The store has no memories yet. Record the first with: ${handover(l.me, "note", FIRST_PLACEHOLDER)}")
+    } else if l.req.is_sensitive() {
+        out.push("Try a word that names the topic, like: ${topic_search_command(l.me, "proxy rotation", .None, l.req.since, false)}")
+    } else if l.req.mode == RecallMode.Regex {
+        let term = literal_term(l.req.query) ?? "proxy rotation"
+        out.push("Try a word search, run: ${topic_search_command(l.me, term, .None, l.req.since, false)}")
+    } else {
+        out.push("Try broader words or run: ${exact_phrase_command(l.me, l.req.shown_query(), l.req.since, false)}")
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn Listing.empty_result(l: Listing) -> str {
+    l.empty_result_with(.None)
+}
+
+priv fn Listing.too_small(l: Listing, cap: u64, need: u64, part_chars: u64) -> AppError {
+    if need > part_chars {
+        return AppError {
+            message: "PART_CHARS=$part_chars is too small for --bytes: this page needs at least $need bytes. Run: ${l.me} config PART_CHARS=$need",
+        }
+    }
+    let page: Option<str> = if l.req.page is .Some(c) { .Some(c.to_str()) } else { .None }
+    AppError {
+        message: "--bytes $cap is too small: this page needs at least $need bytes. Run: ${l.req.with_bytes(need).command(l.me, page)}",
+    }
+}
+
+pub fn Listing.empty_page(l: Listing, output: Option<u64>, part_chars: u64) -> str fails { AppError } {
+    let text = l.empty_result()
+    let .Some(cap) = output else {
+        return text
+    }
+    if text.len() < cap {
+        return text
+    }
+    let need = text.len() + 1
+    for _ in 0..4 {
+        need = std.num.max(need, l.empty_result_with(.Some(need)).len() + 1)
+    }
+    fail l.too_small(cap, need, part_chars)
+}
+
+@derive(Copy)
+pub struct PageBudget {
+    pub body_bytes: u64,
+    pub rows: u64,
+    pub output: Option<u64>,
+}
+
+priv const CUT_PREFIX_MIN: u64 = 32
+
+priv fn cut_row(row: str, id: u64, me: str, avail: u64) -> Option<str> {
+    if row.len() <= avail {
+        return .Some(row.clone())
+    }
+    let full = command_line(me, ["recall", "--regex", "--full", "^#$id "])
+    let tail = "... (cut, ${row.len()} bytes). Full row. Run: $full"
+    if avail < tail.len() + CUT_PREFIX_MIN {
+        return .None
+    }
+    let end = row.floor_char_boundary(avail - tail.len())
+    .Some("${row[0..end]}$tail")
+}
+
+priv fn Listing.page_text(l: Listing, frame: Frame, rows: [str]) -> str {
+    let out = frame.head.clone()
+    for i in 0..rows.len() {
+        let at = if l.req.mode == RecallMode.Regex { rows.len() - 1 - i } else { i }
+        out.push(rows[at].clone())
+    }
+    for line in frame.foot {
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn Listing.min_bytes(l: Listing, offset: u64, row: str) -> u64 {
+    let id = l.ids[offset]
+    let smallest = row.len()
+    for avail in CUT_PREFIX_MIN..row.len() {
+        if cut_row(row, id, l.me, avail) is .Some(cut) {
+            smallest = std.num.max(cut.len(), avail)
+            break
+        }
+    }
+    let need: u64 = 1
+    for _ in 0..4 {
+        need = std.num.max(need, l.frame_with(offset, 1, false, .Some(need)).size() + smallest + 1)
+    }
+    need
+}
+
+pub fn Listing.page(l: Listing, offset: u64, rows: [str], budget: PageBudget) -> str fails { AppError } {
+    let take: u64 = 0
+    let body: u64 = 0
+    while take < rows.len() && take < budget.rows && body + rows[take].len() + 1 <= budget.body_bytes {
+        body += rows[take].len() + 1
+        take += 1
+    }
+    let hints = if budget.output is .Some(cap) { cap >= 2000 } else { true }
+    if budget.output is .Some(cap) {
+        while take > 0 && l.frame(offset, take, hints).size() + body > cap {
+            take -= 1
+            body -= rows[take].len() + 1
+        }
+    }
+    if take > 0 {
+        return l.page_text(l.frame(offset, take, hints), rows[0..take])
+    }
+    let frame = l.frame(offset, 1, false)
+    let id = l.ids[offset]
+    let .Some(cap) = budget.output else {
+        let avail = budget.body_bytes
+        let cut = cut_row(rows[0], id, l.me, avail)
+        while cut is .None {
+            avail += CUT_PREFIX_MIN
+            cut = cut_row(rows[0], id, l.me, avail)
+        }
+        return l.page_text(frame, [cut ?? rows[0].clone()])
+    }
+    if cap > frame.size() {
+        if cut_row(rows[0], id, l.me, cap - frame.size() - 1) is .Some(cut) {
+            return l.page_text(frame, [cut])
+        }
+    }
+    let need = l.min_bytes(offset, rows[0])
+    fail l.too_small(cap, need, budget.body_bytes)
+}
+
+pub fn Listing.full_text(l: Listing, rows: [str]) -> str {
+    l.page_text(l.frame(0, rows.len(), false), rows)
+}
+
+priv fn date_scope(d: str, total: u64, since: Option<str>) -> IdScope needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let .Some(date) = since else {
+        return IdScope.all(total)
+    }
+    let hidden: Set<u64> = Set.new()
+    let pos: u64 = 0
+    while pos < total {
+        let hi = std.num.min(total, pos + 4096)
+        for id in pos..hi {
+            hidden.insert(id)
+        }
+        for rec in log_slice(d, pos, hi)? {
+            if is_calendar_date(rec.date) && rec.date >= date {
+                let _ = hidden.remove(rec.id)
+            }
+        }
+        pos = hi
+    }
+    IdScope.without(total, move hidden)
+}
+
+priv fn regex_ids(d: str, scope: IdScope, pattern: str, me: str, since: Option<str>) -> Vec<u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let pat = compile_recall_regex(pattern, me, since)?
+    let ids: Vec<u64> = []
+    let pos: u64 = 0
+    while pos < scope.total {
+        let hi = std.num.min(scope.total, pos + 4096)
+        for rec in log_slice(d, pos, hi)? {
+            if scope.contains(rec.id) && recall_regex_matches(pat, rec, me)? {
+                ids.push(rec.id)
+            }
+        }
+        pos = hi
+    }
+    ids.reverse()
+    ids
+}
+
+priv fn read_rows(d: str, ids: [u64], offset: u64, budget: PageBudget) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let rows: Vec<str> = []
+    let size: u64 = 0
+    let at = offset
+    while at < ids.len() && rows.len() < budget.rows && (rows.is_empty() || size < budget.body_bytes) {
+        let row = log_get(d, ids[at])?.shown()
+        size += row.len() + 1
+        rows.push(move row)
+        at += 1
+    }
+    rows
+}
+
+pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError } {
+    let total = log_len(d)?
+    if req.page is .Some(cursor) {
+        if cursor.total != total {
+            fail AppError {
+                message: "The store went from ${cursor.total} to ${plural(total, "memory")} after the page that printed this command, so the next page no longer lines up. Start again. Run: ${req.command(me, .None)}",
+            }
+        }
+    }
+    let scope = date_scope(d, total, req.since)?
+    let ids: Vec<u64> = []
+    let engine = SearchEngine.Keyword
+    let full_dense = false
+    let is_weak = false
+    let unmatched_numbers: Vec<str> = []
+    let all_numbers_unmatched = false
+    let literal_count: u64 = 0
+    if req.mode == RecallMode.Regex {
+        ids = regex_ids(d, scope, req.query, me, req.since)?
+    } else {
+        let backfill = req.page is .None
+        let res = search_memories(d, req.query, scope, std.u64.MAX, Set.new(), backfill) catch {
+            AppError { message } => fail AppError {
+                message: "Search failed: $message\nTo match the words as written, run: ${exact_phrase_command(me, req.shown_query(), req.since, req.is_sensitive())}",
+            }
+            SqliteError { message, .. } => fail AppError {
+                message: "Search failed: $message\nTo match the words as written, run: ${exact_phrase_command(me, req.shown_query(), req.since, req.is_sensitive())}",
+            }
+        }
+        for h in res.hits {
+            ids.push(h.id)
+        }
+        engine = res.engine
+        full_dense = res.full_dense
+        is_weak = res.is_weak()
+        unmatched_numbers = res.unmatched_numbers.clone()
+        all_numbers_unmatched = res.all_numbers_unmatched
+        literal_count = res.literal_count
+    }
+    let last_record = if total > 0 { record_digest(d, total - 1)? } else { "" }
+    let digest = listing_digest(abs_path(d), total, last_record, req, ids.view_of())
+    Listing {
+        req: req.clone(),
+        me: me.clone(),
+        place: redact(pretty_path(d)),
+        ids: ids,
+        total: total,
+        searched: scope.len(),
+        engine: engine,
+        full_dense: full_dense,
+        is_weak: is_weak,
+        unmatched_numbers: unmatched_numbers,
+        all_numbers_unmatched: all_numbers_unmatched,
+        literal_count: literal_count,
+        digest: digest,
+    }
+}
+
+priv const FULL_STREAM_BATCH: u64 = 64
+
+priv fn write_full_batch_to_stdout(d: str, listing: Listing, frame: Frame) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    for line in frame.head {
+        write_stdout_line(line)?
+    }
+    let n = listing.ids.len()
+    let pos: u64 = 0
+    while pos < n {
+        let hi = std.num.min(n, pos + FULL_STREAM_BATCH)
+        for i in pos..hi {
+            let at = if listing.req.mode == RecallMode.Regex { n - 1 - i } else { i }
+            write_stdout_line(log_get(d, listing.ids[at])?.shown())?
+        }
+        pos = hi
+    }
+    for line in frame.foot {
+        write_stdout_line(line)?
+    }
+}
+
+priv fn write_full_to_handoff(d: str, listing: Listing, frame: Frame) -> (str, u64, u64) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let w = HandoffWriter.open("bloodmem-recall-")?
+    errdefer { HandoffWriter.abort(move w) }
+    for line in frame.head {
+        w.write_line(line)?
+    }
+    let n = listing.ids.len()
+    let pos: u64 = 0
+    while pos < n {
+        let hi = std.num.min(n, pos + FULL_STREAM_BATCH)
+        for i in pos..hi {
+            let at = if listing.req.mode == RecallMode.Regex { n - 1 - i } else { i }
+            w.write_line(log_get(d, listing.ids[at])?.shown())?
+        }
+        pos = hi
+    }
+    for line in frame.foot {
+        w.write_line(line)?
+    }
+    HandoffWriter.finish(move w)
+}
+
+pub fn emit_full_recall(d: str, me: str, listing: Listing) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let n = listing.ids.len()
+    let frame = listing.frame(0, n, false)
+    if !in_antigravity() {
+        write_full_batch_to_stdout(d, listing, frame)?
+        return
+    }
+    let buf: Vec<str> = []
+    let bytes: u64 = 0
+    let overflow = for line in frame.head {
+        bytes += line.len() + 1
+        buf.push(line.clone())
+        if bytes > AGY_STDOUT_CHARS {
+            break true
+        }
+    } else {
+        false
+    }
+    if !overflow {
+        for i in 0..n {
+            let at = if listing.req.mode == RecallMode.Regex { n - 1 - i } else { i }
+            let row = log_get(d, listing.ids[at])?.shown()
+            bytes += row.len() + 1
+            buf.push(move row)
+            if bytes > AGY_STDOUT_CHARS {
+                overflow = true
+                break
+            }
+        }
+    }
+    if !overflow {
+        for line in frame.foot {
+            bytes += line.len() + 1
+            buf.push(line.clone())
+            if bytes > AGY_STDOUT_CHARS {
+                overflow = true
+                break
+            }
+        }
+    }
+    if !overflow {
+        for line in buf {
+            write_stdout_line(line)?
+        }
+        return
+    }
+    let (path, lines, total_bytes) = write_full_to_handoff(d, listing, frame) catch {
+        AppError { message } => fail AppError {
+            message: "$message\nTo print pages instead, run: ${listing.req.with_bytes(HANDOFF_FALLBACK_BYTES).command(me, .None)}",
+        }
+    }
+    write_stdout_line("${frame.head[0]}\nThe output (${plural(lines, "line")}, $total_bytes bytes) was written to:\n  $path\nRead the entire file with read_file. It names the next command, if any.") catch {
+        AppError { message } => {
+            let _ = drop_handoff(path)
+            fail AppError { message: message }
+        }
+    }
+}
+
+pub fn recall_text(d: str, me: str, config: Config, req: RecallRequest) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError } {
+    let listing = run_listing(d, me, req)?
+    let offset = listing.start()?
+    if listing.ids.is_empty() {
+        let output: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, config.part_chars)) } else { .None }
+        return listing.empty_page(output, config.part_chars)?
+    }
+    if req.full {
+        let all = PageBudget { body_bytes: std.u64.MAX, rows: std.u64.MAX, output: .None }
+        return listing.full_text(read_rows(d, listing.ids.view_of(), 0, all)?.view_of())
+    }
+    let agy = in_antigravity()
+    let body_bytes = if agy { std.num.min(config.part_chars, AGY_FILE_CHARS) } else { config.part_chars }
+    let max_rows = if agy { std.num.min(config.part_lines, AGY_FILE_LINES) } else { config.part_lines }
+    let is_related = listing.all_numbers_unmatched && req.page is .None
+    let default_limit = if req.mode == RecallMode.Regex {
+        max_rows
+    } else if is_related {
+        UNMATCHED_NUMBER_FIRST_PAGE_HITS
+    } else {
+        RECALL_HITS
+    }
+    let output: Option<u64> = if req.bytes is .Some(n) { .Some(std.num.min(n, body_bytes)) } else { .None }
+    let budget = PageBudget {
+        body_bytes: body_bytes,
+        rows: std.num.min(req.limit ?? default_limit, max_rows),
+        output: output,
+    }
+    let rows = read_rows(d, listing.ids.view_of(), offset, budget)?
+    listing.page(offset, rows.view_of(), budget)?
+}

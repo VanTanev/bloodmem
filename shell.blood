@@ -1,0 +1,103 @@
+namespace bloodmem;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Shell {
+    Posix,
+    PowerShell,
+}
+
+pub fn host_shell() -> Shell {
+    if std.path.host_flavor() == std.path.PathFlavor.Windows {
+        Shell.PowerShell
+    } else {
+        Shell.Posix
+    }
+}
+
+priv fn is_bare_powershell_arg(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8 || b == 46u8 || b == 47u8 || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// PowerShell also ends a single-quoted string at a typographic single quote, so each one doubles.
+priv fn powershell_single_quote(s: str) -> str {
+    let out = "'"
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let ch = s[i..i + dec.len]
+        out.push(ch)
+        if dec.c == 39u32 || (dec.c >= 0x2018u32 && dec.c <= 0x201Bu32) {
+            out.push(ch)
+        }
+        i += dec.len
+    }
+    out.push("'")
+    out
+}
+
+pub fn Shell.quote(sh: Shell, s: str) -> str {
+    match sh {
+        .Posix => shlex_quote(s),
+        .PowerShell => if is_bare_powershell_arg(s) { s.clone() } else { powershell_single_quote(s) },
+    }
+}
+
+pub fn posix_tool(shown: str) -> str {
+    if shown.starts_with("~/") {
+        return "~/${shlex_quote(shown[2..shown.len()].clone())}"
+    }
+    shlex_quote(shown)
+}
+
+/// PowerShell also ends a double-quoted string at a typographic double quote.
+priv fn has_double_quote(s: str) -> bool {
+    s.contains("\"") || s.contains("\u{201C}") || s.contains("\u{201D}") || s.contains("\u{201E}")
+}
+
+pub fn powershell_tool(path: str, profile: str) -> str {
+    let full = path.replace("/", "\\")
+    let base = profile.replace("/", "\\")
+    let is_inside = !base.is_empty()
+        && std.text.ascii_lower_str(full).starts_with("${std.text.ascii_lower_str(base)}\\")
+    if is_inside && !has_double_quote(full) {
+        let tail = full[base.len()..full.len()].clone().replace("`", "``").replace("$$", "`$$")
+        return "& \"$$env:USERPROFILE$tail\""
+    }
+    "& ${powershell_single_quote(full)}"
+}
+
+pub fn Shell.command(sh: Shell, me: str, args: [str]) -> str {
+    let parts: Vec<str> = [me.clone()]
+    for a in args {
+        parts.push(sh.quote(a))
+    }
+    std.text.join(parts, " ")
+}
+
+pub fn Shell.handover(sh: Shell, me: str, sub: str, line: str) -> str {
+    match sh {
+        .Posix => "$me $sub - <<'MEMO'\n$line\nMEMO",
+        .PowerShell => "& { $$OutputEncoding = [Text.UTF8Encoding]::new($$false); ${powershell_single_quote(line)} | $me $sub - }",
+    }
+}
+
+pub fn command_line(me: str, args: [str]) -> str {
+    host_shell().command(me, args)
+}
+
+pub fn handover(me: str, sub: str, line: str) -> str {
+    host_shell().handover(me, sub, line)
+}

@@ -24,7 +24,7 @@ BloodMem enforces `blood-lint.json` in CI and local checks:
 ## Modules, types, and naming
 
 1. **Keep one namespace.**
-   Group BloodMem modules under `bloodmem` (`main`, `cover`, `store`, `credentials`, `query`, `sqlite`, `wordpiece`, `bert`, `search`).
+   Group BloodMem modules under `bloodmem` (`main`, `shell`, `cli`, `handoff`, `wake`, `recall`, `cover`, `store`, `credentials`, `query`, `sqlite`, `wordpiece`, `bert`, `search`).
    Mark exported declarations and fields `pub` and internal helpers `priv`.
 2. **Decode once at the boundary.**
    Parse CLI arguments, config knobs, block IDs (`lo-hi`), fixed-width records, and ONNX tensor metadata into checked domain types on entry.
