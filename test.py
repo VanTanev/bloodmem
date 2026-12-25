@@ -621,7 +621,7 @@ shutil.rmtree(dl)
 if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
     dl = tempfile.mkdtemp(prefix="optmem-forget-retry-")
     write_synthetic_store(dl, 16)
-    for name in ("4", "8"):
+    for name in ("8", "4"):
         os.chmod(os.path.join(dl, "TREE", name), 0o444)
         r = run("forget", "0-1", store=dl)
         os.chmod(os.path.join(dl, "TREE", name), 0o644)
