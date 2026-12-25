@@ -470,6 +470,7 @@ priv fn hits_outcome(d: str, ids: [u64], reads: Reads) -> str needs { std.sys.En
 priv fn fill_store(d: str, total: u64) needs { std.sys.Env, std.sys.Fs } fails { AppError, std.sys.IoError } {
     std.sys.Fs.make_dir_all(tree_dir(d))?
     let entries: Vec<PendingEntry> = [PendingEntry { date: "2026-12-24", text: "memory $i" } for i in 0..total]
+    std.sys.Fs.write(log_path(d), [])?
     let _ = log_append(d, entries.view_of())?
     let size: u64 = 2
     while size <= total {
