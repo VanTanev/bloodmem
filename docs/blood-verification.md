@@ -19,7 +19,8 @@ Use this guide when changing storage, locking, credential detection, query parsi
 4. **Disposable search cache and non-blocking wake.**
    `.search/index.sqlite` syncs incrementally from `LOG.txt` by record count and last-record SHA-1 digest, re-reading `log_len` inside `BEGIN IMMEDIATE`.
    One transaction covers the whole sync, which reads the log 2,048 records at a time, so any error or crash leaves the previous index.
-   The digest is read before the records, so a log replaced or cut short during a sync forces a rebuild on the next one.
+   The digest is read before the records, so a log that is cut short during a sync, or replaced by one with another last indexed record, forces a rebuild on the next sync.
+   A replacement with the same length and the same last record is not detected.
    One pass over the vector table validates and scores it inside a single `BEGIN DEFERRED` snapshot against live `meta.n` so concurrent sessions advancing the index never trigger false corruption.
    Corrupt cache files, including negative FTS/vector rowids, out-of-range vector IDs, or wrong-length vector blobs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
    Read-only or locked cache directories fall back to `:memory:`.
