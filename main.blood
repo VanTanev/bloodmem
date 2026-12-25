@@ -1,7 +1,7 @@
 namespace bloodmem;
 
 priv fn usage_text(me: str) -> str {
-    "BloodMem: a permanent, append-only memory for AI agents.\n\n  $me init             create this memory; print the setup block.\n  $me wake [part [T]]  read your memory. Run first, every session.\n  $me wake --for <task> [part [T]]\n                          a shorter wake, plus the memories that match task.\n  $me note - <<'MEMO'  record one memory: the line, then MEMO.\n  $me nap [id -]       do the pending compressions (id: line on stdin).\n  $me recall <words>   the memories that best match the words.\n  $me recall --regex <regex>  every memory that matches, word for word.\n  $me zoom <lo>-<hi>   open a tree node: its two halves.\n  $me forget <lo>-<hi> drop a bad summary; nap rebuilds it.\n  $me config [NAME=N]  show this memory's sizes, or change one.\n  $me import <file>    bulk-load dated memories (bootstrap only).\n\nThe memories live in ~/.bloodmem/memory (or ~/.optmem/memory if present), or in $$MEMORY_DIR if set.\nExit status: 0 when done, 1 on error.\nSee github.com/VanTanev/bloodmem."
+    "BloodMem: a permanent, append-only memory for AI agents.\n\n  $me init             create this memory; print the setup block.\n  $me wake [part [T]]  read your memory. Run first, every session.\n  $me wake --for <task> [part [T]]\n                          a shorter wake, plus the memories that match task.\n  $me note - <<'MEMO'  record one memory: the line, then MEMO.\n  $me nap [id -]       do the pending compressions (id: line on stdin).\n  $me recall <words>   the memories that best match the words.\n  $me recall --regex <regex>  every memory that matches, word for word.\n  $me zoom <lo>-<hi>   open a tree node: its two halves.\n  $me forget <lo>-<hi> drop a bad summary; nap rebuilds it.\n  $me forget TREE/<n>  give up a lost summary file; nap rebuilds it.\n  $me config [NAME=N]  show this memory's sizes, or change one.\n  $me import <file>    bulk-load dated memories (bootstrap only).\n\nThe memories live in ~/.bloodmem/memory (or ~/.optmem/memory if present), or in $$MEMORY_DIR if set.\nExit status: 0 when done, 1 on error.\nSee github.com/VanTanev/bloodmem."
 }
 
 priv fn setup_template(me: str, data: str, cfg: Config) -> str {
@@ -395,6 +395,11 @@ priv fn cmd_wake(d: str, me: str, cfg: Config, args: [str]) -> u8 needs { std.sy
         } else {
             let s_opt = tree_get(d, me, blk.lo, blk.hi)?
             if s_opt is .None {
+                if lost_level_notice(d, me)? is .Some(notice) {
+                    fail AppError {
+                        message: "Cannot wake: the memory context needs the summary of #${blk.lo}-${blk.hi - 1}.\n$notice",
+                    }
+                }
                 if next_nap(d, me, cfg, total, false)? is .Some(nap) {
                     write_stdout_line("Cannot wake: the memory context needs #${blk.lo}-${blk.hi - 1}, which is not compressed yet.\nDo the ${plural(pending_count(d, total)?, "compression")} below, then run $again again.\n")?
                     write_stdout_line(nap)?
@@ -455,7 +460,14 @@ priv fn cmd_note(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Cloc
     }
 }
 
+priv fn refuse_lost_level(d: str, me: str) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    if lost_level_notice(d, me)? is .Some(notice) {
+        fail AppError { message: notice }
+    }
+}
+
 priv fn cmd_nap(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    refuse_lost_level(d, me)?
     let total = log_len(d)?
     let said = false
     if args.len() > 0 {
@@ -480,6 +492,7 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.Env, 
         } else {
             let text = check_memory_text(given_arg(args[1], cfg)?, cfg)?
             if !tree_put(d, blk.lo, blk.hi, text)? {
+                refuse_lost_level(d, me)?
                 write_stdout_line("${blk.lo}-${blk.hi - 1} was settled or forgotten meanwhile.")?
             } else {
                 write_stdout_line("${blk.lo}-${blk.hi - 1} saved.")?
@@ -534,6 +547,15 @@ priv fn cmd_config(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs
 priv fn cmd_forget(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     if args.len() != 1 {
         fail AppError { message: "usage: $me forget <lo>-<hi>" }
+    }
+    if lost_level(d)? is .Some(size) && args[0] == "TREE/$size" {
+        restart_level(d, size)?
+        write_stdout_line("Started TREE/$size again, empty. No other summary was dropped. Run: $me nap")?
+        return
+    }
+    refuse_lost_level(d, me)?
+    if args[0].starts_with("TREE/") {
+        fail AppError { message: "${args[0]} is not a lost file, so nothing was dropped. Run: $me nap" }
     }
     let blk = parse_block_id(args[0])?
     let gone = tree_drop(d, blk.lo, blk.hi)?
@@ -845,6 +867,10 @@ priv fn cmd_import(d: str, me: str, cfg: Config, args: [str]) needs { std.sys.En
     }
     let base = log_append_chronological(d, out.view_of(), first_line_no)?
     write_stdout_line("Imported ${plural(out.len(), "memory")}, #$base to #${base + out.len() - 1}.")?
+    if lost_level_notice(d, me)? is .Some(notice) {
+        write_stdout_line("\n$notice")?
+        return
+    }
     let n = pending_count(d, log_len(d)?)?
     if n > 0 {
         write_stdout_line("${plural(n, "compression")} pending. Run: $me nap")?

@@ -542,6 +542,88 @@ r = run("zoom", "0-18446744073709551615")
 check(r.returncode == 1 and "is not a block" in r.stderr,
       "zoom u64.MAX must fail cleanly, not trap: " + r.stderr)
 
+# a lost summary file is reported, never compressed again by accident
+def check_lost(r, code, name, store, what):
+    text = r.stdout + r.stderr
+    check(r.returncode == code and "%s, a file of finished summaries, is missing from %s." % (name, store) in text
+          and "unfinished sync" in text and text.rstrip().endswith(" forget " + name)
+          and "Distill" not in text and "compression" not in text,
+          "%s with %s lost: exit %d\n%s" % (what, name, r.returncode, text))
+
+
+def tree_bytes(store):
+    out = {}
+    for name in os.listdir(os.path.join(store, "TREE")):
+        with open(os.path.join(store, "TREE", name), "rb") as f:
+            out[name] = f.read()
+    return out
+
+
+for size_, wake_code in (("2", 1), ("16", 0)):
+    dl = tempfile.mkdtemp(prefix="optmem-lost-")
+    write_synthetic_store(dl, 400)
+    lost_path, lost_name = os.path.join(dl, "TREE", size_), "TREE/" + size_
+    full = tree_bytes(dl)
+    os.remove(lost_path)
+    left = tree_bytes(dl)
+
+    r = run("wake", store=dl)
+    check_lost(r, wake_code, lost_name, dl, "wake")
+    check(("You are awake." in r.stdout) == (wake_code == 0), "wake with a lost level: " + r.stdout + r.stderr)
+    r = run("note", "a memory saved while a level is lost", store=dl)
+    check_lost(r, 0, lost_name, dl, "note")
+    check("Saved as #400." in r.stdout, "note with a lost level did not save: " + r.stdout + r.stderr)
+    seed_ = os.path.join(dl, "seed.txt")
+    with open(seed_, "w", encoding="utf-8") as f:
+        f.write("2099-01-01 an imported line\n")
+    r = run("import", seed_, store=dl)
+    check_lost(r, 0, lost_name, dl, "import")
+    check("#401 to #401" in r.stdout, "import with a lost level did not save: " + r.stdout + r.stderr)
+    first = "0-%d" % (int(size_) - 1)
+    for c in (["nap"], ["nap", first, "x"], ["nap", "400-401", "x"], ["forget", first], ["forget", "256-383"],
+              ["forget", "TREE/4"]):
+        check_lost(run(*c, store=dl), 1, lost_name, dl, " ".join(c))
+    check_lost(run("nap", first, "-", store=dl, stdin_text="x\n"), 1, lost_name, dl, "nap from stdin")
+    check(tree_bytes(dl) == left, "a command changed TREE while %s was lost" % lost_name)
+
+    with open(lost_path, "wb") as f:
+        f.write(full[size_])
+    r = run("forget", lost_name, store=dl)
+    check(r.returncode == 1 and "is not a lost file" in r.stderr and tree_bytes(dl) == full,
+          "forget dropped a level that came back: " + r.stdout + r.stderr)
+    r = run("nap", store=dl)
+    check(r.returncode == 0 and "nap 400-401" in r.stdout, "nap after the file came back: " + r.stdout + r.stderr)
+
+    os.remove(lost_path)
+    r = run("forget", lost_name, store=dl)
+    check(r.returncode == 0 and "Started %s again" % lost_name in r.stdout and tree_bytes(dl) == dict(left, **{size_: b""}),
+          "a deliberate restart must only create the lost file: " + r.stdout + r.stderr)
+    shutil.rmtree(dl)
+
+dl = tempfile.mkdtemp(prefix="optmem-restart-")
+write_synthetic_store(dl, 16)
+full = tree_bytes(dl)
+os.remove(os.path.join(dl, "TREE", "2"))
+run("forget", "TREE/2", store=dl)
+for k in range(8):
+    bid = "%d-%d" % (2 * k, 2 * k + 1)
+    r = run("nap", bid, "summary of " + bid, store=dl)
+check("Nothing left to compress." in r.stdout and tree_bytes(dl) == full,
+      "the rebuild after a restart failed: " + r.stdout + r.stderr)
+shutil.rmtree(dl)
+
+# no summaries above the missing file: a level that was never reached
+dl = tempfile.mkdtemp(prefix="optmem-unreached-")
+write_synthetic_store(dl, 400)
+os.remove(os.path.join(dl, "TREE", "256"))
+r = run("nap", store=dl)
+check(r.returncode == 0 and "nap 0-255" in r.stdout, "the largest level is ordinary work: " + r.stdout + r.stderr)
+shutil.rmtree(os.path.join(dl, "TREE"))
+r = run("nap", store=dl)
+check(r.returncode == 0 and "nap 0-1" in r.stdout,
+      "a store without summaries is ordinary work: " + r.stdout + r.stderr)
+shutil.rmtree(dl)
+
 # forget and rebuild
 def treesize(root):
     t = os.path.join(root, "TREE")

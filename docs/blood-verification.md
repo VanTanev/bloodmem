@@ -12,6 +12,10 @@ Use this guide when changing storage, locking, credential detection, query parsi
 2. **Crash-safe append and cross-process locking.**
    Every write (`log_append`, `tree_put`, `tree_drop`) acquires an exclusive lock on `<memory>/.lock` via `std.sys.Fs.with_lock`, measures target lengths through symlinks (`stat_follow_os` and `stat_fd` on the opened descriptor before truncating), truncates any partial trailing record (`len % rec != 0`), writes complete records, and calls `sync`.
    Concurrent `bmem note` processes assign contiguous, unique IDs with zero lost or interleaved records.
+   Levels fill in ascending order and `forget` truncates files without removing them, so a missing `TREE/<size>` below a level that has summaries was lost, for example by an unfinished sync.
+   Until that file is back, `wake`, `note`, `nap` and `import` name it instead of asking for compressions, and `nap` and `forget <lo>-<hi>` change nothing.
+   Only `forget TREE/<size>` starts the file again, empty, and it keeps every other summary.
+   A missing file with no summaries in a larger level is a level that was never reached, because the store holds no evidence of a loss.
 3. **Fail-closed credential refusal.**
    `check_memory_text` rejects empty inputs, multi-line inputs (including Unicode line separators matching Python `str.splitlines()`), inputs over `ENTRY_CHARS` bytes, and any text matching the 300 generated scanner rules or 6 extra rules.
    The 3 PCRE extra rules use fallible `regex.compile_pcre_with` and `try_captures_at` APIs.

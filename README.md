@@ -54,6 +54,7 @@ For native Windows, see [WINDOWS.md](WINDOWS.md).
 | `bmem recall --regex <regex>` | every memory that matches the regex, case ignored |
 | `bmem zoom <lo>-<hi>` | open a tree node into its two halves |
 | `bmem forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it |
+| `bmem forget TREE/<n>` | give up a lost summary file so the next naps rebuild it, and keep every other summary |
 
 Merges arrive one at a time in the output of `note`.
 Nothing runs in the background.

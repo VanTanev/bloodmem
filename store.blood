@@ -605,16 +605,20 @@ pub fn format_config_row(over: Map<str, u64>, k: str, default_val: u64, what: st
     "$k_col $v_col $what$suffix"
 }
 
-pub fn record_count(path: str, rec: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+priv fn find_record_count(path: str, rec: u64) -> Option<u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { kind, path: err_path } => {
             if kind == std.sys.IoKind.NotFound {
-                return 0
+                return .None
             }
             fail io_app_error(std.sys.IoError { kind: kind, path: err_path }, path)
         }
     }
-    st.len / rec
+    .Some(st.len / rec)
+}
+
+pub fn record_count(path: str, rec: u64) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    find_record_count(path, rec)? ?? 0
 }
 
 pub fn log_len(d: str) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
@@ -858,7 +862,7 @@ pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
         let p = tree_path(d, size)
         repair_file(p, TREE_REC)?
-        if record_count(p, TREE_REC)? != lo / size {
+        if record_count(p, TREE_REC)? != lo / size || (lost_level(d)? is .Some(_)) {
             return false
         }
         let rec = pad_record(text, TREE_REC)?
@@ -944,6 +948,45 @@ pub fn parse_block_id(s: str) -> Block fails { AppError } {
     Block { lo: lo, hi: hi }
 }
 
+/// The smallest block size whose `TREE` file is missing while a larger size has summaries.
+/// Levels fill in ascending order and `forget` keeps the files, so such a file was lost.
+pub fn lost_level(d: str) -> Option<u64> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let total = log_len(d)?
+    let size: u64 = 1
+    while size <= total / 2 {
+        size = size * 2
+    }
+    let lost: Option<u64> = .None
+    let larger_has_summaries = false
+    while size >= 2 {
+        if find_record_count(tree_path(d, size), TREE_REC)? is .Some(n) {
+            larger_has_summaries = larger_has_summaries || n > 0
+        } else if larger_has_summaries {
+            lost = .Some(size)
+        }
+        size = size / 2
+    }
+    lost
+}
+
+pub fn lost_level_notice(d: str, me: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let .Some(size) = lost_level(d)? else {
+        return .None
+    }
+    let summaries = plural(log_len(d)? / size, "summary")
+    .Some("TREE/$size, a file of finished summaries, is missing from $d.\nAn unfinished sync can cause this: check that first.\nTo write its $summaries again on purpose, run: $me forget TREE/$size")
+}
+
+/// Creates the lost file of `size` empty, so that `nap` asks for its summaries again.
+/// Drops nothing, also when the lost file came back in the meantime.
+pub fn restart_level(d: str, size: u64) needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let p = tree_path(d, size)
+    let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append) catch {
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
 pub fn pending_blocks(d: str, total: u64, limit: u64) -> Vec<Block> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let todo: Vec<Block> = []
     let size: u64 = 2
@@ -1018,6 +1061,9 @@ pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, left: u64, brief:
 }
 
 pub fn next_nap(d: str, me: str, config: Config, total: u64, brief: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    if lost_level_notice(d, me)? is .Some(notice) {
+        return .Some(notice)
+    }
     let todo = pending_blocks(d, total, 1)?
     let .Some(blk) = todo.get_cloned(0) else {
         return .None
