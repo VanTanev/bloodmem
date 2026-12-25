@@ -25,13 +25,6 @@ pub enum SearchEngine {
     Hybrid,
 }
 
-pub fn SearchEngine.as_label(e: SearchEngine) -> str {
-    match e {
-        .Keyword => "keyword",
-        .Hybrid => "hybrid",
-    }
-}
-
 pub fn search_engine_label(engine: SearchEngine, full_dense: bool) -> str {
     match engine {
         .Keyword => "keyword search",
