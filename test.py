@@ -1077,7 +1077,6 @@ if MODELS_ENV:
     n_vec = sqlite3.connect(os.path.join(dh, ".search", "index.sqlite")).execute(
         "SELECT count(*) FROM vec").fetchone()[0]
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))
-    # damaged vectors: this call answers by keywords and drops the cache, the next one rebuilds it
     db_h = os.path.join(dh, ".search", "index.sqlite")
     for damage in ("UPDATE vec SET id = -1 WHERE id = 1", "UPDATE vec SET id = 999 WHERE id = 1",
                    "UPDATE vec SET v = X'00' WHERE id = 1"):

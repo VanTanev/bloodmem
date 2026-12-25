@@ -290,8 +290,6 @@ priv fn scan_is_corrupt(idx: SearchIndex) -> bool needs { SqliteNative } {
 }
 
 test "TopDots keeps the same hits in the same order as a full sort" {
-    // Few distinct dots make ties common, also across the cut at DENSE_TOP. Offering in
-    // ascending, descending and mixed ID order covers the scan and the newest-first backfill.
     let n: u64 = 3000
     for spread in [1u64, 7, 40, 5000] {
         for stride in [1u64, n - 1, 1009] {
@@ -305,7 +303,7 @@ test "TopDots keeps the same hits in the same order as a full sort" {
                     all.push(DotHit { id: id, dot: dot })
                 }
             }
-            trim_dots(mut top)
+            sort_cut_and_raise_floor(mut top)
             all.sort_by { a, b =>
                 if a.dot != b.dot {
                     if a.dot > b.dot { Ordering.Less } else { Ordering.Greater }
@@ -322,16 +320,15 @@ test "TopDots keeps the same hits in the same order as a full sort" {
         }
     }
 
-    // Fewer than DENSE_TOP hits, and none at all
     let few = new_top_dots()
     offer_dot(mut few, 4, 0)
     offer_dot(mut few, 5, -3)
-    trim_dots(mut few)
+    sort_cut_and_raise_floor(mut few)
     assert(few.hits.is_empty())
     offer_dot(mut few, 9, 2)
     offer_dot(mut few, 3, 2)
     offer_dot(mut few, 1, 1)
-    trim_dots(mut few)
+    sort_cut_and_raise_floor(mut few)
     assert(few.hits.len() == 3 && few.hits[0].id == 3 && few.hits[1].id == 9 && few.hits[2].id == 1)
 }
 
@@ -352,14 +349,12 @@ test "SearchIndex.sync indexes across chunks and rolls back a failed rebuild" {
         let idx = SearchIndex.open(d, false)?
         defer { SearchIndex.close(move idx) }
         assert(idx.sync()? == n)
-        // The first and last record of each chunk
         for id in [0u64, SYNC_CHUNK - 1, SYNC_CHUNK, 2 * SYNC_CHUNK - 1, 2 * SYNC_CHUNK] {
             let hits = idx.keywords(["note$id"], n)?
             assert(hits.len() == 1 && hits[0].id == id)
         }
         assert(idx.literal("common", n)?.len() == n)
 
-        // A record in the second chunk that cannot be decoded: the old index stays whole
         let bad = good.clone()
         bad[(SYNC_CHUNK + 5) * LOG_REC] = 255u8
         bad[(n - 1) * LOG_REC + LOG_REC - 2] = 33u8
@@ -375,15 +370,16 @@ test "SearchIndex.sync indexes across chunks and rolls back a failed rebuild" {
         assert(idx.literal("common", n)?.len() == n)
         assert(idx.meta("n")? == .Some("$n"))
 
-        // The connection is out of the transaction and the next sync works
         std.sys.Fs.write(log_path(d), good)?
         assert(idx.sync()? == n)
 
-        // A log that lost its tail reports fewer records than asked for. In one transaction, as
-        // in sync: on its own, each insert is a commit that waits for the disk.
+        // In one transaction, as in sync: on its own, each insert is a commit that waits for the disk.
         idx.db.exec("BEGIN IMMEDIATE")?
         idx.db.exec("DELETE FROM fts")?
-        assert(index_records(idx, SYNC_CHUNK, n + 3)? == n - SYNC_CHUNK)
+        assert(index_records(idx, SYNC_CHUNK, n)? == IndexedRange.Complete)
+        idx.db.exec("DELETE FROM fts")?
+        assert(index_records(idx, SYNC_CHUNK, n + 3)? == IndexedRange.LogShrank)
+        assert(idx.literal("common", n)?.len() == n - SYNC_CHUNK)
         idx.db.exec("ROLLBACK")?
     }
 }
@@ -417,7 +413,6 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
         assert(id2 == 2)
         assert(log_len(d)? == 3)
 
-        // Persistent SQLite FTS5 sync, newest-first missing vector IDs, and corrupt rowid detection
         let db_path = std.path.join(std.path.join(d, SEARCH_DIR), "index.sqlite")
         {
             let idx = SearchIndex.open(d, false)?
@@ -427,7 +422,6 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             let kw = idx.keywords(["pgbouncer"], 3)?
             assert(kw.len() == 1 && kw[0].id == 0)
 
-            // An index without vectors visits nothing and returns every ID newest first
             assert(!idx.has_vectors()?)
             assert(scan_ids(idx, 3)?.is_empty())
             let miss = idx.scan_vectors(BERT_DIMS) { _, _ => () }?
@@ -441,7 +435,6 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             assert(miss_conc.len() == 3 && miss_conc[0] == 2 && miss_conc[1] == 1 && miss_conc[2] == 0)
             assert(idx.has_vectors()?)
 
-            // The scan visits stored rows in ID order, whatever the insertion order, with their own bytes
             let first_vec: Vec<u8> = Vec.filled(BERT_DIMS, 255u8)
             idx.insert_vectors([0u64], first_vec.view_of(), BERT_DIMS)?
             let seen = scan_ids(idx, 4)?
@@ -455,26 +448,22 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
             idx.db.exec("DELETE FROM vec")?
             idx.set_meta("n", "3")?
 
-            // Regression m1: a blob shorter or longer than BERT_DIMS must fail SQLITE_CORRUPT
             idx.db.exec("INSERT INTO vec(id, v) VALUES (0, X'00')")?
             assert(scan_is_corrupt(idx))
             idx.db.exec("UPDATE vec SET v = zeroblob(385)")?
             assert(scan_is_corrupt(idx))
             idx.db.exec("DELETE FROM vec")?
 
-            // Out-of-range vector ID (>= meta.n), and the first one past the end
             idx.insert_vectors([99u64], valid_vec.view_of(), BERT_DIMS)?
             assert(scan_is_corrupt(idx))
             idx.db.exec("UPDATE vec SET id = 3")?
             assert(scan_is_corrupt(idx))
             idx.db.exec("DELETE FROM vec")?
 
-            // Negative vector ID with a valid 384-byte blob
             idx.db.exec("INSERT INTO vec(id, v) VALUES (-1, zeroblob(384))")?
             assert(scan_is_corrupt(idx))
             idx.db.exec("DELETE FROM vec")?
 
-            // A failed scan ends its transaction, so the index still takes writes
             idx.insert_vectors([1u64], valid_vec.view_of(), BERT_DIMS)?
             assert(scan_ids(idx, 3)?.len() == 1)
             idx.db.exec("DELETE FROM vec")?

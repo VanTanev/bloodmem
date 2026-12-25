@@ -115,23 +115,22 @@ priv fn apply_ranked(hits: [ScoredHit], weight: f64, step: f64, mut scores: Map<
     }
 }
 
-/// Dot product of the stored vector at `mat[base..base + dims]` (int8 bytes) and `qv`.
-priv fn dot_i8_simd(mat: [u8], base: u64, qv: [i8], dims: u64) -> i32 {
+priv fn dot_i8_simd(i8_bytes: [u8], base: u64, qv: [i8], dims: u64) -> i32 {
     let acc0 = std.simd.i32x8.splat(0)
     let acc1 = std.simd.i32x8.splat(0)
     let d: u64 = 0
     while d + 32 <= dims {
-        let mv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(mat, base + d))
+        let mv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(i8_bytes, base + d))
         let qv0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, d))
         acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(mv0, qv0))
-        let mv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(mat, base + d + 16))
+        let mv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load(i8_bytes, base + d + 16))
         let qv1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(qv, d + 16))
         acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(mv1, qv1))
         d += 32
     }
     let total = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(acc0, acc1))
     while d < dims {
-        total += mat[base + d].to_i8().to_i32() * qv[d].to_i32()
+        total += i8_bytes[base + d].to_i8().to_i32() * qv[d].to_i32()
         d += 1
     }
     total
@@ -143,7 +142,6 @@ priv struct DotHit {
     priv dot: i32,
 }
 
-/// Keeps the `DENSE_TOP` largest positive dot products; ties go to the lower ID.
 priv struct TopDots {
     priv hits: Vec<DotHit>,
     priv floor: i32,
@@ -159,12 +157,11 @@ priv fn offer_dot(mut top: TopDots, id: u64, dot: i32) {
     }
     top.hits.push(DotHit { id: id, dot: dot })
     if top.hits.len() == 4 * DENSE_TOP {
-        trim_dots(mut top)
+        sort_cut_and_raise_floor(mut top)
     }
 }
 
-/// Sorts best first, drops all but the best `DENSE_TOP` and raises the floor to the last one kept.
-priv fn trim_dots(mut top: TopDots) {
+priv fn sort_cut_and_raise_floor(mut top: TopDots) {
     top.hits.sort_by { a, b =>
         if a.dot > b.dot {
             Ordering.Less
@@ -184,9 +181,6 @@ priv fn trim_dots(mut top: TopDots) {
     }
 }
 
-/// Scores the stored vectors below `total` against `query` in one pass. With `backfill`, embeds
-/// memories without a vector, newest first, for up to `EMBED_BUDGET_NS` and scores those too.
-/// Returns false, leaving `scores` alone, when there was no vector to compare.
 priv fn dense_search(
     idx: SearchIndex,
     enc: BertEncoder,
@@ -195,11 +189,11 @@ priv fn dense_search(
     skip: Set<u64>,
     backfill: bool,
     mut scores: Map<u64, f64>,
-) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
+) -> SearchEngine needs { std.sys.Clock, std.sys.Env, std.sys.Fs, SqliteNative } fails { AppError, SqliteError } {
     if backfill {
         idx.ensure_model_tag(enc.tag)?
     } else if !idx.has_vectors()? {
-        return false
+        return SearchEngine.Keyword
     }
     // Embedded before the scan so the read snapshot, which blocks writers, stays short.
     let q_vec = enc.embed_one("${QUERY_PROMPT}${query}")
@@ -239,13 +233,13 @@ priv fn dense_search(
             pos = hi
         }
     }
-    trim_dots(mut top)
+    sort_cut_and_raise_floor(mut top)
     let inv_denom: f64 = 1.0 / (127.0 * 127.0)
     for rank in 0..top.hits.len() {
         let hit = top.hits[rank]
         add_score(mut scores, hit.id, hit.dot.to_f64() * inv_denom + 0.05 / (11.0 + rank.to_f64()))
     }
-    compared
+    if compared { SearchEngine.Hybrid } else { SearchEngine.Keyword }
 }
 
 priv fn run_search_on_index(
@@ -292,19 +286,16 @@ priv fn run_search_on_index(
     let engine = SearchEngine.Keyword
     if total > 0 {
         if load_encoder() is .Some(enc) {
-            let dense_ok = try {
+            engine = try {
                 dense_search(idx, enc, terms.cleaned, total, skip, backfill && idx.persistent, mut scores)?
             } catch {
-                AppError { .. } => false,
+                AppError { .. } => SearchEngine.Keyword,
                 SqliteError { code, message } => {
                     if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
                         fail SqliteError { code: code, message: message }
                     }
-                    false
+                    SearchEngine.Keyword
                 }
-            }
-            if dense_ok {
-                engine = SearchEngine.Hybrid
             }
         }
     }
