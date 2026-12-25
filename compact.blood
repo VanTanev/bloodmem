@@ -28,19 +28,26 @@ priv fn is_header_safe(s: str) -> bool {
 }
 
 /// Plain HTTP would show the key to the network, so it is for this machine only.
-priv fn is_allowed_url(url: str) -> bool {
-    if !is_header_safe(url) || url.contains("@") {
-        return false
+priv fn completions_url(base: str) -> Option<str> {
+    if !is_header_safe(base) {
+        return .None
     }
-    if url.starts_with("https://") {
-        return url.len() > 8
+    let parsed = std.url.parse(base) catch {
+        std.Malformed { .. } => return .None
     }
-    for host in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
-        if url == host || url.starts_with("$host:") || url.starts_with("$host/") {
-            return true
-        }
+    if !parsed.userinfo.is_empty() || parsed.host.is_empty() || parsed.query.is_some() || parsed.fragment.is_some() {
+        return .None
     }
-    false
+    let allowed = parsed.scheme == "https"
+        || (parsed.scheme == "http" && (parsed.host == "127.0.0.1" || parsed.host == "localhost" || parsed.host == "[::1]"))
+    if !allowed {
+        return .None
+    }
+    let dir = if parsed.text.ends_with("/") { parsed.text.clone() } else { "${parsed.text}/" }
+    let endpoint = std.url.resolve(dir, "chat/completions") catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(endpoint.text)
 }
 
 pub fn Compaction.from_values(mode: str, key: str, url: str) -> Compaction {
@@ -57,10 +64,10 @@ pub fn Compaction.from_values(mode: str, key: str, url: str) -> Compaction {
         return .Misconfigured("BLOODMEM_DEEPSEEK_API_KEY holds a space or another character that a key cannot have. Set it again.")
     }
     let base = if url.is_empty() { DEFAULT_URL } else { url }
-    if !is_allowed_url(base) {
+    let .Some(endpoint) = completions_url(base) else {
         return .Misconfigured("BLOODMEM_DEEPSEEK_URL must start with https://, or with http:// and a loopback address, and hold no user name.")
     }
-    .On(Compactor { key: key.clone(), url: "$base/chat/completions" })
+    .On(Compactor { key: key.clone(), url: endpoint })
 }
 
 pub fn Compaction.from_env() -> Compaction needs { std.sys.Env } {

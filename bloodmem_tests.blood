@@ -889,16 +889,21 @@ test "a date scope limits candidates, counts, and frequencies" {
     }
 }
 
-test "compaction turns on only with its own switch, a usable key, and a private address" {
+test "compaction turns on only with its own switch, a usable key, and a valid URL" {
     assert(Compaction.from_values("", "sk-x", "") is .Off)
     assert(Compaction.from_values("off", "sk-x", "") is .Off)
     assert(Compaction.from_values("1", "sk-x", "") is .Misconfigured(_))
     assert(Compaction.from_values("deepseek", "", "") is .Misconfigured(_))
     assert(Compaction.from_values("deepseek", "sk-x\nurl = evil", "") is .Misconfigured(_))
-    for url in ["", "https://proxy.example", "http://127.0.0.1:8080", "http://localhost", "http://[::1]:9"] {
+    for url in ["", "https://proxy.example", "https://proxy.example/", "https://proxy.example/v1", "https://proxy.example/v1/", "HTTPS://PROXY.EXAMPLE", "http://127.0.0.1:8080", "http://localhost", "http://[::1]:9"] {
         assert(Compaction.from_values("deepseek", "sk-x", url).is_on())
     }
-    for url in ["http://proxy.example", "http://127.0.0.1.evil.example", "http://127.0.0.1:1@evil.example", "https://", "ftp://x"] {
+    assert(completions_url("https://api.deepseek.com") == .Some("https://api.deepseek.com/chat/completions"))
+    assert(completions_url("https://api.deepseek.com/") == .Some("https://api.deepseek.com/chat/completions"))
+    assert(completions_url("https://proxy.example/v1") == .Some("https://proxy.example/v1/chat/completions"))
+    assert(completions_url("https://proxy.example/v1/") == .Some("https://proxy.example/v1/chat/completions"))
+    assert(completions_url("http://[::1]:9") == .Some("http://[::1]:9/chat/completions"))
+    for url in ["http://proxy.example", "http://127.0.0.1.evil.example", "http://127.0.0.1:1@evil.example", "https://u@proxy.example", "https://proxy.example?x=1", "https://proxy.example#x", "https://proxy.example:99999", "https://proxy.example\nurl = evil", "https://", "ftp://x"] {
         assert(Compaction.from_values("deepseek", "sk-x", url) is .Misconfigured(_))
     }
 }
