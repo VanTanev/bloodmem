@@ -284,7 +284,7 @@ test "tree reads distinguish missing, partial, blank and written summaries durin
         assert(tree_get(d, "bmem", 0, 2)? is .Missing)
         std.sys.write_text(tree_path(d, 2), "partial")?
         assert(tree_get(d, "bmem", 0, 2)? is .Missing)
-        let missing = try { build_body(d, "bmem", cfg, 2, .None, false, 0, "bmem wake")? }
+        let missing = try { build_body(d, "bmem", cfg, .Off, 2, .None, false, 0, "bmem wake")? }
         let .Err(AppError { message }) = missing else {
             fail AppError { message: "wake accepted a partial summary" }
         }
@@ -296,7 +296,7 @@ test "tree reads distinguish missing, partial, blank and written summaries durin
             fail AppError { message: "a blank summary hid pending compressions" }
         }
         assert(prompt.starts_with("Cannot wake: the memory context needs #0-1, which is not compressed yet."))
-        let blank = try { build_body(d, "bmem", cfg, 2, .None, false, 0, "bmem wake")? }
+        let blank = try { build_body(d, "bmem", cfg, .Off, 2, .None, false, 0, "bmem wake")? }
         assert(blank is .Err(AppError { message: "The summary of #0-1 is blank. Run: bmem forget --dry-run 0-1\nThen run: bmem forget 0-1" }))
         std.sys.Fs.write(tree_path(d, 2), pad_record("café", TREE_REC)?)?
         assert(tree_get(d, "bmem", 0, 2)? == .Present("café"))
@@ -822,9 +822,9 @@ test "config distinguishes an explicit default value from a reset" {
     assert(changes[1].value == .ResetDefault)
 }
 
-test "the command table lists nine commands, and each parses its own examples" {
+test "the command table lists ten commands, and each parses its own examples" {
     let table = command_table()
-    assert(table.len() == 9)
+    assert(table.len() == 10)
     for spec in table {
         for args in spec.examples {
             let parsed = try { parse_command(args.view_of(), "bmem")? }
@@ -886,5 +886,19 @@ test "a date scope limits candidates, counts, and frequencies" {
         let skip: Set<u64> = Set.new()
         skip.insert(0)
         assert(search_memories(d, "proxy", IdScope.all(251), 5, skip, false)?.searched_count == 250)
+    }
+}
+
+test "compaction turns on only with its own switch, a usable key, and a private address" {
+    assert(Compaction.from_values("", "sk-x", "") is .Off)
+    assert(Compaction.from_values("off", "sk-x", "") is .Off)
+    assert(Compaction.from_values("1", "sk-x", "") is .Misconfigured(_))
+    assert(Compaction.from_values("deepseek", "", "") is .Misconfigured(_))
+    assert(Compaction.from_values("deepseek", "sk-x\nurl = evil", "") is .Misconfigured(_))
+    for url in ["", "https://proxy.example", "http://127.0.0.1:8080", "http://localhost", "http://[::1]:9"] {
+        assert(Compaction.from_values("deepseek", "sk-x", url).is_on())
+    }
+    for url in ["http://proxy.example", "http://127.0.0.1.evil.example", "http://127.0.0.1:1@evil.example", "https://", "ftp://x"] {
+        assert(Compaction.from_values("deepseek", "sk-x", url) is .Misconfigured(_))
     }
 }

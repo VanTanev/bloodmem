@@ -24,7 +24,7 @@ BloodMem enforces `blood-lint.json` in CI and local checks:
 ## Modules, types, and naming
 
 1. **Keep one namespace.**
-   Group BloodMem modules under `bloodmem` (`main`, `shell`, `cli`, `handoff`, `wake`, `recall`, `cover`, `store`, `credentials`, `query`, `sqlite`, `wordpiece`, `bert`, `search`).
+   Group BloodMem modules under `bloodmem` (`main`, `shell`, `cli`, `handoff`, `wake`, `recall`, `cover`, `store`, `compact`, `credentials`, `query`, `sqlite`, `wordpiece`, `bert`, `search`).
    Mark exported declarations and fields `pub` and internal helpers `priv`.
 2. **Decode once at the boundary.**
    Parse CLI arguments, config knobs, block IDs (`lo-hi`), fixed-width records, and ONNX tensor metadata into checked domain types on entry.
@@ -60,3 +60,4 @@ BloodMem enforces `blood-lint.json` in CI and local checks:
 9. **Use `std.crypto.sha1` only for cache sync.**
    The last-record SHA-1 digest in `.search/index.sqlite` detects log replacement and carries no security authority.
    Do not use unaudited Blood crypto or TLS primitives for authentication, encryption, or signing.
+   HTTPS goes through the system's `curl`, with the key on its stdin and never in an argument list.

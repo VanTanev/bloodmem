@@ -130,10 +130,32 @@ priv fn cmd_init(d: str, me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         write_stdout_line("Found $pd: ${plural(log_len(d)?, "memory")}.")?
     }
     write_stdout_line("Sizes live in $pd/config; the defaults are fine.")?
+    if !Compaction.from_env().is_on() {
+        write_stdout_line("Optional: DeepSeek can write the compressions, so that the agent never has to. See: $me compact --help")?
+    }
     write_stdout_line("")?
     write_stdout_line("Paste this at the top of your agent's AGENTS.md (or CLAUDE.md), done:")?
     write_stdout_line("")?
     write_stdout_line(setup_template(me, pd, cfg))?
+}
+
+priv fn cmd_compact(d: str, me: str, cfg: Config, run: CompactRun) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let compaction = Compaction.from_env()
+    let c = match move compaction {
+        .On(c) => c,
+        other => fail AppError { message: compact_status(d, me, other)? },
+    }
+    if run == .Background {
+        run_compact(d, me, cfg, c, run)?
+        return
+    }
+    if pending_count(d, log_len(d)?)? == 0 {
+        check_key(c, me)?
+        write_stdout_line("DeepSeek accepts the key.")?
+    } else {
+        run_compact(d, me, cfg, c, run)?
+    }
+    write_stdout_line("0 summaries due for ${plural(log_len(d)?, "memory")}.\nIn every shell that has both variables, note and wake now do this in the background. It sends the text of your memories to DeepSeek.")?
 }
 
 priv fn cmd_wake(d: str, me: str, cfg: Config, req: WakeRequest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
@@ -170,7 +192,7 @@ priv fn checked_line(source: TextSource, me: str, sub: str, cfg: Config) -> str 
     }
 }
 
-priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let text = checked_line(source, me, if check_only { "note --check" } else { "note" }, cfg)?
     if check_only {
         write_stdout_line("The line fits: ${text.len()} of ${cfg.entry_chars} bytes. Nothing was saved.")?
@@ -180,7 +202,11 @@ priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: b
     let id = log_append(d, entries.view_of())?
     try {
         write_stdout_line("Saved as #$id.")?
-        if next_nap(d, me, cfg, id + 1, false)? is .Some(nap) {
+        if Compaction.from_env().is_on() {
+            if pending_count(d, id + 1)? > 0 {
+                let _ = start_worker(d)
+            }
+        } else if next_nap(d, me, cfg, id + 1, false)? is .Some(nap) {
             write_stdout_line("\n$nap")?
         }
     } catch {
@@ -298,7 +324,7 @@ priv fn cmd_config(d: str, me: str, changes: [ConfigChange]) needs { std.sys.Env
     }
 }
 
-priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let id = "${blk.lo}-${blk.hi - 1}"
     let total = log_len(d)?
     if blk.hi > total {
@@ -324,7 +350,17 @@ priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.E
         }
         out.push("  ${level.size} memories each: ${plural(level.count(), "summary")}, $range")
     }
-    out.push(if dry_run { "Nothing was changed. To forget them, run: $me forget $id" } else { "To rebuild them, run: $me nap" })
+    let is_automatic = Compaction.from_env().is_on()
+    if is_automatic && !dry_run {
+        let _ = start_worker(d)
+    }
+    out.push(if dry_run {
+        "Nothing was changed. To forget them, run: $me forget $id"
+    } else if is_automatic {
+        "DeepSeek rebuilds them in the background. To wait for it, run: $me compact"
+    } else {
+        "To rebuild them, run: $me nap"
+    })
     write_stdout_line(std.text.join(out, "\n"))?
 }
 
@@ -396,7 +432,7 @@ priv fn cmd_zoom(d: str, me: str, blk: Block) needs { std.sys.Env, std.sys.Fs, s
     write_stdout_line(std.text.join(out, "\n"))?
 }
 
-priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let content = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, path: ep } => fail io_app_error(std.sys.IoError { kind: kind, path: ep }, path),
         std.Malformed { .. } => fail AppError { message: "${redact(pretty_path(path))} is not UTF-8 text. Convert it, then import again." },
@@ -461,7 +497,10 @@ priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Env,
     try {
         write_stdout_line("Imported ${plural(out.len(), "memory")}, $range.")?
         let n = pending_count(d, log_len(d)?)?
-        if n > 0 {
+        if n > 0 && Compaction.from_env().is_on() {
+            let _ = start_worker(d)
+            write_stdout_line("${plural(n, "compression")} pending. DeepSeek writes them in the background. To wait for them, run: $me compact")?
+        } else if n > 0 {
             write_stdout_line("${plural(n, "compression")} pending. Run: $me nap")?
         }
     } catch {
@@ -496,6 +535,7 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
         .Note { check_only, .. } => !check_only,
         .Nap { check_only, .. } => !check_only,
         .Import(_) => true,
+        .Compact(_) => true,
         _ => false,
     }
     let d = if is_write { ensure_store(me)? } else { locate_store(me)? }
@@ -512,6 +552,8 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
         .Forget { block, dry_run } => cmd_forget(d, me, block, dry_run)?,
         .Config(changes) => cmd_config(d, me, changes.view_of())?,
         .Import(path) => cmd_import(d, me, cfg, path)?,
+        .Compact(run) => cmd_compact(d, me, cfg, run)?,
+        .CompactStatus => write_stdout_line(compact_status(d, me, Compaction.from_env())?)?,
     }
 }
 

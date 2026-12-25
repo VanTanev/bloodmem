@@ -16,6 +16,7 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C
 
 Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windows).
 The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `bmem.exe`.
+[Background compaction](README.md#background-compaction) uses `%SystemRoot%\System32\curl.exe`, which Windows 10 and 11 include.
 
 ## Printed commands
 

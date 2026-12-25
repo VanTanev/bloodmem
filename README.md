@@ -55,12 +55,52 @@ For native Windows, see [WINDOWS.md](WINDOWS.md).
 | `bmem recall --since 2026-12-01 <words>` | only memories dated that day or later, in both modes |
 | `bmem zoom <lo>-<hi>` | open a tree node into its two halves |
 | `bmem forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it; `--dry-run` previews it |
+| `bmem compact` | write the due summaries with DeepSeek; `--status` says what it is doing |
 
 Run any command with `--help` for its arguments, an example, and its exit status.
 `note --check` and `nap --check` report the bytes used and allowed, and save nothing.
 
-Merges arrive one at a time in the output of `note`.
-Nothing runs in the background.
+Merges arrive one at a time in the output of `note`, and the agent answers them.
+Nothing runs in the background, unless you turn on [background compaction](#background-compaction).
+
+## Background compaction
+
+By default the agent stops to write each summary that comes due.
+With a DeepSeek key, `bmem` writes them itself, and the agent only writes notes.
+
+This sends the text of your memories to DeepSeek, also the old ones whose summaries are missing.
+Read DeepSeek's privacy terms before you turn it on.
+A memory that looks like a credential is sent as `[redacted]`.
+
+1. Set both variables where your agent's shell reads them, such as `~/.zshenv` or the `env` setting of Claude Code.
+   Agents run shells that skip `~/.zshrc`.
+
+   ```sh
+   export BLOODMEM_COMPACT=deepseek
+   export DEEPSEEK_API_KEY=...
+   ```
+
+2. Run `bmem compact`.
+   It checks the key, and writes the summaries that are due.
+3. Ask your agent to run `bmem compact --status`.
+   It prints `On:` when the agent's shell has both variables.
+
+From then on, `note` and `wake` start a worker when a summary is due, and do not wait for it.
+The worker exits when nothing is due, and only one runs per memory.
+If it is killed, the next `note` or `wake` goes on where it stopped.
+
+`note` never reports a problem with DeepSeek.
+`wake` does, after `You are awake.`: a wrong key or an empty account at once, and an outage after 24 hours.
+Until the summaries are written, `wake` shows the smaller summaries and the memories that they would cover, so it prints more lines.
+
+| Variable | Meaning |
+|---|---|
+| `BLOODMEM_COMPACT` | `deepseek` turns it on; unset or `off` turns it off |
+| `DEEPSEEK_API_KEY` | the key; without `BLOODMEM_COMPACT`, `bmem` ignores it |
+| `BLOODMEM_DEEPSEEK_URL` | another address for the API, such as a proxy; `https://`, or `http://` on this machine |
+
+`bmem` sends its requests with the `curl` of your system.
+It passes the key on stdin, so the key is in no argument list and no file.
 
 ## Files
 
@@ -71,6 +111,7 @@ Nothing runs in the background.
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone
     .search/    the search index: a cache, rebuilt from the log when it differs
+    .compact/   the lock, the log, and the last failure of background compaction
     config      the sizes, written by `bmem config`
   models/       optional: mdbr-leaf-ir weights and tokenizer for hybrid search
 ```
