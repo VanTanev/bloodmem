@@ -3,6 +3,7 @@ namespace bloodmem;
 pub const LOG_REC: u64 = 320
 pub const TREE_REC: u64 = 288
 pub const RAW_MAX: u64 = 16
+priv const U64_SAFE_DIGITS: u64 = 19
 pub const BYTES_PER_ENGLISH_WORD: u64 = 8
 pub const AGY_STDOUT_CHARS: u64 = 8500
 pub const AGY_FILE_CHARS: u64 = 39000
@@ -705,7 +706,6 @@ pub fn decode_log_records(raw: [u8]) -> Vec<MemoryRecord> fails { AppError } {
     out
 }
 
-/// Raw bytes of records `[lo, hi)`, fewer when the log ends earlier.
 priv fn log_read(d: str, lo: u64, hi: u64) -> std.bytes.Bytes needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     if hi <= lo {
         return std.bytes.Bytes.new()
@@ -733,10 +733,7 @@ pub fn log_slice(d: str, lo: u64, hi: u64) -> Vec<MemoryRecord> needs { std.sys.
     decode_log_records(raw.view_of())?
 }
 
-/// Length of the line in `rec` when its bytes already read `#<id> <date> <text>` exactly as the
-/// decoded record would print, or `None` when only the decoder can tell: a corrupt record, an id
-/// with leading zeros, no text, or trailing whitespace other than the space padding.
-priv fn raw_line_len(rec: [u8]) -> Option<u64> {
+priv fn canonical_line_len(rec: [u8]) -> Option<u64> {
     if !std.bytes.is_valid_utf8(rec) {
         return .None
     }
@@ -744,9 +741,8 @@ priv fn raw_line_len(rec: [u8]) -> Option<u64> {
     while end > 0 && (rec[end - 1] == ' ' || rec[end - 1] == '\n') {
         end -= 1
     }
-    // At most 19 digits, so the id cannot overflow u64.
     let sp: u64 = 1
-    while sp < end && sp <= 19 && rec[sp] >= '0' && rec[sp] <= '9' {
+    while sp < end && sp <= U64_SAFE_DIGITS && rec[sp] >= '0' && rec[sp] <= '9' {
         sp += 1
     }
     if sp == 1 || sp >= end || rec[0] != '#' || rec[sp] != ' ' || (rec[1] == '0' && sp > 2) {
@@ -777,8 +773,7 @@ priv struct LineSpan {
 
 /// Consecutive log records as the lines `#<id> <date> <text>` that `recall` prints, without padding.
 pub struct LogLines {
-    /// The records as read, then the lines that had to be rebuilt.
-    priv bytes: std.bytes.Bytes,
+    priv raw_then_rebuilt: std.bytes.Bytes,
     priv spans: Vec<LineSpan>,
 }
 
@@ -790,7 +785,7 @@ pub fn LogLines.len(lines: LogLines) -> u64 {
 pub fn LogLines.line(lines: LogLines, i: u64) -> [u8]
     requires i < lines.len()
 {
-    lines.bytes.view_range(lines.spans[i].lo, lines.spans[i].hi)
+    lines.raw_then_rebuilt.view_range(lines.spans[i].lo, lines.spans[i].hi)
 }
 
 /// Reads records `[lo, hi)` as lines. Fails like [[log_slice]] when any of them is corrupt.
@@ -800,7 +795,7 @@ pub fn log_lines(d: str, lo: u64, hi: u64) -> LogLines needs { std.sys.Env, std.
     let spans: Vec<LineSpan> = Vec.with_capacity(n)
     for i in 0..n {
         let start = i * LOG_REC
-        if raw_line_len(bytes.view_range(start, start + LOG_REC)) is .Some(len) {
+        if canonical_line_len(bytes.view_range(start, start + LOG_REC)) is .Some(len) {
             spans.push(LineSpan { lo: start, hi: start + len })
             continue
         }
@@ -810,7 +805,7 @@ pub fn log_lines(d: str, lo: u64, hi: u64) -> LogLines needs { std.sys.Env, std.
         }
         spans.push(LineSpan { lo: from, hi: bytes.len() })
     }
-    LogLines { bytes: move bytes, spans: move spans }
+    LogLines { raw_then_rebuilt: move bytes, spans: move spans }
 }
 
 pub fn log_get(d: str, idx: u64) -> MemoryRecord needs { std.sys.Env, std.sys.Fs } fails { AppError } {

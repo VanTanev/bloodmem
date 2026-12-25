@@ -945,7 +945,6 @@ check(r.returncode == 0 and r.stdout.startswith("#5 "),
 r = run("recall", "--regex", "-O2 [benchmark", store=ds)
 check(r.returncode == 1 and "bad regex" in r.stderr, "--regex must not guess")
 
-# recall --regex matches the line it prints, whatever the record's bytes look like
 drx = tempfile.mkdtemp(prefix="bloodmem-regex-")
 os.makedirs(os.path.join(drx, "TREE"))
 
@@ -1004,10 +1003,8 @@ r = run("recall", "--regex", r"(a+)+\1$", store=drx)
 check(r.returncode == 1 and r.stdout == "" and "bad regex: match budget exceeded" in r.stderr,
       "a regex over its match budget must fail:\n" + r.stdout + r.stderr)
 
-# A corrupt record fails recall, also when it could not match, and the first one is named.
-# Both halves of a character split across two records are valid only when read together.
 RX_FINE = "#0 2026-01-01 fine"
-rx_split = pad_rec(RX_FINE, LOG_REC)[:-1] + "\u00e9".encode() + pad_rec("1 2026-01-01 x", LOG_REC)[1:]
+rx_char_across_records = pad_rec(RX_FINE, LOG_REC)[:-1] + "\u00e9".encode() + pad_rec("1 2026-01-01 x", LOG_REC)[1:]
 rx_bad_utf8 = pad_rec("#1 2026-01-01 bad byte", LOG_REC).replace(b"bad ", b"bad\xff")
 for name, pattern, records, message in [
     ("invalid UTF-8 after a match", "fine", [RX_FINE, rx_bad_utf8], "LOG.txt contains invalid UTF-8."),
@@ -1015,7 +1012,7 @@ for name, pattern, records, message in [
     ("no header", "zzqx", [RX_FINE, "1 2026-01-01 x", rx_bad_utf8], "corrupt log record: 1 2026-01-01 x"),
     ("bad id", "zzqx", [RX_FINE, "#1x 2026-01-01 x"], "corrupt log id: #1x"),
     ("blank", "zzqx", [RX_FINE, ""], "corrupt log record: "),
-    ("split character", "zzqx", [rx_split[:LOG_REC], rx_split[LOG_REC:]], "LOG.txt contains invalid UTF-8."),
+    ("one character across two records", "zzqx", [rx_char_across_records[:LOG_REC], rx_char_across_records[LOG_REC:]], "LOG.txt contains invalid UTF-8."),
 ]:
     write_log(*records)
     r = run("recall", "--regex", pattern, store=drx)
