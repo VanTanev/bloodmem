@@ -296,8 +296,8 @@ priv fn cmd_init(d: str, me: str, args: [str]) needs { std.sys.Env, std.sys.Fs, 
         fail AppError { message: "usage: $me init" }
     }
     let fresh = try {
-        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(d))?
-        st.kind != std.sys.FileKind.Dir
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(log_path(d)))?
+        false
     } catch {
         std.sys.IoError { .. } => true
     }

@@ -304,6 +304,24 @@ pub fn io_app_error(e: std.sys.IoError, fallback_path: str) -> AppError needs { 
     AppError { message: "$shown: $msg." }
 }
 
+/// Length of `LOG.txt` in bytes. A missing log (or a link to a missing file) fails:
+/// only `init` creates one, so an unmounted drive never looks like an empty memory.
+priv fn log_bytes(d: str, me: str) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let p = log_path(d)
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p)) catch {
+        std.sys.IoError { kind, path } => {
+            if kind == std.sys.IoKind.NotFound {
+                fail AppError {
+                    message: "LOG.txt is missing from $d.\nAn unmounted drive or an unfinished sync can cause this: check that first.\nTo start a new memory there on purpose, run: $me init",
+                }
+            }
+            fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
+        }
+    }
+    st.len
+}
+
+/// Resolves the memory directory and fails, writing nothing, unless it holds a `LOG.txt`.
 pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let d = memory_dir()?
     let is_dir = try {
@@ -317,18 +335,9 @@ pub fn ensure_store(me: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Ap
             message: "No memory at $d.\nTo create one, run: $me init\nTo use an existing one, point MEMORY_DIR at it.",
         }
     }
+    let _ = log_bytes(d, me)?
     std.sys.Fs.make_dir_all(tree_dir(d)) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, d)
-    }
-    let lp = log_path(d)
-    let lp_exists = std.sys.Fs.exists(lp) catch {
-        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp)
-    }
-    if !lp_exists {
-        let fd = std.sys.Fs.open(lp, std.sys.OpenHow.Append) catch {
-            std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lp)
-        }
-        std.sys.Fs.close_quiet(move fd)
     }
     d
 }
@@ -618,7 +627,7 @@ pub fn record_count(path: str, rec: u64) -> u64 needs { std.sys.Env, std.sys.Fs 
 }
 
 pub fn log_len(d: str) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    record_count(log_path(d), LOG_REC)?
+    log_bytes(d, "bmem")? / LOG_REC
 }
 
 /// Drops a partial trailing record left by a crash. Caller MUST hold `.lock`.
@@ -761,6 +770,8 @@ priv fn log_append_inner(
     items: [PendingEntry],
     check_line_no: Option<u64>,
 ) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    // The log can vanish after `ensure_store`: check before `with_lock` creates `.lock`.
+    let _ = log_len(d)?
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
         let p = log_path(d)
@@ -781,11 +792,12 @@ priv fn log_append_inner(
             let rec = pad_record(line, LOG_REC)?
             payload.push_bytes(rec.view_of())
         }
-        let fd = std.sys.Fs.open(p, std.sys.OpenHow.Append) catch {
+        // `Append` would create a log that vanished meanwhile; `ReadWrite` fails instead.
+        let fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite) catch {
             std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, p)
         }
         let write_res = try {
-            std.sys.Fs.write_all(fd, payload.view_of())?
+            let _ = std.sys.Fs.write_at(fd, std.sys.Fs.size(fd)?, payload.view_of())?
             std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
         }
         std.sys.Fs.close_quiet(move fd)
@@ -853,6 +865,7 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> Option<str> needs { std.sy
 }
 
 pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let _ = log_len(d)?
     let size = hi - lo
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
@@ -881,6 +894,7 @@ pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env
 }
 
 pub fn tree_drop(d: str, lo: u64, hi: u64) -> Vec<Block> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let _ = log_len(d)?
     let lp = lock_path(d)
     std.sys.Fs.with_lock(lp, std.os.FlockMode.Exclusive) {
         let gone: Vec<Block> = []

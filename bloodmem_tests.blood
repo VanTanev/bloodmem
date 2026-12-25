@@ -276,7 +276,17 @@ test "store append, partial-record repair, SQLite FTS5 sync, rebuild, and corrup
         let tmp = std.r#test.TempDir.with_prefix("bloodmem-test-")?
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
         let d = tmp.path()
+
+        // Without LOG.txt no writer creates the log, a summary or the lock file
+        let early: Vec<PendingEntry> = [PendingEntry { date: "2026-12-24", text: "lost" }]
+        assert((try log_append(d, early.view_of())).is_err())
+        assert((try log_append_chronological(d, early.view_of(), 1)).is_err())
+        assert((try tree_put(d, 0, 2, "lost")).is_err())
+        assert((try tree_drop(d, 0, 2)).is_err())
+        assert(std.sys.Fs.list(d)?.len() == 0)
+
         std.sys.Fs.make_dir_all(tree_dir(d))?
+        std.sys.Fs.write(log_path(d), [])?
 
         let entries: Vec<PendingEntry> = [
             PendingEntry { date: "2026-12-24", text: "PgBouncer runs in transaction pooling mode on port 6432" },

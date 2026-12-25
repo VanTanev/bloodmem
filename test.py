@@ -18,6 +18,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 
 # memo speaks UTF-8 on every pipe; text=True pipes here must too. Windows
 # defaults them to the ANSI code page, so rerun in UTF-8 mode.
@@ -124,6 +125,14 @@ def run(*args, store=None, antigravity=False, models=None, stdin_text=None, extr
     )
 
 
+def new_store(prefix):
+    """A temporary store made the only supported way: with `init`."""
+    path = tempfile.mkdtemp(prefix=prefix)
+    r = run("init", store=path)
+    check(r.returncode == 0, "init failed: " + r.stdout + r.stderr)
+    return path
+
+
 def read_handoff(stdout, kind):
     m = re.search(r"^\s+(\S+bloodmem-%s-\S+\.txt)$" % kind, stdout, re.M)
     check(bool(m), "antigravity %s did not print a handoff file:\n%s" % (kind, stdout))
@@ -159,6 +168,9 @@ sub_help = run("note", "--help")
 check(sub_help.returncode == 0 and "BloodMem:" in sub_help.stdout
       and not os.path.exists(os.path.join(d, "LOG.txt")),
       "subcommand --help failed or touched store: " + sub_help.stdout + sub_help.stderr)
+r = run("init")
+check(r.returncode == 0 and "Created " in r.stdout and "Found " not in r.stdout,
+      "init in a folder without a log must say it created the memory: " + r.stdout + r.stderr)
 smoke = run("wake")
 check(smoke.returncode == 0 and "No memories yet" in smoke.stdout,
       "the bmem CLI does not run: " + smoke.stdout + smoke.stderr)
@@ -168,6 +180,50 @@ ghost = run("wake", store=d + "-typo")
 check(ghost.returncode == 1 and "No memory at" in ghost.stderr,
       "a missing MEMORY_DIR was created instead of reported")
 check(not os.path.exists(d + "-typo"), "a missing MEMORY_DIR was created")
+
+
+# a folder without LOG.txt (an unmounted drive) is not an empty memory: only `init` creates a log
+def check_no_log(r, store, left, what):
+    check(r.returncode == 1 and not r.stdout and "LOG.txt is missing from " + store in r.stderr
+          and "unmounted drive" in r.stderr and "unfinished sync" in r.stderr
+          and re.search(r"%s init$" % MEMO_NAME_RE, r.stderr.strip()),
+          "%s without LOG.txt: exit %d\n%s" % (what, r.returncode, r.stdout + r.stderr))
+    check(sorted(os.listdir(store)) == left,
+          "%s without LOG.txt changed the folder: %s" % (what, sorted(os.listdir(store))))
+
+
+with tempfile.TemporaryDirectory() as parent:
+    lost = os.path.join(parent, "lost")
+    os.mkdir(lost)
+    seed = os.path.join(parent, "seed.txt")
+    with open(seed, "w", encoding="utf-8") as f:
+        f.write("2020-01-01 an imported line\n")
+    lost_cmds = (["wake"], ["wake", "--for", "task"], ["note", "a line"], ["nap"], ["nap", "0-1", "x"],
+                 ["recall", "word"], ["recall", "--regex", "word"], ["zoom", "0-1"], ["forget", "0-1"],
+                 ["config"], ["config", "WAKE_LINES=99"], ["import", seed])
+    for c in lost_cmds:
+        check_no_log(run(*c, store=lost), lost, [], " ".join(c[:2]))
+    if os.name != "nt":
+        os.symlink(os.path.join(parent, "gone.txt"), os.path.join(lost, "LOG.txt"))
+        for c in lost_cmds:
+            check_no_log(run(*c, store=lost), lost, ["LOG.txt"], "dangling link: " + c[0])
+        check(not os.path.exists(os.path.join(parent, "gone.txt")), "a dangling LOG.txt link was filled")
+
+    # the log vanishes after the first check, while the command waits for stdin
+    for c in (["note", "-"], ["nap", "0-1", "-"], ["wake", "--for", "-"]):
+        store = os.path.join(parent, "vanish-" + c[0])
+        write_synthetic_store(store, 2, fill_tree=False)
+        os.rmdir(os.path.join(store, "TREE"))
+        p = subprocess.Popen(memo + c, env=make_env(store=store), stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        deadline = time.monotonic() + 30
+        # TREE appears right after the first check has passed
+        while not os.path.isdir(os.path.join(store, "TREE")) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        os.remove(os.path.join(store, "LOG.txt"))
+        out, err = p.communicate("a line from stdin\n")
+        check_no_log(subprocess.CompletedProcess(c, p.returncode, out, err), store, ["TREE"],
+                     c[0] + " after the log vanished,")
 
 with tempfile.TemporaryDirectory() as parent:
     store = os.path.join(parent, "bloodmem path é")
@@ -285,7 +341,7 @@ for sep in ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2
 r = run("note", "   ")
 check(r.returncode == 1, "empty note accepted")
 
-store_ = tempfile.mkdtemp(prefix="optmem-stdin-")
+store_ = new_store("optmem-stdin-")
 for given_, accept in (("a line from stdin\n", True), ("\ufeffa BOM line\n", True),
                        ("two\nlines\n", False), ("", False), ("x" * 2000, False)):
     r_ = run("note", "-", store=store_, stdin_text=given_)
@@ -305,6 +361,7 @@ check(r.stdout.rstrip().endswith("You are awake."),
 # ---- real import + full nap chain (N_NAP = 64 -> 63 naps) ------------
 
 d_nap = tempfile.mkdtemp(prefix="optmem-nap-")
+write_synthetic_store(d_nap, 0, fill_tree=False)  # `init` would write a config
 N_NAP = 64
 with open(os.path.join(d_nap, "seed.txt"), "w", encoding="utf-8") as f:
     day = datetime.date(2020, 1, 1)
@@ -391,7 +448,7 @@ if htext is not None:
           "antigravity wake file must end with `You are awake.`")
 open(os.path.join(d, "config"), "w", encoding="utf-8").write("")
 
-d_small = tempfile.mkdtemp(prefix="optmem-agy-small-")
+d_small = new_store("optmem-agy-small-")
 run("note", "one short memory", store=d_small)
 r_agy_s = run("wake", store=d_small, antigravity=True)
 check(r_agy_s.returncode == 0 and "You are awake." in r_agy_s.stdout
@@ -623,7 +680,7 @@ check(len(r.stdout.encode()) < CAP_CHARS and "Narrow the regex" in r.stdout,
 
 # ---- concurrency and crash recovery ----------------------------------
 
-d2 = tempfile.mkdtemp(prefix="optmem-race-")
+d2 = new_store("optmem-race-")
 env2 = make_env(store=d2)
 P = 16
 procs = [subprocess.Popen(memo + ["note", "parallel note %d" % i], env=env2,
@@ -658,7 +715,7 @@ check(r.stdout.rstrip().endswith("You are awake."), "one-part wake terminator mi
 shutil.rmtree(d2)
 
 # blank summary & unreadable level & torn summary & bad import dates
-d3 = tempfile.mkdtemp(prefix="optmem-blank-")
+d3 = new_store("optmem-blank-")
 for i in range(4):
     run("note", "corrupt store memory %d" % i, store=d3)
 for bid, s in (("0-1", "one"), ("2-3", "two"), ("0-3", "all")):
@@ -678,7 +735,7 @@ if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
           "unreadable level treated as pending work: " + r_.stdout + r_.stderr)
     os.chmod(os.path.join(d3, "TREE", "2"), 0o644)
 
-d4 = tempfile.mkdtemp(prefix="optmem-torn-")
+d4 = new_store("optmem-torn-")
 for i in range(6):
     run("note", "torn store memory %d" % i, store=d4)
 for bid, s in (("0-1", "one"), ("2-3", "two"), ("4-5", "a café far from the sea"), ("0-3", "all")):
@@ -802,7 +859,7 @@ FINE = ("key is op://Vault/Item/field",
         "S3 key uploads/2024/" + UUID + ".png",
         "pip install detect-secrets==1.5.0 works on python 3.12")
 
-dg = tempfile.mkdtemp(prefix="optmem-guard-")
+dg = new_store("optmem-guard-")
 for s in CREDS:
     r = run("note", "the key is " + s, store=dg)
     check(r.returncode == 1 and "credential" in r.stderr,
@@ -846,7 +903,7 @@ check(r.returncode == 1 and "forget 0-15" in r.stderr,
 shutil.rmtree(d4)
 
 # UTF-8 on non-UTF-8 locale, non-UTF-8 import refusal, corrupt UTF-8 summary
-d5 = tempfile.mkdtemp(prefix="optmem-utf8-")
+d5 = new_store("optmem-utf8-")
 run("note", "an arrow \u2192 survives any locale", store=d5)
 r_ = subprocess.run(memo + ["wake"], capture_output=True,
                     env=make_env(store=d5, extra={"LC_ALL": "C"}))
@@ -899,7 +956,7 @@ check(run("wake").stdout.rstrip().endswith("You are awake."), "wake broke after 
 
 # ---- search: recall <words> and wake --for ---------------------------
 
-ds = tempfile.mkdtemp(prefix="optmem-search-")
+ds = new_store("optmem-search-")
 topics = ["The cull sync needs a 3,072 MB node heap or it runs out of memory",
           "pkill -f matches its own shell, so kill by PID instead",
           "Night downloads failed: run_night.sh had no uv on cron PATH (spawn uv ENOENT)",
@@ -1008,7 +1065,7 @@ check(r_.returncode == 0 and "\n#2 " in r_.stdout, "wake --for - failed: " + r_.
 run("note", "a zebra crossed the server room", store=ds)
 check(run("recall", "zebra", store=ds).stdout.startswith("#%d " % TS), "new memory not indexed")
 
-ds2 = tempfile.mkdtemp(prefix="optmem-search2-")
+ds2 = new_store("optmem-search2-")
 with open(os.path.join(ds2, "seed.txt"), "w", encoding="utf-8") as f:
     for k in range(TS + 1):
         f.write("2022-01-01 other life %d, nothing about zebras\n" % k)
@@ -1067,7 +1124,7 @@ shutil.rmtree(bad_m)
 
 # real pure-Blood BERT hybrid search when OPTMEM_MODELS is provided
 if MODELS_ENV:
-    dh = tempfile.mkdtemp(prefix="optmem-hybrid-")
+    dh = new_store("optmem-hybrid-")
     for text in topics:
         run("note", text, store=dh)
     r = run("recall", "a background task cannot locate the python package manager",
@@ -1080,7 +1137,7 @@ if MODELS_ENV:
     shutil.rmtree(dh)
 
 # URL parsing in search queries
-du = tempfile.mkdtemp(prefix="optmem-url-")
+du = new_store("optmem-url-")
 with open(os.path.join(du, "seed.txt"), "w", encoding="utf-8") as f:
     url_rows = [
         "Artist alpha is archived at patreon.com/c/Alpha_Art via discord channel only",
@@ -1103,7 +1160,7 @@ check(r.returncode == 0 and "#1 " in r.stdout and "keyword search" in r.stdout,
 # Regression checks: multibyte queries with 'h'/'H', Cyrillic 1-letter stopwords,
 # URL credential with 1-letter username, multibyte stdin truncation, /dev/full stdout,
 # relative MEMORY_DIR, and symlinked PATH invocation (Homebrew layout)
-dreg = tempfile.mkdtemp(prefix="optmem-regress-")
+dreg = new_store("optmem-regress-")
 for msg in (
     "hello wörld multicast test entry",
     "how to настройка systemd user unit",

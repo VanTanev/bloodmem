@@ -11,6 +11,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Stores written by Python OptMem (`memo`) and BloodMem (`bmem`) are interchangeable byte for byte, and `bmem` automatically reuses `~/.optmem/memory` when `~/.bloodmem/memory` does not exist.
 2. **Crash-safe append and cross-process locking.**
    Every write (`log_append`, `tree_put`, `tree_drop`) acquires an exclusive lock on `<memory>/.lock` via `std.sys.Fs.with_lock`, measures target lengths through symlinks (`stat_follow_os` and `stat_fd` on the opened descriptor before truncating), truncates any partial trailing record (`len % rec != 0`), writes complete records, and calls `sync`.
+   Only `init` creates `LOG.txt`: every other command fails without it, before it writes anything, because an unmounted drive also looks like an empty folder.
    Concurrent `bmem note` processes assign contiguous, unique IDs with zero lost or interleaved records.
 3. **Fail-closed credential refusal.**
    `check_memory_text` rejects empty inputs, multi-line inputs (including Unicode line separators matching Python `str.splitlines()`), inputs over `ENTRY_CHARS` bytes, and any text matching the 300 generated scanner rules or 6 extra rules.
