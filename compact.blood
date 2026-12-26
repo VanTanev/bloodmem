@@ -754,12 +754,16 @@ priv fn plan_compact_wave(total: u64, have: [u64], width: u64, blocked: Map<u64,
         planned.push(c)
     }
     let batch: Vec<Block> = []
+    let used_lo: Set<u64> = Set.new()
     while batch.len() < width {
         let best_idx: Option<u64> = .None
         let best_blk = Block { lo: 0, hi: std.u64.MAX }
         let best_size: u64 = std.u64.MAX
         for idx in 0..planned.len() {
             let .Some(blk) = next_ready_block(total, have, planned.view_of(), idx, blocked, true) else {
+                continue
+            }
+            if used_lo.contains(blk.lo) {
                 continue
             }
             let size = blk.hi - blk.lo
@@ -771,6 +775,7 @@ priv fn plan_compact_wave(total: u64, have: [u64], width: u64, blocked: Map<u64,
         }
         let .Some(pick) = best_idx else { break }
         planned[pick] += 1
+        used_lo.insert(best_blk.lo)
         batch.push(best_blk)
     }
     batch

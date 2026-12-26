@@ -1123,11 +1123,14 @@ test "post-order wave planner preserves child coverage and merge prefix locality
     h8[0] = 2
     h8[1] = 1
     let w3 = plan_compact_wave(8, h8.view_of(), 4, none_blocked)
-    assert(w3.len() == 4
+    assert(w3.len() == 2
         && w3[0] == Block { lo: 4, hi: 6 }
-        && w3[1] == Block { lo: 6, hi: 8 }
-        && w3[2] == Block { lo: 4, hi: 8 }
-        && w3[3] == Block { lo: 0, hi: 8 })
+        && w3[1] == Block { lo: 6, hi: 8 })
+    h8[0] = 4
+    let w4 = plan_compact_wave(8, h8.view_of(), 8, none_blocked)
+    assert(w4.len() == 2
+        && w4[0] == Block { lo: 4, hi: 8 }
+        && w4[1] == Block { lo: 0, hi: 8 })
 
     let h512: Vec<u64> = [255, 128, 64, 32, 16, 8, 4, 2, 0]
     let w512 = plan_compact_wave(512, h512.view_of(), 16, none_blocked)
@@ -1166,7 +1169,10 @@ test "post-order wave planner preserves child coverage and merge prefix locality
                 rounds += 1
                 assert(rounds <= want_total + 1 && wave.len() <= w)
                 let planned = have.clone()
+                let seen_lo: Set<u64> = Set.new()
                 for blk in wave {
+                    assert(!seen_lo.contains(blk.lo))
+                    seen_lo.insert(blk.lo)
                     let size = blk.hi - blk.lo
                     let idx = level_index(blk)
                     assert(blk.lo == planned[idx] * size && blk.hi <= total)

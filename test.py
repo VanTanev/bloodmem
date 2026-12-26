@@ -2631,7 +2631,7 @@ def compact_behind():
 def compact_cache_schedule():
     lab = CompactLab()
     lab.seed(8)
-    expected_waves = [{(0, 1)}, {(2, 3), (0, 3)}, {(4, 5), (6, 7), (4, 7), (0, 7)}]
+    expected_waves = [{(0, 1)}, {(2, 3), (0, 3)}, {(4, 5), (6, 7)}, {(4, 7), (0, 7)}]
     wave_idx = [0]
     in_wave = set()
     wave_gate = [threading.Event()]
@@ -2680,10 +2680,10 @@ def compact_cache_schedule():
           "middle-slot outage recovery failed: %s %s" % (r.stdout, r.stderr))
     lab.close()
     lab = CompactLab()
-    lab.seed(8)
+    lab.seed(12)
     wave3_seen = set()
     wave3_gate = threading.Event()
-    wave3_keys = {(4, 5), (6, 7), (4, 7), (0, 7)}
+    wave3_keys = {(4, 5), (6, 7), (8, 9), (10, 11)}
 
     def on_hard_mid(auth, user, body, key):
         with lab.server.guard:
@@ -2700,7 +2700,7 @@ def compact_cache_schedule():
     lab.server.on_request = on_hard_mid
     r = lab.run("compact")
     tree2_recs = os.path.getsize(os.path.join(lab.store, "TREE", "2")) // TREE_REC
-    check(r.returncode == 1 and wave3_seen == wave3_keys and tree2_recs == 3 and lab.due() == 3,
+    check(r.returncode == 1 and wave3_seen == wave3_keys and tree2_recs == 3 and lab.due() == 6,
           "middle-slot 401 wrote out-of-order sibling: rc=%d wave3=%r tree2=%d due=%d" % (r.returncode, wave3_seen, tree2_recs, lab.due()))
     lab.close()
 
