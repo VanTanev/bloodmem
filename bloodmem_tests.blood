@@ -99,6 +99,33 @@ test "query parser handles multibyte h-queries and character lengths" {
     assert(looks_like_regex("2026-12-24"))
 }
 
+test "camelCase words split into phrases, and short parts, acronyms, and URLs do not" {
+    for pair in [
+        ("checkoutFlow", "checkout flow"), ("ListingStore", "listing store"), ("HTTPServer", "http server"),
+        ("galleryLayout", "gallery layout"), ("myURLParser", "my url parser"), ("userIDs", "user ids"),
+        ("JSONToXML", "json to xml"), ("URLId", "url id"), ("HTTPGo", "http go"),
+    ] {
+        assert(camel_phrase(pair.0) == .Some(pair.1))
+    }
+    for raw in ["", "iStyle", "iPhone", "BJeremijenko", "PRs", "API", "URLs", "IDs", "aB", "foo_bar", "post-helm", "plain", "Title", "v2Beta", "caféFlow", "isOn", "toDo"] {
+        assert(camel_phrase(raw).is_none())
+    }
+
+    let terms = search_terms("why does checkoutFlow, call HTTPServer?")
+    assert([s.ident.clone() for s in terms.camel_splits] == ["checkoutflow", "httpserver"])
+    assert([s.phrase.clone() for s in terms.camel_splits] == ["checkout flow", "http server"])
+    assert(terms.idents == ["checkoutflow"] && !terms.words.contains("checkout flow"))
+    assert(!terms.correctable_words().contains("httpserver"))
+    assert(terms.corrected(Map.new()).camel_splits.len() == 2)
+
+    assert(search_terms("https://example.com/checkoutFlow").camel_splits.is_empty())
+    assert(search_terms("https://example.com/a?q=checkoutFlow#nightChain").camel_splits.is_empty())
+    assert(search_terms("https://example.com/a;checkoutFlow").camel_splits.is_empty())
+    assert(search_terms("https://example.com/a,checkoutFlow").camel_splits.is_empty())
+    let mixed = search_terms("nightChain in https://example.com/checkoutFlow, galleryLayout")
+    assert([s.phrase.clone() for s in mixed.camel_splits] == ["night chain", "gallery layout"])
+}
+
 test "wordpiece handles added tokens, NFD accents, Hangul Jamo, symbols, and truncation" {
     let tok_json = """
 {
@@ -645,6 +672,50 @@ test "search corrects a mistyped word, preserves substring matches, keeps keywor
         let weak = search_memories(d, "grease unrelated wording", IdScope.all(7), 5, Set.new(), false)?
         assert(weak.hits.len() == 2 && weak.hits[0].id == 5 && weak.hits[1].id == 1)
         assert(weak.hits[0].score < 0.5 && weak.hits[1].score < 0.5)
+    }
+}
+
+test "a camelCase word without a literal match in scope searches its parts as a phrase" {
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-camel-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let entries: Vec<PendingEntry> = [
+            PendingEntry { date: "2026-12-24", text: "checkoutFlow owns the payment step" },
+            PendingEntry { date: "2026-12-25", text: "the checkout flow retries" },
+            PendingEntry { date: "2026-12-25", text: "checkout_flow retries" },
+            PendingEntry { date: "2026-12-25", text: "checkout delayed flow" },
+            PendingEntry { date: "2026-12-25", text: "the http server listens on port 80" },
+            PendingEntry { date: "2026-12-25", text: "httpsever logs timeout once" },
+            PendingEntry { date: "2026-12-25", text: "httpsever logs timeout twice" },
+            PendingEntry { date: "2026-12-25", text: "processOrder runs in batch" },
+            PendingEntry { date: "2026-12-25", text: "process orders by hand" },
+        ]
+        let _ = log_append(d, entries.view_of())?
+
+        let literal = search_memories(d, "checkoutFlow", IdScope.all(9), 5, Set.new(), false)?
+        assert([h.id for h in literal.hits] == [0])
+        assert(literal.literal_count == 1)
+
+        let hidden: Set<u64> = Set.new()
+        hidden.insert(0)
+        let since = IdScope.without(9, move hidden)
+        let split = search_memories(d, "checkoutFlow", since, 5, Set.new(), false)?
+        let ids = [h.id for h in split.hits]
+        assert(ids.len() == 2 && ids.contains(1) && ids.contains(2))
+        assert(split.literal_count == 0)
+
+        let acronym = search_memories(d, "HTTPServer", IdScope.all(9), 5, Set.new(), false)?
+        assert([h.id for h in acronym.hits] == [4])
+
+        let stemmed = search_memories(d, "processOrders", IdScope.all(9), 5, Set.new(), false)?
+        assert([h.id for h in stemmed.hits] == [7])
+
+        let more: Vec<PendingEntry> = [PendingEntry { date: "2026-12-26", text: "HTTPServer moved to its own module" }]
+        let _ = log_append(d, more.view_of())?
+        let acronym_literal = search_memories(d, "HTTPServer", IdScope.all(10), 5, Set.new(), false)?
+        assert([h.id for h in acronym_literal.hits] == [9])
     }
 }
 

@@ -1024,6 +1024,21 @@ r = run("recall", "--search", "zzzqqq", store=ds)
 check(r.returncode == 0 and r.stdout.startswith('0 matches in %d memories for "zzzqqq". Keyword search, ' % TS)
       and "recall --regex zzzqqq" in r.stdout, "no match:\n" + r.stdout)
 
+dcc = tempfile.mkdtemp(prefix="bloodmem-camel-")
+for text in ("Shop: the checkout flow retries a failed card payment twice.",
+             "checkout_flow uses idempotency keys.",
+             "checkout delayed flow logs a warning.",
+             "Deploy proxy retries three times."):
+    check(run("note", text, store=dcc).returncode == 0, "camelCase setup note failed: " + text)
+r = run("recall", "--search", "checkoutFlow", store=dcc)
+check(r.returncode == 0 and sorted(row_ids(r.stdout)) == [0, 1], "camelCase phrase fallback:\n" + r.stdout + r.stderr)
+ids = row_ids(run("recall", "--search", "checkoutFlow retry count", store=dcc).stdout)
+check(0 in ids and 3 in ids and ids.index(0) < ids.index(3), "camelCase phrase must outrank a stray word: %r" % ids)
+run("note", "checkoutFlow moved to its own module.", store=dcc)
+r = run("recall", "--search", "checkoutFlow", store=dcc)
+check(row_ids(r.stdout) == [4], "a literal match must suppress the camelCase fallback:\n" + r.stdout)
+shutil.rmtree(dcc)
+
 # wake --for
 run("config", "FOR_LINES=14", "FOR_HITS=5", store=ds)
 task = "Night downloads broke: cron could not spawn uv (ENOENT)"

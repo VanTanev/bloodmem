@@ -1,5 +1,11 @@
 namespace bloodmem;
 
+/// A camelCase query word, lowercased whole (`checkoutflow`) and as spaced parts (`checkout flow`).
+pub struct CamelSplit {
+    pub ident: str,
+    pub phrase: str,
+}
+
 /// Parsed search query components for FTS5, literal identifier matching, and dense encoding.
 pub struct SearchTerms {
     pub words: Vec<str>,
@@ -7,6 +13,7 @@ pub struct SearchTerms {
     /// Clear code symbols typed outside URLs, in their original case.
     pub code_symbols: Vec<str>,
     pub cleaned: str,
+    pub camel_splits: Vec<CamelSplit>,
     ident_words: Set<str>,
 }
 
@@ -486,7 +493,41 @@ priv fn collapse_spaces(s: str) -> str {
     std.text.join(parts, " ")
 }
 
-priv fn ident_tokens(s: str) -> Vec<str> {
+priv fn starts_word_after_acronym(raw: str, at: u64) -> bool {
+    if at + 1 >= raw.len() || !is_ascii_lower(raw.byte(at + 1)) {
+        return false
+    }
+    !(raw.byte(at + 1) == 115u8 && at + 2 == raw.len())
+}
+
+priv fn camel_phrase(raw: str) -> Option<str> {
+    if !is_all_ascii_letters(raw) {
+        return .None
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 1..raw.len() {
+        if is_ascii_lower(raw.byte(i)) || !(is_ascii_lower(raw.byte(i - 1)) || starts_word_after_acronym(raw, i)) {
+            continue
+        }
+        if i - start < 2 {
+            return .None
+        }
+        parts.push(std.text.lower(raw[start..i]))
+        start = i
+    }
+    if start == 0 || raw.len() - start < 2 {
+        return .None
+    }
+    parts.push(std.text.lower(raw[start..raw.len()]))
+    let all_stop = parts.all { part => is_stopword(part) }
+    if all_stop {
+        return .None
+    }
+    .Some(std.text.join(parts, " "))
+}
+
+priv fn split_ident_tokens(s: str) -> Vec<str> {
     let out: Vec<str> = []
     let i: u64 = 0
     while i < s.len() {
@@ -498,16 +539,22 @@ priv fn ident_tokens(s: str) -> Vec<str> {
             i += 1
         }
         if i > start {
-            let tok = trim_ident_edges(s[start..i])
-            if count_chars(tok) >= 3 && has_ident_shape(tok) {
-                out.push(move tok)
-            }
+            out.push(trim_ident_edges(s[start..i]))
         }
     }
     out
 }
 
-/// Returns the search terms of `text` for FTS5, literal matching, and dense encoding.
+priv fn is_url_span_delim(b: u8) -> bool {
+    match b {
+        32u8 | 9u8 | 10u8 | 13u8 | 11u8 | 12u8
+        | 34u8 | 39u8 | 96u8 | 40u8 | 41u8 | 91u8 | 93u8
+        | 123u8 | 125u8 | 60u8 | 62u8 => true,
+        _ => false,
+    }
+}
+
+/// Returns the parsed `SearchTerms` for FTS5, literal matching, and dense encoding.
 pub fn search_terms(text: str) -> SearchTerms {
     let url_words: Vec<str> = []
     let url_idents: Vec<str> = []
@@ -517,22 +564,32 @@ pub fn search_terms(text: str) -> SearchTerms {
         let buf = std.bytes.Bytes.with_capacity(text.len())
         outside_urls = ""
         let cursor: u64 = 0
+        let outside_cursor: u64 = 0
         while cursor < text.len() {
             let next_url = find_url_start(text, cursor)
             let .Some(u_start) = next_url else {
                 buf.push_str(text[cursor..text.len()])
-                outside_urls.push(text[cursor..text.len()])
+                if outside_cursor < text.len() {
+                    outside_urls.push(text[outside_cursor..text.len()])
+                }
                 break
             }
             if u_start > cursor {
                 buf.push_str(text[cursor..u_start])
-                outside_urls.push(text[cursor..u_start])
+            }
+            if u_start > outside_cursor {
+                outside_urls.push(text[outside_cursor..u_start])
             }
             outside_urls.push(" ")
             let u_end = u_start
             while u_end < text.len() && !is_url_delim(text.byte(u_end)) {
                 u_end += 1
             }
+            let span_end = u_end
+            while span_end < text.len() && !is_url_span_delim(text.byte(span_end)) {
+                span_end += 1
+            }
+            outside_cursor = span_end
             let raw_url = text[u_start..u_end].clone()
             let (ws, ids) = parse_url(raw_url)
             let uniq_ws: Vec<str> = []
@@ -571,8 +628,20 @@ pub fn search_terms(text: str) -> SearchTerms {
     }
 
     let idents: Vec<str> = []
-    for tok in ident_tokens(cleaned) {
-        push_unique(mut idents, std.text.lower(tok))
+    for tok in split_ident_tokens(cleaned) {
+        if count_chars(tok) >= 3 && has_ident_shape(tok) {
+            push_unique(mut idents, std.text.lower(tok))
+        }
+    }
+    let code_symbols: Vec<str> = []
+    let camel_splits: Vec<CamelSplit> = []
+    for tok in split_ident_tokens(outside_urls) {
+        if count_chars(tok) >= 3 && has_ident_shape(tok) && is_clear_code_symbol(tok) {
+            code_symbols.push(tok.clone())
+        }
+        if camel_phrase(tok) is .Some(phrase) {
+            camel_splits.push(CamelSplit { ident: std.text.lower(tok), phrase: phrase.clone() })
+        }
     }
     for id in url_idents {
         push_unique(mut idents, id)
@@ -583,16 +652,19 @@ pub fn search_terms(text: str) -> SearchTerms {
             ident_words.insert(move w)
         }
     }
+    for split in camel_splits {
+        let _ = ident_words.insert(split.ident.clone())
+    }
     if idents.len() > 16 {
         idents = idents.slice(0, 16)
     }
-    let code_symbols = ident_tokens(outside_urls).filter { tok => is_clear_code_symbol(tok) }
 
     SearchTerms {
         words: words,
         idents: idents,
         code_symbols: code_symbols,
         cleaned: cleaned,
+        camel_splits: camel_splits,
         ident_words: ident_words,
     }
 }
@@ -606,6 +678,10 @@ pub fn is_correctable(w: str) -> bool {
         return false
     }
     is_all_ascii_letters(w)
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
 }
 
 priv fn is_all_ascii_letters(w: str) -> bool {
@@ -801,6 +877,7 @@ pub fn SearchTerms.corrected(terms: SearchTerms, fixes: Map<str, str>) -> Search
         idents: terms.idents.clone(),
         code_symbols: terms.code_symbols.clone(),
         cleaned: replace_words(terms.cleaned, allowed),
+        camel_splits: terms.camel_splits.clone(),
         ident_words: terms.ident_words.clone(),
     }
 }

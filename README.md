@@ -297,6 +297,7 @@ The move repeats up the list, but it stops at the first hit that is not such a n
 It never changes which hits pass the floor.
 A plain ASCII query word of five or more letters (not a stopword and not part of an identifier) that matches no memory by FTS5 or literal substring is replaced by the most frequent non-stopword in the log within one edit, seen at least twice, whose first letter (or second letter for query words of six or more letters) matches the query word's first letter.
 Identifiers stay verbatim across literal, keyword, phrase, and dense matching.
+When no memory in the searched dates matches a camelCase query word such as `checkoutFlow` literally or by stemmed keyword search, keyword search also looks for its parts as the phrase `checkout flow`.
 
 If the model files are absent or unreadable, search falls back to keywords.
 Search never stops a `wake --for`.
