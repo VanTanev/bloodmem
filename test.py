@@ -2669,7 +2669,7 @@ def compact_cache_schedule():
     def on_outage(auth, user, body, key):
         with lab.server.guard:
             lab.server.seen.append((auth, user, body))
-            if key == (4, 5) and fail_once[0]:
+            if key == (6, 7) and fail_once[0]:
                 fail_once[0] = False
                 return "503"
         return "ok"
@@ -2694,13 +2694,13 @@ def compact_cache_schedule():
                     wave3_gate.set()
         if key in wave3_keys:
             wave3_gate.wait(10)
-            return "401" if key == (4, 5) else "ok"
+            return "401" if key == (6, 7) else "ok"
         return "ok"
 
     lab.server.on_request = on_hard_mid
     r = lab.run("compact")
     tree2_recs = os.path.getsize(os.path.join(lab.store, "TREE", "2")) // TREE_REC
-    check(r.returncode == 1 and wave3_seen == wave3_keys and tree2_recs == 2 and lab.due() == 4,
+    check(r.returncode == 1 and wave3_seen == wave3_keys and tree2_recs == 3 and lab.due() == 3,
           "middle-slot 401 wrote out-of-order sibling: rc=%d wave3=%r tree2=%d due=%d" % (r.returncode, wave3_seen, tree2_recs, lab.due()))
     lab.close()
 
