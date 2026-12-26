@@ -1,79 +1,58 @@
 namespace bloodmem;
 
-/// Store policy carries no credentials. Only the process doing the work needs a key.
+/// Only the synchronous drain and probe load credentials.
 pub enum Compaction {
     Off,
     Misconfigured(str),
-    Background,
-    Scheduled,
+    On(Endpoint),
+}
+
+pub struct Endpoint {
+    pub url: str,
+    pub model: str,
+    pub reasoning_effort: Option<str>,
 }
 
 pub fn Compaction.is_on(c: Compaction) -> bool {
-    c is .Background || c is .Scheduled
+    c is .On(_)
 }
 
 priv fn parse_compaction(text: str) -> Compaction {
     let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
     let doc = toml.parse(text[start..text.len()]) catch {
-        toml.Error { line, col, .. } => return .Misconfigured("Invalid TOML in compact.toml at line $line, column $col.")
+        toml.Error { line, col, .. } => return .Misconfigured("Invalid TOML in config.toml at line $line, column $col.")
     }
-    let provider = doc.get("provider")
-    if provider.is_some() && !(provider is .Some(.Str { v: "deepseek" })) {
-        return .Misconfigured("In compact.toml, provider must be the string \"deepseek\".")
+    let .Some(table) = doc.get("compact") else { return .Off }
+    if !(table is .Table { .. }) {
+        return .Misconfigured("In config.toml, [compact] must be a table.")
     }
-    let mode: Compaction = match doc.get("mode") {
-        .None | .Some(.Str { v: "off" }) => return .Off,
-        .Some(.Str { v: "background" }) => .Background,
-        .Some(.Str { v: "scheduled" }) => .Scheduled,
-        _ => return .Misconfigured("In compact.toml, mode must be \"off\", \"background\" or \"scheduled\"."),
+    let enabled = match table.get("enabled") {
+        .None => false,
+        .Some(.Bool { v }) => v,
+        _ => return .Misconfigured("In config.toml, compact.enabled must be a boolean."),
     }
-    if provider.is_none() {
-        return .Misconfigured("Add provider = \"deepseek\" to compact.toml to enable compaction.")
-    }
-    mode
-}
-
-priv const CONFIG_MAX: u64 = 65536
-
-pub fn Compaction.from_store(d: str) -> Compaction needs { std.sys.Fs } {
-    let path = std.path.join(d, "compact.toml")
-    let text = try {
-        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-        defer { std.sys.Fs.close_quiet(move fd) }
-        let st = std.sys.Fs.stat_fd(fd)?
-        if st.kind != std.sys.FileKind.File {
-            return .Misconfigured("compact.toml must be a regular file.")
-        }
-        if st.len > CONFIG_MAX {
-            return .Misconfigured("compact.toml exceeds $CONFIG_MAX bytes.")
-        }
-        let data = std.bytes.Bytes.new()
-        let _ = std.sys.Fs.read_at(fd, 0, st.len, mut data)?
-        data.to_str()?
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return .Off,
-        std.sys.IoError { kind, .. } => {
-            if (try std.sys.Fs.stat(path)) is .Ok(st) {
-                if st.kind == .Symlink {
-                    return .Misconfigured("compact.toml must be a regular file, not a symbolic link.")
-                }
+    for field in ["url", "model", "reasoning_effort"] {
+        if table.get(field) is .Some(value) {
+            if !(value is .Str { .. }) {
+                return .Misconfigured("In config.toml, compact.$field must be a string.")
             }
-            return .Misconfigured("Cannot read compact.toml: ${kind.message()}.")
         }
-        std.Malformed { .. } => return .Misconfigured("compact.toml must be UTF-8 text."),
     }
-    parse_compaction(text)
-}
-
-priv fn key_location() -> str {
-    if std.path.host_flavor() == .Windows { r"%USERPROFILE%\.bloodmem\deepseek.key" } else { "~/.config/bloodmem/deepseek.key" }
-}
-
-priv fn migration_notice() -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("BLOODMEM_COMPACT").is_some() || std.sys.Env.var_non_empty("BLOODMEM_DEEPSEEK_API_KEY").is_some() {
-        return .Some("Unset BLOODMEM_COMPACT and BLOODMEM_DEEPSEEK_API_KEY. Use compact.toml in the memory directory and a private key file at ${key_location()}.")
+    if !enabled {
+        return .Off
     }
-    .None
+    let .Some(url) = completions_url(table.get_str("url") ?? "") else {
+        return .Misconfigured("In config.toml, compact.url requires an HTTPS URL or a loopback HTTP URL without credentials, query or fragment.")
+    }
+    let model = table.get_str("model") ?? ""
+    if trim_unicode(model).is_empty() {
+        return .Misconfigured("In config.toml, compact.model must be a non-empty string.")
+    }
+    let effort = table.get_str("reasoning_effort")
+    if effort is .Some(value) && trim_unicode(value).is_empty() {
+        return .Misconfigured("In config.toml, compact.reasoning_effort must be a non-empty string.")
+    }
+    .On(Endpoint { url: url, model: model, reasoning_effort: effort })
 }
 
 priv fn native_home(flavor: std.path.PathFlavor) -> str needs { std.sys.Env } {
@@ -88,21 +67,87 @@ priv fn native_home(flavor: std.path.PathFlavor) -> str needs { std.sys.Env } {
     "$drive$path"
 }
 
-priv fn key_path(flavor: std.path.PathFlavor, home: str) -> str fails { AppError } {
+priv fn settings_dir(flavor: std.path.PathFlavor, home: str) -> str fails { AppError } {
     if flavor == .Windows {
         let prefix = std.path.parse_win_prefix(home)
         if !prefix.has_root || !std.path.has_win_prefix(home) || !std.path.win_prefix_is_complete(home, prefix) {
-            fail AppError { message: "Set USERPROFILE or HOMEDRIVE and HOMEPATH to an absolute Windows profile path for deepseek.key." }
+            fail AppError { message: "Set USERPROFILE or HOMEDRIVE and HOMEPATH to an absolute Windows profile path for config.toml." }
         }
-        return std.path.join_in(flavor, home, r".bloodmem\deepseek.key")
+        return std.path.join_in(flavor, home, ".bloodmem")
     }
     if !std.path.is_abs_in(flavor, home) {
-        fail AppError { message: "Set HOME to an absolute path for deepseek.key." }
+        fail AppError { message: "Set HOME to an absolute path for config.toml." }
     }
-    std.path.join_in(flavor, home, ".config/bloodmem/deepseek.key")
+    std.path.join_in(flavor, home, ".config/bloodmem")
 }
 
+priv fn settings_location(name: str) -> str needs { std.sys.Env } {
+    if std.path.host_flavor() == .Posix {
+        return "~/.config/bloodmem/$name"
+    }
+    let base = if std.sys.Env.var_non_empty("USERPROFILE").is_some() { "%USERPROFILE%" } else { "%HOMEDRIVE%%HOMEPATH%" }
+    "$base\\.bloodmem\\$name"
+}
+
+priv fn migration_notice() -> Option<str> needs { std.sys.Env } {
+    for name in ["BLOODMEM_COMPACT", "BLOODMEM_DEEPSEEK_API_KEY", "BLOODMEM_DEEPSEEK_URL"] {
+        if std.sys.Env.var_non_empty(name).is_some() {
+            return .Some("Unset obsolete BLOODMEM_COMPACT, BLOODMEM_DEEPSEEK_API_KEY and BLOODMEM_DEEPSEEK_URL. Use ${settings_location("config.toml")} and ${settings_location("compact.key")}.")
+        }
+    }
+    .None
+}
+
+priv const CONFIG_MAX: u64 = 65536
 priv const KEY_MAX: u64 = 4096
+
+/// Open first and check the same descriptor we read. Only a missing file is optional.
+priv fn read_setting(dir: str, name: str, limit: u64) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let path = std.path.join(dir, name)
+    let shown = settings_location(name)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, .. } => {
+            if (try std.sys.Fs.stat(path)) is .Ok(st) {
+                if st.kind == .Symlink {
+                    fail AppError { message: "$shown must be a regular file, not a symbolic link." }
+                }
+            } else if kind == .NotFound {
+                return .None
+            }
+            fail AppError { message: "Cannot open $shown: ${kind.message()}." }
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != .File {
+            fail AppError { message: "$shown must be a regular file." }
+        }
+        if name == "compact.key" && std.path.host_flavor() == .Posix && (st.mode & 0o077u16) != 0u16 {
+            fail AppError { message: "compact.key allows group or other access. Run chmod 600 $shown." }
+        }
+        let data = std.bytes.Bytes.new()
+        if st.len > limit || std.sys.Fs.read_at(fd, 0, limit + 1, mut data)? > limit {
+            fail AppError { message: "$shown exceeds $limit bytes." }
+        }
+        .Some(data.to_str()?)
+    } catch {
+        std.sys.IoError { kind, .. } => fail AppError { message: "Cannot read $shown: ${kind.message()}." },
+        std.Malformed { .. } => fail AppError { message: "$shown must be UTF-8 text." },
+        _ => ?,
+    }
+}
+
+pub fn Compaction.from_user() -> Compaction needs { std.sys.Env, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let dir = settings_dir(flavor, native_home(flavor)) catch {
+        AppError { .. } => return .Off
+    }
+    let text = read_setting(dir, "config.toml", CONFIG_MAX) catch {
+        AppError { message } => return .Misconfigured(message)
+    }
+    if text is .Some(doc) { parse_compaction(doc) } else { .Off }
+}
 
 priv fn key_token(text: str) -> str fails { AppError } {
     let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
@@ -113,73 +158,88 @@ priv fn key_token(text: str) -> str fails { AppError } {
         end -= 1
     }
     if start == end {
-        fail AppError { message: "deepseek.key is empty. Save just the DeepSeek API key." }
+        fail AppError { message: "compact.key is empty. Save just the API key." }
     }
     for i in start..end {
         if text.byte(i) < 33u8 || text.byte(i) > 126u8 {
-            fail AppError { message: "deepseek.key must contain one printable ASCII token without spaces or extra lines." }
+            fail AppError { message: "compact.key must contain one printable ASCII token without spaces or extra lines." }
         }
     }
     text[start..end].clone()
 }
 
-priv fn read_key() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    // Use the native target even under Git Bash or a shell that overrides OS.
+priv fn read_key(endpoint: Endpoint) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let flavor = std.path.host_flavor()
-    let shown = if flavor == .Windows && std.sys.Env.var_non_empty("USERPROFILE").is_none() {
-        r"%HOMEDRIVE%%HOMEPATH%\.bloodmem\deepseek.key"
-    } else {
-        key_location()
+    let dir = settings_dir(flavor, native_home(flavor))?
+    if read_setting(dir, "compact.key", KEY_MAX)? is .Some(text) {
+        return .Some(key_token(text)?)
     }
-    let path = key_path(flavor, native_home(flavor))?
-    let text = try {
-        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-        defer { std.sys.Fs.close_quiet(move fd) }
-        let st = std.sys.Fs.stat_fd(fd)?
-        if st.kind != std.sys.FileKind.File {
-            fail AppError { message: "$shown must be a regular file." }
-        }
-        if flavor == .Posix && (st.mode & 0o077u16) != 0u16 {
-            fail AppError { message: "deepseek.key allows group or other access. Run chmod 600 $shown." }
-        }
-        let data = std.bytes.Bytes.new()
-        if st.len > KEY_MAX || std.sys.Fs.read_at(fd, 0, KEY_MAX + 1, mut data)? > KEY_MAX {
-            fail AppError { message: "deepseek.key exceeds $KEY_MAX bytes." }
-        }
-        data.to_str()?
-    } catch {
-        std.sys.IoError { kind, .. } => fail AppError { message: "Cannot read $shown: ${kind.message()}. Provide a private regular file, not a link." },
-        std.Malformed { .. } => fail AppError { message: "deepseek.key must be UTF-8 text." },
-        _ => ?,
+    if endpoint.url.starts_with("http://") {
+        return .None
     }
-    key_token(text)?
+    fail AppError { message: "HTTPS compaction requires a private key file at ${settings_location("compact.key")}." }
 }
 
-/// Reconstruct the entire URL from literals and a checked port. No caller path,
-/// userinfo, curl glob, or ambiguous hostname can reach curl.
-priv fn completions_url(base: str) -> Option<str> {
-    if base.is_empty() {
-        return .Some("https://api.deepseek.com/chat/completions")
+priv fn valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false
     }
-    for host in ["127.0.0.1", "localhost", "[::1]"] {
-        let origin = "http://$host"
-        if !base.starts_with(origin) {
-            continue
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") {
+            return false
         }
-        let addr = if host == "localhost" { "127.0.0.1" } else { host }
-        if base == origin {
-            return .Some("http://$addr/chat/completions")
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-') {
+                return false
+            }
         }
-        if !base.starts_with("$origin:") {
+    }
+    true
+}
+
+/// Split authority before accepting any path. The sole bracketed host is IPv6 loopback.
+priv fn completions_url(base: str) -> Option<str> {
+    let scheme = if base.starts_with("https://") { "https://" } else if base.starts_with("http://") { "http://" } else { return .None }
+    let slash = base.find_from("/", scheme.len()) catch { NotFound { .. } => base.len() }
+    let authority = base[scheme.len()..slash]
+    let split = if authority.starts_with("[::1]") { 5u64 } else {
+        authority.find(":") catch { NotFound { .. } => authority.len() }
+    }
+    let host = authority[0..split].clone()
+    if scheme == "http://" {
+        if host == "localhost" {
+            host = "127.0.0.1"
+        } else if host != "127.0.0.1" && host != "[::1]" {
             return .None
         }
-        let port = std.num.parse_u64(base[origin.len() + 1..base.len()]) catch {
-            std.Malformed { .. } => return .None,
-            std.Overflow { .. } => return .None,
+    } else if host != "[::1]" && !valid_host(host) {
+        return .None
+    }
+    let suffix = authority[split..authority.len()]
+    if !suffix.is_empty() {
+        if !suffix.starts_with(":") {
+            return .None
         }
-        if port > 0 && port <= 65535 && base == "$origin:$port" {
-            return .Some("http://$addr:$port/chat/completions")
+        let .Some(port) = parse_positive_u64(suffix[1..suffix.len()]) else { return .None }
+        if port > 65535 || suffix != ":$port" {
+            return .None
         }
     }
-    .None
+    let end = base.len()
+    while end > slash && base.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let path = base[slash..end]
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch < 33 || ch > 126 || "\"'\\?#[]{}<>`|^".contains(path[i..i + 1]) {
+            return .None
+        }
+    }
+    let url = "$scheme$host$suffix$path"
+    if !path.ends_with("/chat/completions") {
+        url.push("/chat/completions")
+    }
+    .Some(url)
 }

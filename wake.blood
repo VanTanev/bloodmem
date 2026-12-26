@@ -145,8 +145,8 @@ priv fn recheck_concurrent_nap(d: str, me: str, cfg: Config, total: u64, blk: Bl
     summary
 }
 
-/// The cover while DeepSeek is behind: a missing summary opens into its halves, newest first,
-/// for at most `extra_rows` rows more. Older gaps become one row, so `wake` never waits for DeepSeek.
+/// The cover while summaries are behind: a missing summary opens into its halves, newest first,
+/// for at most `extra_rows` rows more. Older gaps become one row, so `wake` never waits for compaction.
 priv fn open_cover(d: str, me: str, move stack: Vec<Block>, extra_rows: u64, mut shown: Set<u64>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let rows: Vec<str> = []
     let extra = extra_rows
@@ -312,11 +312,9 @@ pub fn wake_text(
     }
     let is_sens = req.sensitive || sensitive
     let again = wake_command(me, task, is_sens, req.bytes)
-    let compaction = Compaction.from_store(d)
-    if !compaction.is_on() || now == 0 {
-        clear_markers(d)
-    }
+    let compaction = Compaction.from_user()
     if total == 0 {
+        compaction.track(d, pending_count(d, now)?)
         if k > 1 {
             fail AppError { message: "No part $k: the memory has 1 part. Run: $again" }
         }
@@ -348,6 +346,8 @@ pub fn wake_text(
     let longest = std.num.max(cover_longest, search_longest)
     let line_count = body.cover.len() + body.search.len()
     let pending = pending_count(d, total)?
+    let current = if now == total { pending } else { pending_count(d, now)? }
+    compaction.track(d, current)
     let notice = wake_notice(d, me, compaction, pending)
     let short_nap = if notice is .Some(n) {
         n.short.clone()
@@ -478,10 +478,6 @@ pub fn wake_text(
     let text = "${frame.head(k, first, last)}\n${std.text.join(parts[k - 1], "\n")}\n${frame.foot(k, first, last)}"
     if k == parts.len() {
         warnings.append_move(compaction_warnings(compaction))
-        let current = if now == total { pending } else { pending_count(d, now)? }
-        if !compaction.on_change(d, current) {
-            warnings.push("Could not start compaction. ${plural(current, "summary")} due. Run: $me compact")
-        }
         let after: Option<str> = if notice is .Some(n) {
             .Some(n.full.clone())
         } else if compaction.is_on() {

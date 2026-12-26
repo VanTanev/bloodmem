@@ -4,21 +4,13 @@ priv const REQUESTS_MAX: u64 = 16
 priv const TRIES: u64 = 5
 priv const TIGHTEN_OVER: u64 = 32
 priv const CONTEXT_LINES_MAX: u64 = 256
-priv const LOG_MAX: u64 = 262144
 priv const STALL_MINUTES: i64 = 30
 priv const QUIET_OUTAGE_HOURS: i64 = 24
 priv const PROTECTED_RE: str = "\"(?:[^\"\\\\]|\\\\.)*\"|https?://\\S+|~?/(?:[^\\s,;)\\]}\"'<>]*[^\\s.,;:)\\]}\"'<>])|\\b[\\w-]+(?:/[\\w.-]+)+\\b|\\b\\w+:\\d+(?:-\\d+)?\\b"
 
 priv struct Compactor {
-    key: str,
-    url: str,
-}
-
-priv fn Compactor.load() -> Compactor needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let .Some(url) = completions_url(std.sys.Env.var("BLOODMEM_DEEPSEEK_URL") ?? "") else {
-        fail AppError { message: "Unset BLOODMEM_DEEPSEEK_URL. Only HTTP loopback origins with an optional port are allowed." }
-    }
-    Compactor { key: read_key()?, url: url }
+    key: Option<str>,
+    endpoint: Endpoint,
 }
 
 priv fn compact_dir(d: str) -> str {
@@ -33,12 +25,8 @@ priv fn failed_path(d: str) -> str {
     std.path.join(compact_dir(d), "failed")
 }
 
-priv fn worker_lock_path(d: str) -> str {
+priv fn compact_lock_path(d: str) -> str {
     std.path.join(compact_dir(d), "lock")
-}
-
-priv fn worker_log_path(d: str) -> str {
-    std.path.join(compact_dir(d), "log")
 }
 
 /// Why a run stopped with work left. An `Outage` heals without a person.
@@ -64,17 +52,18 @@ priv fn Failure.from_line(line: str) -> Option<Failure> {
     .Some(Failure { since: since, is_outage: parts[1] == "outage", reason: parts[2].clone() })
 }
 
-priv fn last_failure(d: str) -> Option<Failure> needs { std.sys.Fs } {
+priv fn last_failure(d: str) -> Option<Failure> needs { std.sys.Clock, std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(failed_path(d), .ReadNonBlockNoFollow)?
         defer { std.sys.Fs.close_quiet(move fd) }
         let st = std.sys.Fs.stat_fd(fd)?
-        if st.kind != .File || st.len > LOG_MAX {
+        if st.kind != .File || st.len > 4096 {
             return .None
         }
         let line = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, 0, st.len, mut line)?
-        Failure.from_line(line.to_str()?)
+        let .Some(f) = Failure.from_line(line.to_str()?) else { return .None }
+        if f.since <= std.sys.Clock.wall() { .Some(f) } else { .None }
     } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
@@ -89,7 +78,7 @@ priv fn record_failure(d: str, trouble: Trouble) -> bool needs { std.sys.Clock, 
     let now = std.sys.Clock.wall()
     let since = now
     if last_failure(d) is .Some(old) {
-        if old.is_outage == (kind == "outage") && old.since <= now {
+        if old.is_outage == (kind == "outage") {
             since = old.since
         }
     }
@@ -148,16 +137,11 @@ priv fn observe_pending(d: str) needs { std.sys.Clock, std.sys.Fs } {
 }
 
 pub fn Compaction.track(c: Compaction, d: str, pending: u64) needs { std.sys.Clock, std.sys.Fs } {
-    if !c.is_on() || pending == 0 {
+    if c is .Off || pending == 0 {
         clear_markers(d)
-    } else {
+    } else if c.is_on() {
         observe_pending(d)
     }
-}
-
-pub fn Compaction.on_change(c: Compaction, d: str, pending: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    c.track(d, pending)
-    pending == 0 || !(c is .Background) || start_worker(d)
 }
 
 /// What the last part of `wake` says about compaction, when a person has something to do.
@@ -167,63 +151,21 @@ pub fn wake_notice(d: str, me: str, compaction: Compaction, pending: u64) -> Opt
     }
     let now = std.sys.Clock.wall()
     let report = if last_failure(d) is .Some(f) {
-        if f.is_outage && f.since <= now && std.time.between(f.since, now) < std.time.seconds(QUIET_OUTAGE_HOURS * 3600) {
+        if f.is_outage && std.time.between(f.since, now) < std.time.seconds(QUIET_OUTAGE_HOURS * 3600) {
             return .None
         }
         f.shown()
     } else {
         let .Some(since) = pending_since(d) else { return .None }
-        if std.time.between(since, now) < std.time.seconds(STALL_MINUTES * 60) || is_worker_running(d) {
+        if std.time.between(since, now) < std.time.seconds(STALL_MINUTES * 60) || is_compacting(d) {
             return .None
         }
-        "Compaction has made no progress for at least $STALL_MINUTES minutes. No worker is running. Check the host timer or worker."
+        "Compaction has made no progress for at least $STALL_MINUTES minutes. Check the host schedule or run $me compact."
     }
     .Some(WakeNotice {
         full: "$report\nNo memory is lost: ${plural(pending, "summary")} due. Tell the user, then go on with your work. To try again on the host, run: $me compact",
         short: "Compaction has stopped. Run: $me compact --status",
     })
-}
-
-/// Starts a worker in its own session and returns without waiting for it.
-/// Answers `false` when it could not start; the next `note` or `wake` tries again.
-priv fn start_worker(d: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if is_worker_running(d) {
-        return true
-    }
-    try {
-        std.sys.Fs.make_dir_all(compact_dir(d))?
-        let log = worker_log_path(d)
-        let is_small = try { std.sys.Fs.stat(log)?.len < LOG_MAX } catch {
-            std.sys.IoError { .. } => true
-        }
-        let out = std.sys.Stream.File { path: log.clone(), append: is_small }
-        let cmd = std.sys.Command {
-            program: std.sys.Process.self_path()?,
-            args: ["compact", "--background"],
-            cwd: "",
-            stdout: out.clone(),
-            stderr: out.clone(),
-            timeout_ns: 0,
-        }
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: std.sys.StdinMode.Null,
-            stdout: out.clone(),
-            stderr: out.clone(),
-            own_group: true,
-            reset_sigpipe: true,
-            detached: true,
-        })?
-        match std.sys.IoChild.detach(move child) {
-            .Ok(_) => true,
-            .Err(e) => {
-                let std.sys.IoDetachError { child: c, error: _ } = move e
-                std.sys.IoChild.abort(move c)
-                false
-            }
-        }
-    } catch {
-        std.sys.IoError { .. } => false
-    }
 }
 
 priv struct Job {
@@ -336,12 +278,6 @@ priv fn Job.task(j: Job, cfg: Config) -> str {
 }
 
 @derive(std.Json)
-priv struct ChatThinking {
-    @std.Json(rename: "type")
-    mode: str,
-}
-
-@derive(std.Json)
 priv struct ChatMessage {
     role: str,
     content: str,
@@ -351,23 +287,19 @@ priv struct ChatMessage {
 priv struct ChatRequest {
     model: str,
     stream: bool,
-    thinking: ChatThinking,
     @std.Json(omit_empty)
-    max_tokens: Option<u64>,
+    reasoning_effort: Option<str>,
     messages: Vec<ChatMessage>,
 }
 
-/// Thinking stays on: without it, about 1 line in 6 never fit the limit. It ignores a
-/// temperature, and it needs far more tokens than the line, so the request sets no `max_tokens`.
-priv fn Job.body(j: Job, cfg: Config) -> str {
+priv fn chat_body(endpoint: Endpoint, system: str, task: str) -> str {
     std.json.encode(ChatRequest {
-        model: "deepseek-flash",
+        model: endpoint.model.clone(),
         stream: false,
-        thinking: ChatThinking { mode: "enabled" },
-        max_tokens: .None,
+        reasoning_effort: endpoint.reasoning_effort.clone(),
         messages: [
-            ChatMessage { role: "system", content: SYSTEM.trim() },
-            ChatMessage { role: "user", content: j.task(cfg) },
+            ChatMessage { role: "system", content: system.clone() },
+            ChatMessage { role: "user", content: task.clone() },
         ],
     })
 }
@@ -377,10 +309,9 @@ priv fn curl_quote(s: str) -> str {
 }
 
 /// Every option goes through stdin, because other users can read an argument list.
-priv fn Compactor.curl_config(c: Compactor, body: str) -> str {
+priv fn curl_config(c: Compactor, body: str) -> str {
     let lines: Vec<str> = [
-        "url = ${curl_quote(c.url)}",
-        "header = ${curl_quote("Authorization: Bearer ${c.key}")}",
+        "url = ${curl_quote(c.endpoint.url)}",
         "header = \"Content-Type: application/json\"",
         "data-raw = ${curl_quote(body)}",
         "silent",
@@ -389,7 +320,10 @@ priv fn Compactor.curl_config(c: Compactor, body: str) -> str {
         "max-time = 600",
         "write-out = \"\\n%{http_code}\"",
     ]
-    if c.url.starts_with("http://") {
+    if c.key is .Some(key) {
+        lines.push("header = ${curl_quote("Authorization: Bearer $key")}")
+    }
+    if c.endpoint.url.starts_with("http://") {
         lines.push("noproxy = \"*\"")
     }
     lines.push("")
@@ -419,7 +353,7 @@ priv fn Compactor.send(c: Compactor, curl: str, body: str) -> std.sys.IoChild ne
         std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true },
     )?
     errdefer { std.sys.IoChild.abort(move child) }
-    child.write_all(std.bytes.of_str(c.curl_config(body)).view_of())?
+    child.write_all(std.bytes.of_str(curl_config(c, body)).view_of())?
     child.close_stdin()
     child
 }
@@ -430,17 +364,17 @@ priv fn read_reply(json: str) -> Answer {
         match choice.str_or("finish_reason", "")? {
             "stop" => .Line(choice.field("message")?.field("content")?.as_str()?),
             "length" | "content_filter" | "tool_calls" => .Unusable,
-            _ => .Failed(.Outage("DeepSeek broke off its reply.")),
+            _ => .Failed(.Outage("The compaction endpoint broke off its reply.")),
         }
     } catch {
-        std.json.Bad { .. } => .Failed(.Outage("DeepSeek sent a reply that bmem cannot read."))
+        std.json.Bad { .. } => .Failed(.Outage("The compaction endpoint sent a reply that bmem cannot read."))
     }
 }
 
 priv fn read_answer(out: std.sys.Output) -> Answer {
     match out.status {
         .Code { code: 0 } => {}
-        .Code { code } => return .Failed(.Outage("DeepSeek could not be reached (curl exit $code). A sandbox without network access has the same effect.")),
+        .Code { code } => return .Failed(.Outage("The compaction endpoint could not be reached (curl exit $code). A sandbox without network access has the same effect.")),
         _ => return .Failed(.Outage("curl was stopped.")),
     }
     let (body, code) = match try std.text.rsplit_once(out.stdout, "\n") {
@@ -452,10 +386,10 @@ priv fn read_answer(out: std.sys.Output) -> Answer {
     }
     match code {
         "200" => read_reply(body),
-        "401" => .Failed(.NeedsPerson("DeepSeek does not accept deepseek.key (HTTP 401). Set a valid key.")),
-        "402" => .Failed(.NeedsPerson("The DeepSeek account has no credit left (HTTP 402). Add credit at platform.deepseek.com.")),
-        "429" | "500" | "502" | "503" | "504" => .Failed(.Outage("DeepSeek is busy (HTTP $code).")),
-        _ => .Failed(.NeedsPerson("DeepSeek refused the request (HTTP $code). Check for a new version of bmem.")),
+        "401" => .Failed(.NeedsPerson("The compaction endpoint rejected authentication (HTTP 401). Check compact.key.")),
+        "402" => .Failed(.NeedsPerson("The compaction endpoint requires payment (HTTP 402). Check your account balance.")),
+        "429" | "500" | "502" | "503" | "504" => .Failed(.Outage("The compaction endpoint is busy (HTTP $code).")),
+        _ => .Failed(.NeedsPerson("The compaction endpoint refused the request (HTTP $code). Check config.toml.")),
     }
 }
 
@@ -701,7 +635,7 @@ priv fn Job.fallback(j: Job, cfg: Config) -> str {
     "Not summarized: zoom $id"
 }
 
-/// Asks for every open line at once, until each has one or DeepSeek fails.
+/// Asks for every open line at once, until each has one or the endpoint fails.
 priv fn ask_all(c: Compactor, curl: str, cfg: Config, mut jobs: Vec<Job>) -> Option<Trouble> needs { std.sys.Process } {
     let trouble: Option<Trouble> = .None
     for _ in 0..TRIES {
@@ -709,7 +643,7 @@ priv fn ask_all(c: Compactor, curl: str, cfg: Config, mut jobs: Vec<Job>) -> Opt
         let children: Vec<std.sys.IoChild> = []
         for i in 0..jobs.len() {
             if jobs[i].line is .None {
-                match try c.send(curl, jobs[i].body(cfg)) {
+                match try c.send(curl, chat_body(c.endpoint, SYSTEM.trim(), jobs[i].task(cfg))) {
                     .Ok(child) => {
                         children.push(move child)
                         asked.push(i)
@@ -747,24 +681,9 @@ priv fn ask_all(c: Compactor, curl: str, cfg: Config, mut jobs: Vec<Job>) -> Opt
     trouble
 }
 
-@derive(Copy, std.Eq, std.Show)
-pub enum CompactRun {
-    Foreground,
-    IfDue,
-    Background,
-}
-
-priv fn CompactRun.say(run: CompactRun, line: str) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let shown = match run {
-        .Foreground | .IfDue => "$line\n",
-        .Background => "${std.time.format_rfc3339(std.sys.Clock.wall())} pid ${std.sys.Process.pid()}: $line\n",
-    }
-    (try std.sys.Stdio.write_out(std.bytes.of_str(shown).view_of())).is_ok()
-}
-
-priv fn drain(d: str, me: str, cfg: Config, c: Compactor, run: CompactRun) -> Option<Trouble> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let .Some(curl) = curl_program() else {
-        return .Some(.NeedsPerson("bmem needs curl to reach DeepSeek, and found none. Install curl."))
+        return .Some(.NeedsPerson("bmem needs curl to reach the compaction endpoint, and found none. Install curl."))
     }
     std.sys.Fs.make_dir_all(tree_dir(d)) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, tree_dir(d))
@@ -807,7 +726,7 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor, run: CompactRun) -> Op
             if remaining > 0 {
                 observe_pending(d)
             }
-            let _ = run.say("${plural(written, "summary")} written, $remaining due.")
+            write_stdout_line("${plural(written, "summary")} written, $remaining due.")?
         }
         let .Some(why) = trouble else {
             rejected = if stored == 0 { rejected + 1 } else { 0 }
@@ -827,22 +746,22 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor, run: CompactRun) -> Op
             return .Some(.Outage(reason.clone()))
         }
         let wait = 1u64 << outages
-        let _ = run.say("$reason Trying again in $wait s.")
+        write_stdout_line("$reason Trying again in $wait s.")?
         std.sys.Clock.sleep(std.time.seconds(wait.to_i64()))
     }
     .None
 }
 
-/// Runs under the worker lock, so that a late failure cannot replace the result of a newer run.
-priv fn drain_and_record(d: str, me: str, cfg: Config, run: CompactRun) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Runs under the compaction lock, so that a late failure cannot replace the result of a newer run.
+priv fn drain_and_record(d: str, me: str, cfg: Config, endpoint: Endpoint) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let trouble = try {
         if pending_count(d, log_len(d)?)? == 0 {
             clear_markers(d)
             return .None
         }
         observe_pending(d)
-        let c = Compactor.load()?
-        drain(d, me, cfg, c, run)?
+        let c = Compactor { key: read_key(endpoint)?, endpoint: endpoint.clone() }
+        drain(d, me, cfg, c)?
     } catch {
         AppError { message } => .Some(.NeedsPerson(message))
     }
@@ -857,65 +776,56 @@ priv fn drain_and_record(d: str, me: str, cfg: Config, run: CompactRun) -> Optio
     }
 }
 
-/// Writes every due summary. Only an interactive run waits for a competing worker.
-pub fn run_compact(d: str, me: str, config: Config, run: CompactRun) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+/// A competing invocation already owns this store. Timers never queue behind it.
+pub fn run_compact(d: str, me: str, config: Config, endpoint: Endpoint) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let total = log_len(d)?
+    if pending_count(d, total)? == 0 {
+        clear_markers(d)
+        write_stdout_line("0 summaries due for ${plural(total, "memory")}. Run '$me compact --check' to test the endpoint.")?
+        return
+    }
     std.sys.Fs.make_dir_all(compact_dir(d)) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, compact_dir(d))
     }
-    let lock = worker_lock_path(d)
-    let mode = std.os.FlockMode.ExclusiveNonBlocking
-    // This check follows the release of the lock, so a successful run never misses a note that found it taken.
-    // After a failure, the next note or wake tries again.
-    while pending_count(d, log_len(d)?)? > 0 {
-        let failure = std.sys.Fs.with_lock(lock, mode) { drain_and_record(d, me, config, run) } catch {
-            std.sys.IoError { kind, path } => {
-                if kind != std.sys.IoKind.WouldBlock {
-                    fail io_app_error(std.sys.IoError { kind: kind, path: path }, lock)
-                }
-                if run != .Foreground {
-                    return
-                }
-                let _ = run.say("Another bmem is writing the summaries. Waiting for it.")
-                mode = std.os.FlockMode.Exclusive
-                continue
-            }
+    let lock = compact_lock_path(d)
+    let failure = std.sys.Fs.with_lock(lock, std.os.FlockMode.ExclusiveNonBlocking) {
+        drain_and_record(d, me, config, endpoint)
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            write_stdout_line("Compaction is already running.")?
+            return
         }
-        if failure is .Some(why) {
-            fail AppError { message: "$why\nNo memory is lost: ${plural(pending_count(d, log_len(d)?)?, "summary")} due. To try again, run: $me compact" }
-        }
+        std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, lock),
+    }
+    if failure is .Some(why) {
+        fail AppError { message: "$why\nNo memory is lost: ${plural(pending_count(d, log_len(d)?)?, "summary")} due. To try again, run: $me compact" }
     }
 }
 
-/// Sends one tiny request, so that a wrong key shows now and not at the next due summary.
-pub fn check_key(me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AppError } {
+/// Probe the same endpoint and request shape without sending memories or touching the store.
+pub fn check_endpoint(endpoint: Endpoint) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AppError } {
+    let c = Compactor { key: read_key(endpoint)?, endpoint: endpoint.clone() }
     let .Some(curl) = curl_program() else {
-        fail AppError { message: "bmem needs curl to reach DeepSeek, and found none. Install curl, then run: $me compact" }
+        fail AppError { message: "Install curl to reach the compaction endpoint." }
     }
-    let c = Compactor.load()?
-    let body = std.json.encode(ChatRequest {
-        model: "deepseek-flash",
-        stream: false,
-        thinking: ChatThinking { mode: "disabled" },
-        max_tokens: .Some(1),
-        messages: [ChatMessage { role: "user", content: "Say ok." }],
-    })
-    let answer: Answer = match try c.send(curl, body) {
-        .Ok(child) => finish_answer(move child),
-        .Err(_) => .Failed(.Outage("curl could not be started.")),
+    let body = chat_body(endpoint, "Answer briefly.", "Say ok.")
+    let child = c.send(curl, body) catch {
+        std.sys.IoError { .. } => fail AppError { message: "curl could not be started." }
     }
-    match answer {
-        .Failed(.Outage(why)) => fail AppError { message: "$why To try again, run: $me compact" },
-        .Failed(.NeedsPerson(why)) => fail AppError { message: "$why Then run: $me compact" },
-        _ => {}
+    match finish_answer(move child) {
+        .Failed(.Outage(why)) => fail AppError { message: why.clone() },
+        .Failed(.NeedsPerson(why)) => fail AppError { message: why.clone() },
+        .Line(text) if !text.trim().is_empty() => {}
+        _ => fail AppError { message: "The compaction endpoint returned no usable text." },
     }
 }
 
-priv fn is_worker_running(d: str) -> bool needs { std.sys.Fs } {
+priv fn is_compacting(d: str) -> bool needs { std.sys.Fs } {
     try {
-        if !std.sys.Fs.exists(worker_lock_path(d))? {
+        if !std.sys.Fs.exists(compact_lock_path(d))? {
             return false
         }
-        std.sys.Fs.with_lock(worker_lock_path(d), std.os.FlockMode.SharedNonBlocking) { false }?
+        std.sys.Fs.with_lock(compact_lock_path(d), std.os.FlockMode.SharedNonBlocking) { false }?
     } catch {
         std.sys.IoError { kind, .. } => kind == std.sys.IoKind.WouldBlock
     }
@@ -927,12 +837,11 @@ pub fn compact_status(d: str, me: str, compaction: Compaction) -> str needs { st
     compaction.track(d, pending)
     let due = "${plural(pending, "summary")} due"
     let head = match compaction {
-        .Off => "Off: the agent writes the summaries for $store. To enable DeepSeek, see: $me compact --help",
-        .Misconfigured(why) => "Off: $why\nUntil then the agent writes the summaries for $store.",
-        .Background => "On: DeepSeek writes the summaries for $store in background mode.",
-        .Scheduled => "On: DeepSeek writes the summaries for $store in scheduled mode. Schedule $me compact --if-due on the host.",
+        .Off => "Off: use $me nap to write summaries for $store.",
+        .Misconfigured(why) => "Misconfigured: $why\nUse $me nap to write summaries for $store.",
+        .On(endpoint) => "On: $store\nURL: ${endpoint.url}\nModel: ${one_line(endpoint.model)}",
     }
-    let state = if is_worker_running(d) {
+    let state = if is_compacting(d) {
         "Working: $due."
     } else if pending == 0 {
         "Idle: 0 summaries due."
@@ -940,16 +849,13 @@ pub fn compact_status(d: str, me: str, compaction: Compaction) -> str needs { st
         "Not running: $due."
     }
     let out = "$head\n$state"
-    if compaction.is_on() && pending > 0 {
+    if !(compaction is .Off) && pending > 0 {
         if pending_since(d) is .Some(since) {
             out.push("\nPending since ${local_minute(since)}.")
         }
         if last_failure(d) is .Some(f) {
             out.push("\n${f.shown()}")
         }
-    }
-    if compaction is .Background {
-        out.push("\nLog: ${redact(pretty_path(worker_log_path(d)))}")
     }
     out
 }

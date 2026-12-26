@@ -16,27 +16,47 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C
 
 Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windows).
 The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `bmem.exe`.
-[Background compaction](README.md#background-compaction) uses `%SystemRoot%\System32\curl.exe`, which Windows 10 and 11 include.
+[Compaction](README.md#compaction) uses `%SystemRoot%\System32\curl.exe`, which Windows 10 and 11 include.
 
 ## Schedule compaction
 
-Use [scheduled mode](README.md#choose-how-to-run-compaction) in the store's `compact.toml`.
-Save the key in `%USERPROFILE%\.bloodmem\deepseek.key` as one ASCII token.
-Native Windows looks for the key under `USERPROFILE`.
+Save `%USERPROFILE%\.bloodmem\config.toml` as UTF-8.
+Here is the tested DeepSeek example.
+
+```toml
+[compact]
+enabled = true
+url = "https://api.deepseek.com"
+model = "deepseek-flash"
+# reasoning_effort = "low"
+```
+
+For an OpenAI-compatible service, use its API base such as `https://api.openai.com/v1` and a model available to your account.
+For a local server, use its model name and a URL such as `http://127.0.0.1:8080/v1`.
+See [endpoint settings](README.md#configure-a-chat-completions-endpoint) for URL rules.
+
+For HTTPS, save the API key in `%USERPROFILE%\.bloodmem\compact.key` as one printable ASCII token without spaces.
+For keyless loopback HTTP, remove the file.
+BloodMem sends an existing key to the local server too.
+Native Windows looks for both files under `USERPROFILE`.
 If that variable is unset or empty, it combines `HOMEDRIVE` and `HOMEPATH`.
 The result must be an absolute path.
 Native Windows ignores `HOME` even under Git Bash.
 WSL uses its Linux home.
 Avoid UTF-16 output from Windows PowerShell.
-Restrict the file's NTFS permissions to the task user and trusted administrators or SYSTEM.
+Restrict both files' NTFS permissions to the task user and trusted administrators or SYSTEM.
 BloodMem rejects final reparse points but does not check the ACL.
+
+Run `bmem.exe compact --check` to test the connection without sending memories.
+Run `bmem.exe compact` directly or schedule it under the same user profile.
+It exits successfully when disabled, idle or already running.
 
 Save this script as `%USERPROFILE%\.bloodmem\compact.ps1`.
 Set `MEMORY_DIR` to the absolute path of the intended store.
 
 ```powershell
 $env:MEMORY_DIR = "$env:USERPROFILE\.bloodmem\memory"
-& "$env:USERPROFILE\.bloodmem\bmem.exe" compact --if-due
+& "$env:USERPROFILE\.bloodmem\bmem.exe" compact
 exit $LASTEXITCODE
 ```
 
@@ -52,7 +72,7 @@ Register-ScheduledTask -TaskName BloodMem -Action $action -Trigger $trigger
 The execution policy override applies only to the scheduled PowerShell process.
 Keep the script writable only by trusted users.
 Use `bmem.exe compact --status` to check progress.
-To let an unrestricted shell start workers instead, set `mode = "background"` and keep `provider = "deepseek"`.
+Set `enabled = false` to pause the task’s work and resume manual summaries.
 
 ## Printed commands
 

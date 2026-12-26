@@ -60,4 +60,10 @@ BloodMem enforces `blood-lint.json` in CI and local checks:
 9. **Use `std.crypto.sha1` only for cache sync.**
    The last-record SHA-1 digest in `.search/index.sqlite` detects log replacement and carries no security authority.
    Do not use unaudited Blood crypto or TLS primitives for authentication, encryption, or signing.
-   HTTPS goes through the system's `curl`, with the key on its stdin and never in an argument list.
+   Only a due `compact` run and `compact --check` may read `compact.key` and invoke the system's `curl`.
+   Pass URL, headers and body on stdin, with curl's default configuration disabled.
+10. **Separate user settings from the memory store.**
+    Read `[compact]` from the native profile's `config.toml` and require both a URL and a model before sending memory text.
+    Open both settings files without following links or blocking on FIFOs and check the opened descriptors.
+    Require a private key for HTTPS and send it on loopback HTTP only when present.
+    Keep local commands synchronous and let the host schedule bare `compact`.

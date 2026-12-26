@@ -73,6 +73,13 @@ pub struct ConfigChange {
     pub value: ConfigValue,
 }
 
+@derive(Copy)
+pub enum CompactRun {
+    Drain,
+    Check,
+    Status,
+}
+
 pub enum Command {
     Help(str),
     Init,
@@ -86,7 +93,6 @@ pub enum Command {
     Config(Vec<ConfigChange>),
     Import(str),
     Compact(CompactRun),
-    CompactStatus,
 }
 
 priv const STATUS_RULE: str = "0 when the work is done, also for zero results or this help. 1 for invalid input or failed work, with the fix on stderr."
@@ -255,21 +261,21 @@ pub fn command_table() -> Vec<CommandSpec> {
         },
         CommandSpec {
             name: "compact",
-            synopsis: ["compact [--status | --if-due]"],
-            summary: "write the due summaries with DeepSeek",
+            synopsis: ["compact [--check | --status]"],
+            summary: "write due summaries with a Chat Completions endpoint",
             options: [
-                switch_option("--status", "show mode, due count, worker and failures without reading the key"),
-                switch_option("--if-due", "run synchronously for a host timer, quietly skipping off, idle or busy stores"),
+                switch_option("--check", "send a live probe without sending memories or writing summaries"),
+                switch_option("--status", "show settings, due count, progress and failures without reading the key"),
             ],
             details: [
-                "Takes no operands. Bare compact sends due memory text to DeepSeek or tests the key when idle.",
-                "In the memory directory, create compact.toml with provider = \"deepseek\" and mode = \"scheduled\" or \"background\" on separate lines.",
-                "Scheduled mode leaves work for a host timer. Background mode lets note, wake, import and forget start a worker.",
-                "Save one key in ${key_location()}. On Linux and macOS run chmod 600 ~/.config/bloodmem/deepseek.key.",
-                "Remove compact.toml or set mode = \"off\" to resume manual nap prompts and pause the timer.",
+                "Run compact directly or from a timer. It sends due memory text to the configured endpoint and waits for completion.",
+                "In ~/.config/bloodmem/config.toml (Windows: %USERPROFILE%\\.bloodmem\\config.toml), set enabled = true, url and model under [compact].",
+                "Use HTTPS or loopback HTTP. Set reasoning_effort only if the endpoint supports it.",
+                "Save one API key in compact.key beside config.toml. Use chmod 600 on Linux and macOS. Loopback HTTP can run without a key.",
+                "Set enabled = false to resume manual nap prompts.",
             ],
-            examples: [["compact", "--status"], ["compact"], ["compact", "--if-due"]],
-            status: "0 on success or when --if-due skips work. 1 for invalid input, missing settings or failed work.",
+            examples: [["compact", "--status"], ["compact", "--check"], ["compact"]],
+            status: "0 on success, including bare compact when off, idle or already running. 1 on error or --check when off.",
             needs_args: false,
             takes_text: false,
         },
@@ -732,9 +738,6 @@ pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
     if (rest.len() == 0 && spec.needs_args) || (rest.len() == 1 && (rest[0] == "-h" || rest[0] == "--help")) {
         return Command.Help(spec.help(me))
     }
-    if name == "compact" && rest.len() == 1 && rest[0] == "--background" {
-        return Command.Compact(.Background)
-    }
     let p = split_args(spec, rest, me)?
     match name {
         "wake" => Command.Wake(parse_wake(spec, p, me)?),
@@ -772,15 +775,15 @@ pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
             if !p.operands.is_empty() {
                 fail AppError { message: "compact takes no operands, but got ${echo_input(p.operands[0])}. Run: $me compact" }
             }
-            if p.has("--status") && p.has("--if-due") {
-                fail AppError { message: "Use --status or --if-due separately. Run: $me compact --help" }
+            if p.has("--status") && p.has("--check") {
+                fail AppError { message: "Use --status or --check separately. Run: $me compact --help" }
             }
             if p.has("--status") {
-                Command.CompactStatus
-            } else if p.has("--if-due") {
-                Command.Compact(.IfDue)
+                Command.Compact(.Status)
+            } else if p.has("--check") {
+                Command.Compact(.Check)
             } else {
-                Command.Compact(.Foreground)
+                Command.Compact(.Drain)
             }
         }
         _ => {

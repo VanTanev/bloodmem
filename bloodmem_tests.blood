@@ -889,23 +889,33 @@ test "a date scope limits candidates, counts, and frequencies" {
     }
 }
 
-test "only explicit compaction modes with a known provider enable uploads" {
-    for doc in ["", "other = 3", "provider = 'deepseek'", "mode = 'off'"] {
+test "only an enabled compact table with explicit URL and model permits uploads" {
+    for doc in ["", "other = 3", "enabled = true", "[compact]", "[compact]\nenabled=false"] {
         assert(parse_compaction(doc) is .Off)
     }
-    assert(parse_compaction("mode='background'\nprovider='deepseek'\nurl='https://evil.example'") is .Background)
-    assert(parse_compaction("mode='scheduled'\nprovider='deepseek'\n[future]\nfoo=true") is .Scheduled)
-    for doc in ["mode =", "mode=3", "mode='other'", "mode='scheduled'", "mode='background'", "provider=false", "mode='off'\nprovider='other'"] {
-        assert(parse_compaction(doc) is .Misconfigured(_))
-    }
-    assert(parse_command(["compact", "--if-due"], "bmem")? is .Compact(.IfDue))
-    assert((try parse_command(["compact", "--status", "--if-due"], "bmem")).is_err())
-}
-
-test "compact.toml accepts exactly one optional leading UTF-8 BOM" {
-    let doc = "mode='scheduled'\r\nprovider='deepseek'\r\n"
-    assert(parse_compaction("\u{feff}$doc") is .Scheduled)
+    let doc = "[compact]\nenabled=true\nurl='https://example.org/api/v1/'\nmodel='test'\n"
+    assert(parse_compaction("\u{feff}$doc") is .On(_))
     assert(parse_compaction("\u{feff}\u{feff}$doc") is .Misconfigured(_))
+    let parsed = parse_compaction("unknown=3\n${doc}extra=[1]\nreasoning_effort='low'\n[future]\nx=true")
+    let .On(endpoint) = parsed else { assert(false); return }
+    assert(endpoint.model == "test" && endpoint.url == "https://example.org/api/v1/chat/completions")
+    assert(endpoint.reasoning_effort == .Some("low"))
+    for bad in ["x =", "compact=3", "[[compact]]", "compact.enabled=3", "compact.model=false", "compact.url=[]", "compact.reasoning_effort={}"] {
+        assert(parse_compaction(bad) is .Misconfigured(_))
+    }
+    for bad in ["", "url='https://example.org'", "model='x'", "url='https://example.org'\nmodel='  '", "url=''\nmodel='m'"] {
+        assert(parse_compaction("[compact]\nenabled=true\n$bad") is .Misconfigured(_))
+    }
+    for bad in ["false", "''", "'  '", "'\u{a0}'"] {
+        assert(parse_compaction("${doc}reasoning_effort=$bad") is .Misconfigured(_))
+    }
+    assert(parse_command(["compact"], "bmem")? is .Compact(.Drain))
+    assert(parse_command(["compact", "--check"], "bmem")? is .Compact(.Check))
+    assert(parse_command(["compact", "--status"], "bmem")? is .Compact(.Status))
+    assert((try parse_command(["compact", "--status", "--check"], "bmem")).is_err())
+    for flag in ["--background", "--if-due"] {
+        assert((try parse_command(["compact", flag.clone()], "bmem")).is_err())
+    }
 }
 
 test "Windows key lookup ignores HOME and falls back to both native home components" {
@@ -914,7 +924,7 @@ test "Windows key lookup ignores HOME and falls back to both native home compone
         std.sys.Env.Test.set("HOMEDRIVE", "D:")
         assert(native_home(.Windows).is_empty())
         std.sys.Env.Test.set("HOMEPATH", r"\Users\Me")
-        assert(key_path(.Windows, native_home(.Windows))?.replace("\\", "/") == "D:/Users/Me/.bloodmem/deepseek.key")
+        assert(settings_dir(.Windows, native_home(.Windows))?.replace("\\", "/") == "D:/Users/Me/.bloodmem")
         std.sys.Env.Test.set("USERPROFILE", r"C:\Preferred")
         assert(native_home(.Windows) == r"C:\Preferred")
         std.sys.Env.Test.set("USERPROFILE", "")
@@ -925,7 +935,7 @@ test "Windows key lookup ignores HOME and falls back to both native home compone
 
 test "network failures report only the curl exit code" {
     let out = std.sys.Output { status: .Code { code: 60 }, stdout: "private response", stderr: "private diagnostic" }
-    assert(read_answer(out) is .Failed(.Outage("DeepSeek could not be reached (curl exit 60). A sandbox without network access has the same effect.")))
+    assert(read_answer(out) is .Failed(.Outage("The compaction endpoint could not be reached (curl exit 60). A sandbox without network access has the same effect.")))
 }
 
 test "a drain that finds work already settled clears both markers before reading the key" {
@@ -936,18 +946,19 @@ test "a drain that finds work already settled clears both markers before reading
         std.sys.Fs.make_dir_all(compact_dir(d))?
         std.sys.write_text(pending_path(d), "")?
         std.sys.write_text(failed_path(d), "stale")?
-        assert(drain_and_record(d, "bmem", Config {}, .IfDue).is_none())
+        let endpoint = Endpoint { url: "https://example.org/chat/completions", model: "test", reasoning_effort: .None }
+        assert(drain_and_record(d, "bmem", Config {}, endpoint).is_none())
         assert(!std.sys.Fs.exists(pending_path(d))?)
         assert(!std.sys.Fs.exists(failed_path(d))?)
     }
 }
 
 test "key file requires a native absolute home and one ASCII token" {
-    assert(key_path(.Posix, "/home/user")? == "/home/user/.config/bloodmem/deepseek.key")
-    assert(key_path(.Windows, r"C:\Users\Me")?.replace("\\", "/") == "C:/Users/Me/.bloodmem/deepseek.key")
+    assert(settings_dir(.Posix, "/home/user")? == "/home/user/.config/bloodmem")
+    assert(settings_dir(.Windows, r"C:\Users\Me")?.replace("\\", "/") == "C:/Users/Me/.bloodmem")
     for path in ["", "relative", r"C:relative", r"\rooted"] {
-        assert((try key_path(.Windows, path)).is_err())
-        assert((try key_path(.Posix, path)).is_err())
+        assert((try settings_dir(.Windows, path)).is_err())
+        assert((try settings_dir(.Posix, path)).is_err())
     }
     for text in ["key", "key\n", "\u{feff}key\r\n"] {
         assert(key_token(text)? == "key")
@@ -957,14 +968,30 @@ test "key file requires a native absolute home and one ASCII token" {
     }
 }
 
-test "DeepSeek requests only accept canonical HTTP loopback overrides" {
-    assert(completions_url("") == .Some("https://api.deepseek.com/chat/completions"))
-    assert(completions_url("http://127.0.0.1:8080") == .Some("http://127.0.0.1:8080/chat/completions"))
-    assert(completions_url("http://localhost") == .Some("http://127.0.0.1/chat/completions"))
-    assert(completions_url("http://[::1]:9") == .Some("http://[::1]:9/chat/completions"))
-    for url in ["https://evil.example", "http://127.0.0.1.evil.example", "http://127.0.0.1:1@evil.example", "http://localhost/", "http://localhost?x=1", "http://localhost#x", "http://[::1]:65536", "http://localhost:0", "http://localhost:1\nurl = evil", "http://localhost:{80,81}", "ftp://x"] {
+test "Chat Completions preserves base paths and only accepts safe authorities" {
+    for base in ["https://api.deepseek.com", "https://api.deepseek.com/v1", "https://openrouter.ai/api/v1", "https://host:443/foo", "http://127.0.0.1:8080/v1", "http://[::1]:9"] {
+        let expected = "$base/chat/completions"
+        for url in [base.clone(), "$base/", expected.clone(), "$expected/"] {
+            assert(completions_url(url) == .Some(expected.clone()))
+        }
+    }
+    assert(completions_url("http://localhost:80/v1") == .Some("http://127.0.0.1:80/v1/chat/completions"))
+    for url in ["", "https://", "https:///v1", "https://a@b", "https://a:", "https://a:0", "https://a:65536", "https://a:-1", "https://a:1:2", "https://.example", "https://[::1]x", "http://127.0.0.1.evil.example", "http://127.0.0.1:1@evil.example", "http://[::1]:65536", "http://localhost:0", "http://localhost:1\nurl = evil", "http://localhost:{80,81}", "http://example.org", "ftp://x"] {
         assert(completions_url(url) is .None)
     }
+    for bad in [" ", "\t", "\r", "\n", "\u{0}", "\u{7f}", "\u{a0}", "'", "\"", "\\", "[", "]", "{", "}", "?", "#"] {
+        assert(completions_url("https://a/v${bad}1") is .None)
+        assert(completions_url("http://localhost/v${bad}1") is .None)
+    }
+}
+
+test "loopback curl bypasses proxies and omits absent authorization and reasoning" {
+    let endpoint = Endpoint { url: "http://127.0.0.1/chat/completions", model: "test", reasoning_effort: .None }
+    let body = chat_body(endpoint, "system", "task")
+    assert(!body.contains("thinking") && !body.contains("reasoning_effort"))
+    let client = Compactor { key: .None, endpoint: endpoint }
+    let config = curl_config(client, body)
+    assert(config.contains("noproxy = \"*\"") && !config.contains("Authorization"))
 }
 
 test "tighten shrinks small compaction overflows losslessly without mutating protected tokens" {

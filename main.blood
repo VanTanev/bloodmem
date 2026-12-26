@@ -130,8 +130,8 @@ priv fn cmd_init(d: str, me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         write_stdout_line("Found $pd: ${plural(log_len(d)?, "memory")}.")?
     }
     write_stdout_line("Sizes live in $pd/config; the defaults are fine.")?
-    if !Compaction.from_store(d).is_on() {
-        write_stdout_line("Optional: configure DeepSeek in $pd/compact.toml and keep the key in ${key_location()}. See: $me compact --help")?
+    if !Compaction.from_user().is_on() {
+        write_stdout_line("Optional: configure [compact] in ${settings_location("config.toml")}. See: $me compact --help")?
     }
     write_stdout_line("")?
     write_stdout_line("Paste this at the top of your agent's AGENTS.md (or CLAUDE.md), done:")?
@@ -139,39 +139,38 @@ priv fn cmd_init(d: str, me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
     write_stdout_line(setup_template(me, pd, cfg))?
 }
 
-priv fn cmd_compact(d: str, me: str, cfg: Config, run: CompactRun) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
-    if run == .Foreground {
-        if migration_notice() is .Some(message) {
-            write_stderr_line(message)
-        }
+priv fn cmd_compact(run: CompactRun, me: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    if migration_notice() is .Some(message) {
+        write_stderr_line(message)
     }
-    let compaction = Compaction.from_store(d)
+    let compaction = Compaction.from_user()
+    if run is .Status {
+        write_stdout_line(compact_status(locate_store(me)?, me, compaction)?)?
+        return
+    }
     if compaction is .Misconfigured(why) {
         fail AppError { message: why.clone() }
     }
-    let pending = if compaction.is_on() { pending_count(d, log_len(d)?)? } else { 0 }
-    compaction.track(d, pending)
-    if run == .Background && !(compaction is .Background) {
+    let .On(endpoint) = compaction else {
+        let off = "Compaction is off. Configure [compact] in ${settings_location("config.toml")}."
+        if run is .Check {
+            let flavor = std.path.host_flavor()
+            let _ = settings_dir(flavor, native_home(flavor))?
+            fail AppError { message: off }
+        }
+        if (try locate_store(me)) is .Ok(d) {
+            compaction.track(d, 0)
+        }
+        write_stdout_line(off)?
         return
     }
-    if compaction is .Off {
-        if run == .IfDue { return }
-        fail AppError { message: compact_status(d, me, compaction)? }
+    if run is .Check {
+        check_endpoint(endpoint)?
+        write_stdout_line("The compaction endpoint responded successfully.")?
+        return
     }
-    if pending > 0 {
-        run_compact(d, me, cfg, run)?
-    } else if run == .Foreground {
-        check_key(me)?
-        write_stdout_line("DeepSeek accepts the key.")?
-    }
-    if run == .Foreground {
-        let next = if compaction is .Scheduled {
-            "Schedule $me compact --if-due on the host. Agent commands leave summaries for that job."
-        } else {
-            "New work starts a background worker. Check it with $me compact --status."
-        }
-        write_stdout_line("0 summaries due for ${plural(log_len(d)?, "memory")}.\n$next Compaction sends memory text to DeepSeek.")?
-    }
+    let d = locate_store(me)?
+    run_compact(d, me, load_config(d)?, endpoint)?
 }
 
 priv fn cmd_wake(d: str, me: str, cfg: Config, req: WakeRequest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
@@ -208,7 +207,7 @@ priv fn checked_line(source: TextSource, me: str, sub: str, cfg: Config) -> str 
     }
 }
 
-priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let text = checked_line(source, me, if check_only { "note --check" } else { "note" }, cfg)?
     if check_only {
         write_stdout_line("The line fits: ${text.len()} of ${cfg.entry_chars} bytes. Nothing was saved.")?
@@ -218,9 +217,9 @@ priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: b
     let id = log_append(d, entries.view_of())?
     try {
         write_stdout_line("Saved as #$id.")?
-        let compaction = Compaction.from_store(d)
+        let compaction = Compaction.from_user()
         let total = log_len(d)?
-        let _ = compaction.on_change(d, pending_count(d, total)?)
+        compaction.track(d, pending_count(d, total)?)
         if !compaction.is_on() {
             if next_nap(d, me, cfg, total, false)? is .Some(nap) {
                 write_stdout_line("\n$nap")?
@@ -235,7 +234,7 @@ priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: b
 
 priv fn cmd_next_nap(d: str, me: str, cfg: Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let total = log_len(d)?
-    Compaction.from_store(d).track(d, pending_count(d, total)?)
+    Compaction.from_user().track(d, pending_count(d, total)?)
     let prompt = next_nap(d, me, cfg, total, false)?
     write_stdout_line(prompt ?? "Nothing left to compress: 0 pending.")?
 }
@@ -288,7 +287,7 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, ch
     }
     let prompt = try {
         let current = log_len(d)?
-        Compaction.from_store(d).track(d, pending_count(d, current)?)
+        Compaction.from_user().track(d, pending_count(d, current)?)
         next_nap(d, me, cfg, current, true)?
     } catch {
         AppError { message } => fail AppError {
@@ -348,7 +347,7 @@ priv fn cmd_config(d: str, me: str, changes: [ConfigChange]) needs { std.sys.Env
     }
 }
 
-priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let id = "${blk.lo}-${blk.hi - 1}"
     let total = log_len(d)?
     if blk.hi > total {
@@ -359,9 +358,9 @@ priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.C
     for level in levels {
         count += level.count()
     }
-    let compaction = Compaction.from_store(d)
+    let compaction = Compaction.from_user()
     if !dry_run {
-        let _ = compaction.on_change(d, pending_count(d, log_len(d)?)?)
+        compaction.track(d, pending_count(d, log_len(d)?)?)
     }
     if count == 0 {
         let next = if compaction.is_on() { "compact --status" } else { "nap" }
@@ -381,10 +380,8 @@ priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.C
     }
     out.push(if dry_run {
         "Nothing was changed. To forget them, run: $me forget $id"
-    } else if compaction is .Scheduled {
-        "The next scheduled run rebuilds them. Check with $me compact --status."
-    } else if compaction is .Background {
-        "DeepSeek rebuilds them in the background. To wait for it, run: $me compact"
+    } else if compaction.is_on() {
+        "The next run of $me compact rebuilds them."
     } else {
         "To rebuild them, run: $me nap"
     })
@@ -459,7 +456,7 @@ priv fn cmd_zoom(d: str, me: str, blk: Block) needs { std.sys.Env, std.sys.Fs, s
     write_stdout_line(std.text.join(out, "\n"))?
 }
 
-priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let content = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, path: ep } => fail io_app_error(std.sys.IoError { kind: kind, path: ep }, path),
         std.Malformed { .. } => fail AppError { message: "${redact(pretty_path(path))} is not UTF-8 text. Convert it, then import again." },
@@ -524,15 +521,10 @@ priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Cloc
     try {
         write_stdout_line("Imported ${plural(out.len(), "memory")}, $range.")?
         let n = pending_count(d, log_len(d)?)?
-        let compaction = Compaction.from_store(d)
-        let _ = compaction.on_change(d, n)
+        let compaction = Compaction.from_user()
+        compaction.track(d, n)
         if n > 0 && compaction.is_on() {
-            let next = if compaction is .Scheduled {
-                "The next scheduled run writes them. Check with $me compact --status."
-            } else {
-                "DeepSeek writes them in the background. To wait for them, run: $me compact"
-            }
-            write_stdout_line("${plural(n, "compression")} pending. $next")?
+            write_stdout_line("${plural(n, "compression")} pending. The next run of $me compact writes them.")?
         } else if n > 0 {
             write_stdout_line("${plural(n, "compression")} pending. Run: $me nap")?
         }
@@ -556,6 +548,10 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
     match cmd {
         .Help(text) => {
             write_stdout_line(text)?
+            return
+        }
+        .Compact(run) => {
+            cmd_compact(run, me)?
             return
         }
         .Init => {
@@ -584,13 +580,7 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
         .Forget { block, dry_run } => cmd_forget(d, me, block, dry_run)?,
         .Config(changes) => cmd_config(d, me, changes.view_of())?,
         .Import(path) => cmd_import(d, me, cfg, path)?,
-        .Compact(run) => cmd_compact(d, me, cfg, run)?,
-        .CompactStatus => {
-            if migration_notice() is .Some(message) {
-                write_stderr_line(message)
-            }
-            write_stdout_line(compact_status(d, me, Compaction.from_store(d))?)?
-        }
+        .Compact(_) => {}
     }
 }
 

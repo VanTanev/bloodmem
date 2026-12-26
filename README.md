@@ -55,89 +55,100 @@ For native Windows, see [WINDOWS.md](WINDOWS.md).
 | `bmem recall --since 2026-12-01 <words>` | only memories dated that day or later, in both modes |
 | `bmem zoom <lo>-<hi>` | open a tree node into its two halves |
 | `bmem forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it; `--dry-run` previews it |
-| `bmem compact` | write due summaries with DeepSeek or check the key when idle |
-| `bmem compact --if-due` | drain due summaries for a host timer |
+| `bmem compact` | write all due summaries and wait for completion |
+| `bmem compact --check` | test the configured endpoint without sending memories |
 | `bmem compact --status` | show progress without the key |
 
 Run any command with `--help` for its arguments, an example, and its exit status.
 `note --check` and `nap --check` report the bytes used and allowed, and save nothing.
 
-Merges arrive one at a time in the output of `note`, and the agent answers them.
-Nothing runs in the background, unless you turn on [background compaction](#background-compaction).
+By default, `note` prompts the agent to write summaries one at a time with `bmem nap`.
+You can instead run [compaction](#compaction) yourself or schedule it on the host.
 
-## Background compaction
+## Compaction
 
-By default, the agent writes summaries with `bmem nap`.
-If you enable automatic compaction, BloodMem sends memory text to DeepSeek, including older memories with missing summaries.
-Review DeepSeek's privacy terms and costs first.
+Only `bmem compact` sends memory text to a model.
+It can send older memories with missing summaries, including context for merging two summaries.
+Review the endpoint's privacy terms and costs before enabling it.
 BloodMem redacts text that looks like a credential, but the scanner can miss secrets.
 
-### Choose how to run compaction
+### Configure a Chat Completions endpoint
 
-Create `compact.toml` in the memory directory that `bmem init` reports.
-Use a regular UTF-8 file of at most 64 KiB, with an optional leading byte order mark.
-BloodMem rejects symbolic links to this file.
-Keep the existing `config` file for sizes.
-
-For sandboxed agents, use a host job outside the sandbox.
-With this file, `note`, `wake`, `import`, and `forget` leave the work for the job.
-They never prompt for a summary, launch a worker, or need access to the key.
-
-```toml
-mode = "scheduled"
-provider = "deepseek"
-```
-
-On an unrestricted host, those commands can start a detached worker whenever work is due.
-Use this file if the worker can reach DeepSeek and survive the end of the shell session.
-
-```toml
-mode = "background"
-provider = "deepseek"
-```
-
-To resume manual summaries and pause future runs, remove the file or set `mode = "off"`.
-A missing `mode` also means off, even with a provider or key.
-BloodMem ignores unknown fields.
-Invalid TOML, invalid values for either field, and a missing provider in either active mode stop automatic compaction.
-You can still save notes.
-
-### Install the key on the host
-
-On Linux and macOS, use an absolute `HOME`.
+On Linux and macOS, create `$HOME/.config/bloodmem/config.toml` under an absolute `HOME`.
 BloodMem ignores `XDG_CONFIG_HOME`.
-Keep the key outside the store and version control.
-Create a private directory and save the key with a trusted editor or secret manager.
+On [native Windows](WINDOWS.md#schedule-compaction), use `%USERPROFILE%\.bloodmem\config.toml`.
+These settings apply to every store you use with that profile, including stores selected by `MEMORY_DIR`.
+Keep the store's existing `config` for sizes.
+
+Here is a tested DeepSeek configuration.
+
+```toml
+[compact]
+enabled = true
+url = "https://api.deepseek.com"
+model = "deepseek-flash"
+# reasoning_effort = "low"
+```
+
+For another OpenAI-compatible service, set `url` to its API base, such as `https://api.openai.com/v1` or `https://openrouter.ai/api/v1/`, and use a model ID available to your account.
+For a local server such as llama-server, oMLX or Ollama, use its listening port and model name.
+
+```toml
+[compact]
+enabled = true
+url = "http://127.0.0.1:8080/v1"
+model = "my-local-model"
+```
+
+BloodMem preserves the base path and appends `/chat/completions` unless the URL already ends with it.
+Use HTTPS or loopback HTTP on `127.0.0.1`, `localhost` or `[::1]`.
+For loopback HTTP, BloodMem maps `localhost` to `127.0.0.1` and bypasses proxies.
+Omit credentials, queries, fragments, whitespace and curl globs from the URL.
+Both `url` and `model` are required when enabled.
+BloodMem sends `reasoning_effort` only if you specify a nonempty string supported by the model.
+
+Save valid UTF-8 TOML in a regular file of at most 64 KiB.
+One leading UTF-8 BOM is allowed.
+BloodMem ignores unknown settings and reports malformed TOML or wrong types for known settings.
+To pause compaction and resume manual summaries, set `enabled = false` or remove the setting, table or file.
+If the native home path is missing or relative, local commands keep working with manual summaries.
+
+### Install the key and test the connection
+
+HTTPS requires `compact.key` beside `config.toml`.
+For keyless loopback HTTP, remove the key file before switching endpoints.
+**If the file exists, BloodMem validates it and sends the key to the local server too.**
+Keep both files private and outside version control.
+Anyone who can change the URL can redirect the key and memories.
 
 ```sh
 mkdir -p "$HOME/.config/bloodmem"
 chmod 700 "$HOME/.config/bloodmem"
-# Save the key in ~/.config/bloodmem/deepseek.key with owner-only access.
-chmod 600 "$HOME/.config/bloodmem/deepseek.key"
+# Save the key with a trusted editor or secret manager, then restrict access.
+chmod 600 "$HOME/.config/bloodmem/compact.key"
 ```
 
-BloodMem also accepts mode `0400` and refuses group or other permissions.
-On native Windows, use [a private file under `%USERPROFILE%\.bloodmem`](WINDOWS.md#schedule-compaction).
+Use a regular file of at most 4,096 bytes with one printable ASCII token, no spaces, an optional leading UTF-8 BOM and at most one final LF or CRLF.
+BloodMem refuses symbolic links for both files and group or other permissions on the key on Linux and macOS.
+Replace the key file atomically to rotate it.
+Each drain reads it once and passes it to the system's `curl -q --config -` through stdin.
 
-Use a regular file of at most 4,096 bytes.
-Save only the key, in printable ASCII without spaces.
-An initial UTF-8 BOM and one final LF or CRLF are optional.
-BloodMem rejects symbolic links.
-Replace the file atomically to rotate the key.
-Each new worker reads it once per drain.
+Run `bmem compact --check` to send a small live request without writing summaries or taking the store lock.
+It exits with status 1 if compaction is off, the configuration is invalid or the probe fails.
+When ready, run `bmem compact` to write the summaries.
+With compaction enabled, `note`, `wake`, `import` and `forget` leave the work for that command.
+They never launch a process, read the key or contact the endpoint.
 
-Remove the obsolete `BLOODMEM_COMPACT` and `BLOODMEM_DEEPSEEK_API_KEY` variables from the shell and job environment.
-BloodMem ignores their values and warns on stderr during the final part of `wake`, `compact`, and `compact --status` when either variable is nonempty.
-Run `bmem compact` on the host to write all due summaries.
-When none are due, this command sends a small request to check the key.
+Remove obsolete `BLOODMEM_COMPACT`, `BLOODMEM_DEEPSEEK_API_KEY` and `BLOODMEM_DEEPSEEK_URL` variables from shell and job environments.
+BloodMem ignores their values and warns on stderr during the final part of `wake` and every form of `compact` when any is nonempty.
 
 ### Schedule a host job
 
-Run `bmem compact --if-due` every five minutes under the profile that owns the key.
+Run `bmem compact` every five minutes under the profile that owns the key.
 The command waits for its own work to finish.
-It exits quietly with status 0 when compaction is off, no work is due, or another worker holds the lock.
+It prints a status line and exits with status 0 when compaction is off, no work is due, or another run holds the lock.
 None of those cases reads the key or sends a request.
-Configuration and worker failures exit with status 1.
+Configuration and drain failures exit with status 1.
 
 Use absolute paths to the binary and the intended store.
 Replace the example paths below, especially if your store is under `~/.optmem`.
@@ -151,7 +162,7 @@ On Linux, save `~/.config/systemd/user/bloodmem.service`.
 [Service]
 Type=oneshot
 Environment=MEMORY_DIR=%h/.bloodmem/memory
-ExecStart=%h/.bloodmem/bmem compact --if-due
+ExecStart=%h/.bloodmem/bmem compact
 ```
 
 Save `~/.config/systemd/user/bloodmem.timer`.
@@ -168,6 +179,17 @@ WantedBy=timers.target
 Run `systemctl --user daemon-reload` and then `systemctl --user enable --now bloodmem.timer`.
 The user manager must stay active for the timer to run after logout.
 
+For faster updates, also save `~/.config/systemd/user/bloodmem.path` and enable it with `systemctl --user enable --now bloodmem.path` after reloading the units.
+Keep the timer for retries after outages and changes that leave `LOG.txt` untouched, such as `forget`.
+
+```ini
+[Path]
+PathChanged=%h/.bloodmem/memory/LOG.txt
+
+[Install]
+WantedBy=paths.target
+```
+
 On macOS, save `~/Library/LaunchAgents/local.bloodmem.plist` with your own paths.
 
 ```xml
@@ -178,7 +200,7 @@ On macOS, save `~/Library/LaunchAgents/local.bloodmem.plist` with your own paths
   <key>ProgramArguments</key>
   <array>
     <string>/Users/me/.bloodmem/bmem</string>
-    <string>compact</string><string>--if-due</string>
+    <string>compact</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict><key>MEMORY_DIR</key><string>/Users/me/.bloodmem/memory</string></dict>
@@ -194,28 +216,16 @@ On Windows, [use Task Scheduler](WINDOWS.md#schedule-compaction).
 ### Check progress
 
 Run `bmem compact --status` from the host or sandbox.
-It shows the mode, due count, worker state, and last recorded failure without reading the key.
-Only one worker at a time holds `.compact/lock`.
-If a worker dies, the next run finds the remaining work in `LOG.txt` and `TREE/`.
+It shows the configuration state, resolved endpoint URL and model when enabled, due count, active run, local pending time and last failure without reading the key or contacting the endpoint.
+Only one run at a time holds `.compact/lock`.
+If a run is interrupted, the next run finds the remaining work in `LOG.txt` and `TREE/`.
 
 While work is pending, `wake` uses smaller summaries or the original memories.
 It reports a rejected key or an empty account immediately and an outage after 24 hours.
-If no worker holds the lock and no failure was recorded, `wake` warns after 30 minutes without progress.
+If no run holds the lock and no failure was recorded, `wake` warns after 30 minutes without progress.
 The modification time of the empty `.compact/pending` file records the first observation of work since the last progress.
 New notes and repeated launches leave that time unchanged.
 When BloodMem sees that compaction is off or all summaries are complete, it clears the timer and the last failure.
-
-### Network access
-
-BloodMem passes the key to the system's `curl -q --config -` on stdin.
-The endpoint is `https://api.deepseek.com/chat/completions`.
-A `url` field in `compact.toml` has no effect.
-
-For a trusted local proxy or a test server, `BLOODMEM_DEEPSEEK_URL` accepts only `http://127.0.0.1`, `http://localhost`, or `http://[::1]` with an optional decimal port from 1 to 65535.
-Use no leading zeros, path, trailing slash, credentials, query, or fragment.
-BloodMem maps `localhost` to `127.0.0.1`, bypasses proxies, and appends `/chat/completions`.
-The local server receives the key and memory text.
-Leave this variable unset in host jobs.
 
 ## Files
 
@@ -226,8 +236,7 @@ Leave this variable unset in host jobs.
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone
     .search/    the search index: a cache, rebuilt from the log when it differs
-    .compact/   worker lock, log, pending marker, and last failure
-    compact.toml  optional settings for automatic compaction
+    .compact/   lock, pending marker and last failure
     config      the sizes, written by `bmem config`
   models/       optional: mdbr-leaf-ir weights and tokenizer for hybrid search
 ```
