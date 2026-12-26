@@ -9,6 +9,7 @@ credential guard, Antigravity handoff, and search path against the compiled
 import argparse
 import concurrent.futures
 import datetime
+import hashlib
 import http.server
 import json
 import os
@@ -2853,6 +2854,277 @@ def compact_import():
     r = lab.run("compact")
     check(r.returncode == 0 and "0 due." in r.stdout and not lab.due() and not lab.wrong(), "import: %s%s %r" % (r.stdout, r.stderr, lab.wrong()[:3]))
     lab.close()
+
+
+COMPARE = os.path.join(HERE, "tools", "compare_search.py")
+
+
+def compare_tool(*args):
+    r = subprocess.run([sys.executable, COMPARE, *args], capture_output=True, text=True, encoding="utf-8",
+                       stdin=subprocess.DEVNULL, env=make_env(), timeout=600)
+    check("Traceback" not in r.stderr, "compare_search.py %r printed a traceback:\n%s" % (args, r.stderr))
+    return r
+
+
+def refused_compare(want, *args):
+    r = compare_tool(*args)
+    check(r.returncode == 1 and not r.stdout and want in r.stderr and r.stderr.count("\n") == 1,
+          "compare_search.py %r did not refuse with %r in one line: %d %s%s" % (args, want, r.returncode, r.stdout, r.stderr))
+
+
+def write_lines(path, rows):
+    with open(path, "w", encoding="utf-8") as f:
+        f.writelines((row if isinstance(row, str) else json.dumps(row)) + "\n" for row in rows)
+    return path
+
+
+for args in (("--help",), (), ("record",), ("diff",), ("compare", "--help")):
+    r = compare_tool(*args)
+    check(r.returncode == 0 and not r.stderr and r.stdout.startswith("usage: " + COMPARE)
+          and "Examples:" in r.stdout and "Exit status: 0" in r.stdout, "compare_search.py %r help: %s%s" % (args, r.stdout, r.stderr))
+refused_compare("--bn is not an option of", "record", "--bn", "x")
+refused_compare("--bin, --out, --cases", "record", "--bn=x")
+refused_compare("invalid choice: 'nope'", "nope")
+refused_compare("--cases", "diff", "a.json", "b.json")
+
+cs = tempfile.mkdtemp(prefix="bloodmem-compare-")
+cstore = os.path.join(cs, "store")
+os.mkdir(cstore)
+CN = 128
+seed = ["kestrel relay listens on port 4100", "kestrel relay moved and now listens on port 4200"]
+seed += ["walnut shelf number %d holds paint" % k for k in range(110)]
+seed += ["garden plot %d was watered" % k for k in range(CN - len(seed))]
+write_lines(os.path.join(cs, "seed.txt"), ["2024-01-%02d %s" % (1 + k // 5, text) for k, text in enumerate(seed)])
+check(run("import", os.path.join(cs, "seed.txt"), store=cstore).returncode == 0, "compare store import failed")
+check(run("config", "FOR_LINES=14", "FOR_HITS=4", store=cstore).returncode == 0, "compare store config failed")
+for lo, hi in complete(CN):
+    with open(os.path.join(cstore, "TREE", str(hi - lo)), "ab") as f:
+        f.write(pad_rec("summary of %d-%d" % (lo, hi - 1), TREE_REC))
+
+CASES = [
+    {"id": "paged", "query": "walnut shelf", "gold": [2, 111]},
+    {"id": "sliced", "query": "walnut shelf", "gold": [2], "prefix": 20},
+    {"id": "dated", "query": "walnut shelf", "gold": [111], "since": "2024-01-22"},
+    {"id": "absent", "query": 'zeppelin". Hybrid search, best first', "gold": [], "kind": "recall"},
+    {"id": "stale", "query": "kestrel relay port", "gold": [1], "stale": [0]},
+    {"id": "wake", "kind": "wake", "query": "kestrel relay", "gold": [1], "stale": [0]},
+    {"id": "wake-sliced", "kind": "wake", "query": "kestrel relay", "gold": [1], "prefix": 33},
+    {"id": "wake-covered", "kind": "wake", "query": "kestrel relay", "gold": [1], "prefix": 2},
+]
+cases_path = write_lines(os.path.join(cs, "cases.jsonl"), CASES + [""])
+run_path = os.path.join(cs, "run.json")
+record_args = ["record", "--bin", MEMO_BIN, "--store", cstore, "--out", run_path, "--mode", "keyword", "--limit", "20"]
+before_fp = fingerprint(cstore)
+r = compare_tool(*record_args, "--cases", cases_path)
+check(r.returncode == 0 and not r.stderr and "Recorded every case" in r.stdout and "<" not in r.stdout,
+      "record failed: " + r.stdout + r.stderr)
+check(fingerprint(cstore) == before_fp, "record changed the store")
+with open(run_path, encoding="utf-8") as f:
+    raw = f.read()
+check(not any(word in raw for word in ("walnut", "kestrel", "garden", "summary of")), "a run file holds memory text:\n" + raw)
+recorded = json.loads(raw)
+h = hashlib.sha256()
+for p in (os.path.join(cstore, "LOG.txt"), os.path.join(cstore, "config")):
+    h.update(open(p, "rb").read() if os.path.isfile(p) else b"")
+    h.update(b"\x00")
+store_sha = h.hexdigest()
+check(recorded["meta"] == {"bin": MEMO_BIN, "mode": "keyword", "limit": 20, "store_len": CN, "store_sha256": store_sha,
+                           "cases_count": len(CASES)}, "record meta: %r" % (recorded["meta"],))
+check([(x["id"], x["kind"]) for x in recorded["results"]] == [(c["id"], c.get("kind", "recall")) for c in CASES],
+      "record lost or reordered cases: " + raw)
+got = {x["id"]: x for x in recorded["results"]}
+check(all(x["engine"] == ("keyword" if i != "wake-covered" else None) and not x["full_dense"] for i, x in got.items()),
+      "record engine: " + raw)
+direct = row_ids(run("recall", "--search", "--limit", "20", "walnut shelf", store=cstore).stdout)
+check(got["paged"]["page_ids"] == direct and len(direct) == 20, "page_ids are not the first page: %r" % got["paged"])
+check(got["paged"]["all_ids"][:20] == direct and sorted(got["paged"]["all_ids"]) == list(range(2, 112)),
+      "all_ids did not exhaust pages past 100 rows: len=%d" % len(got["paged"]["all_ids"]))
+check(sorted(got["sliced"]["all_ids"]) == list(range(2, 20)), "prefix was not applied: %r" % got["sliced"])
+check(sorted(got["dated"]["all_ids"]) == list(range(105, 112)), "since was not applied: %r" % got["dated"])
+check(got["absent"]["page_ids"] == got["absent"]["all_ids"] == [], "absent query found rows: %r" % got["absent"])
+check(sorted(got["stale"]["page_ids"]) == [0, 1], "stale case rows: %r" % got["stale"])
+check(got["wake"]["outside_ids"] == [0, 1] and CN - 1 in got["wake"]["cover_ids"] and 0 not in got["wake"]["cover_ids"],
+      "wake cover and outside hits are mixed up: %r" % got["wake"])
+check(got["wake-sliced"]["outside_ids"] == [0, 1] and max(got["wake-sliced"]["cover_ids"]) == 32,
+      "wake prefix was not applied: %r" % got["wake-sliced"])
+check(got["wake-covered"]["cover_ids"] == [0, 1] and got["wake-covered"]["outside_ids"] == [],
+      "a store that fits the cover: %r" % got["wake-covered"])
+
+small_store = os.path.join(cs, "small-part")
+shutil.copytree(cstore, small_store)
+check(run("config", "PART_LINES=5", store=small_store).returncode == 0, "small PART_LINES config failed")
+small_cases = write_lines(os.path.join(cs, "small.jsonl"), [
+    {"id": "paged", "query": "walnut shelf", "gold": [2, 111]},
+    {"id": "wake", "kind": "wake", "query": "kestrel relay", "gold": [1], "stale": [0]},
+])
+small_run = os.path.join(cs, "small-run.json")
+r = compare_tool("record", "--bin", MEMO_BIN, "--store", small_store, "--out", small_run, "--mode", "keyword", "--cases", small_cases)
+check(r.returncode == 0, "small PART_LINES record failed: " + r.stdout + r.stderr)
+small_data = json.loads(open(small_run, encoding="utf-8").read())
+small_got = {x["id"]: x for x in small_data["results"]}
+check(small_data["meta"]["store_sha256"] != store_sha, "changing PART_LINES did not change store_sha256")
+direct_small = row_ids(run("recall", "--search", "walnut shelf", store=small_store).stdout)
+check(small_got["paged"]["page_ids"] == direct_small and len(direct_small) == 5,
+      "PART_LINES was overwritten on recall: got=%d direct=%d" % (len(small_got["paged"]["page_ids"]), len(direct_small)))
+check(small_got["wake"]["outside_ids"] == [0, 1] and CN - 1 in small_got["wake"]["cover_ids"],
+      "multi-part wake did not reassemble cover and outside hits: %r" % small_got["wake"])
+alias_dir = os.path.join(cs, "alias-runs")
+os.mkdir(alias_dir)
+alias_bin = os.path.join(alias_dir, "before.json")
+shutil.copyfile(MEMO_BIN, alias_bin)
+os.chmod(alias_bin, 0o755)
+refused_compare("aliases a protected input", "compare", "--before", MEMO_BIN, "--after", alias_bin,
+                "--store", cstore, "--cases", small_cases, "--mode", "keyword", "--out-dir", alias_dir)
+
+runs_dir = os.path.join(cs, "runs")
+r = compare_tool("compare", "--before", MEMO_BIN, "--after", MEMO_BIN, "--store", cstore, "--cases", cases_path,
+                 "--mode", "keyword", "--out-dir", runs_dir)
+check(r.returncode == 0 and "0 of 8 cases changed." in r.stdout and "Gains (0)" in r.stdout
+      and sorted(os.listdir(runs_dir)) == ["after.json", "before.json"], "compare of one binary: " + r.stdout + r.stderr)
+
+for want, bad in (
+        ("duplicate id 'a'", ['{"id": "a", "query": "q", "gold": []}'] * 2), ("For the format, run:", ["{"]),
+        ("must be a JSON object", ["[]"]), ("id, query and gold are required", [{"id": "a", "query": "q"}]),
+        ("unknown field", [{"id": "a", "query": "q", "gold": [], "stael": []}]), ("holds no cases", [""]),
+        ("kind 'zoom'", [{"id": "a", "query": "q", "gold": [], "kind": "zoom"}]),
+        ("lists of memory IDs", [{"id": "a", "query": "q", "gold": [True]}]),
+        ("prefix 129", [{"id": "a", "query": "q", "gold": [], "prefix": 129}]),
+        ("prefix 'x'", [{"id": "a", "query": "q", "gold": [1], "prefix": "x"}]),
+        ("must be below 128", [{"id": "a", "query": "q", "gold": [128]}]),
+        ("must be below 10", [{"id": "a", "query": "q", "gold": [1], "stale": [10], "prefix": 10}]),
+        ("real date", [{"id": "a", "query": "q", "gold": [], "since": "2023-02-29"}])):
+    refused_compare(want, *record_args, "--cases", write_lines(os.path.join(cs, "bad.jsonl"), bad))
+refused_compare("No such file", *record_args, "--cases", os.path.join(cs, "missing.jsonl"))
+refused_compare("is not a bmem binary", *record_args, "--cases", cases_path, "--bin", os.path.join(cs, "no-bmem"))
+refused_compare("No memories in", *record_args, "--cases", cases_path, "--store", cs)
+refused_compare("points inside --store", "record", "--bin", MEMO_BIN, "--store", cstore,
+                "--out", os.path.join(cstore, "LOG.txt"), "--mode", "keyword", "--cases", cases_path)
+refused_compare("aliases a protected input", "record", "--bin", MEMO_BIN, "--store", cstore,
+                "--out", cases_path, "--mode", "keyword", "--cases", cases_path)
+refused_compare("needs a model directory", *record_args, "--cases", cases_path, "--mode", "hybrid")
+refused_compare("Only 0 of 128 memories got a vector", *record_args, "--cases", write_lines(
+    os.path.join(cs, "one.jsonl"), CASES[:1]), "--mode", "hybrid", "--models", cs)
+if os.name != "nt":
+    fake = write_lines(os.path.join(cs, "fake-bmem"), [
+        "#!/bin/sh", "echo '1 of 1 candidate, no score floor. Partial hybrid search, best first. Searched 1 memory in x, all dates.'"])
+    os.chmod(fake, 0o755)
+    refused_compare("used partial hybrid search for case paged", *record_args, "--cases", cases_path, "--bin", fake)
+if MODELS_ENV:
+    r = compare_tool(*record_args, "--cases", cases_path, "--mode", "hybrid", "--models", MODELS_ENV)
+    check(r.returncode == 0, "hybrid record failed: " + r.stdout + r.stderr)
+    with open(run_path, encoding="utf-8") as f:
+        hybrid = json.load(f)["results"]
+    check(all(x["engine"] == "hybrid" and x["full_dense"] for x in hybrid if x["id"] != "wake-covered"),
+          "hybrid record without full coverage: %r" % hybrid)
+
+
+def wake_result(cover_ids, outside_ids):
+    return {"kind": "wake", "cover_ids": cover_ids, "outside_ids": outside_ids}
+
+
+def case_sha(kind="recall", query="q", prefix=200, since=None):
+    payload = {"kind": kind, "query": query, "prefix": prefix, "since": since}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+SYNTH_STORE_SHA = "a" * 64
+
+
+def synthetic_run(name, mode="keyword", store_sha=SYNTH_STORE_SHA, sha_overrides=None, **entries):
+    sha_overrides = sha_overrides or {}
+    results = []
+    for i, v in entries.items():
+        if isinstance(v, dict):
+            row = {"id": i, "engine": mode, "full_dense": mode == "hybrid",
+                   "input_sha256": sha_overrides.get(i, case_sha("wake")), **v}
+        else:
+            row = {"id": i, "kind": "recall", "engine": mode, "full_dense": mode == "hybrid",
+                   "input_sha256": sha_overrides.get(i, case_sha("recall")),
+                   "weak": False, "notices": [], "page_ids": v[:20], "all_ids": v}
+        results.append(row)
+    path = os.path.join(cs, name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"meta": {"bin": "x", "mode": mode, "limit": 20, "store_len": 200,
+                            "store_sha256": store_sha, "cases_count": len(results)},
+                   "results": results}, f)
+    return path
+
+
+rest = list(range(100, 130))
+diff_cases = write_lines(os.path.join(cs, "diff.jsonl"), [
+    {"id": "win", "query": "q", "gold": [91]}, {"id": "loss", "query": "q", "gold": [47]},
+    {"id": "none", "query": "q", "gold": []}, {"id": "flip", "query": "q", "gold": [8], "stale": [7]},
+    {"id": "wakewin", "query": "q", "kind": "wake", "gold": [42]}, {"id": "wakeloss", "query": "q", "kind": "wake", "gold": [43]},
+    {"id": "wakecover", "query": "q", "kind": "wake", "gold": [44], "stale": [1]},
+    {"id": "order", "query": "q", "gold": [5]}, {"id": "rows", "query": "q", "gold": [5]}, {"id": "same", "query": "q", "gold": [5]}])
+BEFORE = dict(win=rest, loss=[100, 47] + rest[1:], none=[1, 2, 3], flip=[8, 7], wakewin=wake_result([9], [1]),
+              wakeloss=wake_result([9], [1, 43]), wakecover=wake_result([9], [44]), order=[5, 1, 2], rows=[5, 1], same=[5])
+AFTER = dict(win=[100, 91] + rest[1:], loss=rest[:13] + [47] + rest[13:], none=[], flip=[7, 8], wakewin=wake_result([9], [1, 42]),
+             wakeloss=wake_result([9], [1]), wakecover=wake_result([9, 44], [1]), order=[5, 2, 1],
+             rows=[5, 2, 3, 4, 6, 7, 8, 9], same=[5])
+b_run, a_run = synthetic_run("b.json", **BEFORE), synthetic_run("a.json", **AFTER)
+r = compare_tool("diff", b_run, a_run, "--cases", diff_cases)
+gains, losses, order, other = (part.split("\n\n")[0] for part in re.split(r"\n(?:Gains|Losses|Order-only|Other)", r.stdout)[1:])
+check(r.returncode == 0 and "9 of 10 cases changed." in r.stdout
+      and "10 cases: 6 recall positive, 1 recall absent, 3 wake" in r.stdout, "diff summary: " + r.stdout + r.stderr)
+check(re.search(r"Recall@10 +0\.833 -> 0\.833 \(\+0\.000\)", r.stdout), "offsetting changes moved Recall@10: " + r.stdout)
+check("(3)" in gains and "win: gained #91 at rank 2 (was not found)" in gains and "none: absent rows 3 -> 0" in gains
+      and "wakewin: wake gained #42" in gains, "diff gains:" + gains)
+check("(3)" in losses and "loss: lost #47 from top 10 (rank 2 -> 14)" in losses and "wakeloss: wake lost #43" in losses
+      and "flip: first gold rank 1 -> 2; new stale inversion #7 before #8" in losses, "diff losses:" + losses)
+check("(1)" in order and "order: rank 2: #1 -> #2" in order, "diff order-only changes:" + order)
+check("(2)" in other and "rows: added 7 rows: #2, #3, #4, #6, #7, ...; removed 1 rows: #1" in other
+      and "wakecover: cover_ids changed" in other and "Pass --json to print every ID." in r.stdout,
+      "diff other changes:" + other)
+
+r = compare_tool("diff", a_run, b_run, "--cases", diff_cases, "--json")
+report = json.loads(r.stdout)
+named = {key: {c["id"]: c["changes"] for c in report[key]} for key in ("gains", "losses", "order_only", "other")}
+check(set(named["gains"]) == {"loss", "flip", "wakeloss"} and set(named["losses"]) == {"win", "none", "wakewin"}
+      and named["losses"]["none"] == ["absent rows 0 -> 3"] and "stale inversion fixed: #7 before #8" in named["gains"]["flip"]
+      and "#8, #9" in " ".join(named["other"]["rows"]), "diff --json in reverse: " + r.stdout)
+m = report["metrics"]
+check(m["stale_before_current"] == {"before": 1, "after": 0, "delta": -1, "cases": [6, 6]} and m["absent_rows"]["delta"] == 3
+      and m["wake_outside_recall"]["cases"] == [2, 3] and m["hit_at_10"]["delta"] == 0
+      and m["stale_outside"] == {"before": 0, "after": 0, "delta": 0, "cases": [3, 3]},
+      "diff --json metrics: %r" % m)
+scores = {c["id"]: c["after"] for c in report["cases"]}
+check(scores["loss"]["first_rank"] == 2 and scores["loss"]["mrr"] == 0.5 and scores["win"]["first_paged_rank"] is None
+      and not scores["wakewin"]["outside_hit"], "diff --json case scores: %r" % scores)
+
+one = write_lines(os.path.join(cs, "one.jsonl"), [{"id": "deep", "query": "q", "gold": [129], "stale": [100]}])
+r = compare_tool("diff", synthetic_run("d1.json", deep=rest), synthetic_run("d2.json", deep=[129] + rest[:-1]), "--cases", one, "--json")
+deep = json.loads(r.stdout)["cases"][0]["before"]
+check(deep["first_rank"] is None and deep["first_paged_rank"] == 30 and deep["paged_recall"] == 1 and deep["recall_at_20"] == 0
+      and deep["stale_before_current"], "a gold ID on a later page: %r" % deep)
+
+short = {k: v for k, v in AFTER.items() if k != "win"}
+refused_compare("is missing case 'win'", "diff", b_run, synthetic_run("short.json", **short), "--cases", diff_cases)
+refused_compare("is missing case 'win'", "diff", synthetic_run("short.json", **short), a_run, "--cases", diff_cases)
+refused_compare("has extra case 'more'", "diff", b_run, synthetic_run("extra.json", **AFTER, more=[1]), "--cases", diff_cases)
+refused_compare("has another kind for case 'win'", "diff", b_run, synthetic_run("kind.json", **{**AFTER, "win": wake_result([], [])}), "--cases", diff_cases)
+refused_compare("searched a different query, prefix, or since date for case 'win'", "diff", b_run,
+                synthetic_run("diffq.json", sha_overrides={"win": case_sha("recall", query="other")}, **AFTER), "--cases", diff_cases)
+refused_compare("store_sha256 differs", "diff", b_run, synthetic_run("otherstore.json", store_sha="b" * 64, **AFTER), "--cases", diff_cases)
+refused_compare("mode differs: keyword", "diff", b_run, synthetic_run("hybrid.json", mode="hybrid", **AFTER), "--cases", diff_cases)
+with open(a_run, encoding="utf-8") as f:
+    doubled = json.load(f)
+doubled["results"].append(doubled["results"][0])
+refused_compare("holds duplicate case 'win'", "diff", b_run, write_lines(os.path.join(cs, "dup.json"), [doubled]), "--cases", diff_cases)
+with open(a_run, encoding="utf-8") as f:
+    bad_cov = json.load(f)
+bad_cov["results"][0]["full_dense"] = True
+refused_compare("malformed or incomplete result", "diff", b_run, write_lines(os.path.join(cs, "badcov.json"), [bad_cov]), "--cases", diff_cases)
+with open(a_run, encoding="utf-8") as f:
+    bad_null = json.load(f)
+bad_null["results"][0].update({"engine": None, "full_dense": False, "page_ids": [4], "all_ids": []})
+refused_compare("malformed or incomplete result", "diff", b_run, write_lines(os.path.join(cs, "badnull.json"), [bad_null]), "--cases", diff_cases)
+for want, bad in (("To write a new run file", "{"), ("must be a JSON object", "[]"), ("is not a run file", "{}"),
+                  ("malformed or incomplete result", {"meta": {"mode": "keyword", "store_len": 200, "store_sha256": SYNTH_STORE_SHA},
+                                                      "results": [{"id": "win", "kind": "recall"}]})):
+    refused_compare(want, "diff", b_run, write_lines(os.path.join(cs, "bad.json"), [bad]), "--cases", diff_cases)
+refused_compare("No such file", "diff", b_run, os.path.join(cs, "missing.json"), "--cases", diff_cases)
+shutil.rmtree(cs)
 
 
 with concurrent.futures.ThreadPoolExecutor(8) as pool:
