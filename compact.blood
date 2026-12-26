@@ -165,30 +165,75 @@ priv struct Job {
     line: Option<str>,
 }
 
+priv struct BlockSources {
+    halves: Vec<str>,
+    sources: Vec<str>,
+    raw_context: Vec<str>,
+}
+
+priv enum SourceRead {
+    Ready(BlockSources),
+    Missing,
+    Bad(str),
+}
+
 priv enum ContextSlice {
     Ready(Vec<str>),
     Missing,
-    Blank(str),
+    Bad(str),
 }
 
 priv enum JobBuild {
     Ready(Job),
     Missing,
-    Blank(str),
+    Bad(str),
 }
 
 priv enum JoinCheck {
     Joined(str, Vec<str>),
     NeedsModel,
     Missing,
-    Blank(str),
+    Bad(str),
 }
 
 @derive(Copy)
 priv enum PrepState {
     Full,
     Missing,
-    Blank,
+    Bad,
+}
+
+priv fn bad_summary_message(me: str, lo: u64, hi: u64, corrupt: bool) -> str {
+    let kind = if corrupt { "corrupt" } else { "blank" }
+    "The summary of #$lo-${hi - 1} is $kind. ${repair_order(me, lo, hi)}"
+}
+
+priv fn read_sources(d: str, me: str, blk: Block, want_raw_context: bool) -> SourceRead needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let halves: Vec<str> = []
+    let sources: Vec<str> = []
+    let raw_context: Vec<str> = []
+    if blk.hi - blk.lo <= RAW_MAX {
+        for rec in log_slice(d, blk.lo, blk.hi)? {
+            sources.push(redact(rec.text))
+            if want_raw_context {
+                raw_context.push(rec.shown())
+            }
+        }
+    } else {
+        let mid = (blk.lo + blk.hi) / 2
+        for h in [Block { lo: blk.lo, hi: mid }, Block { lo: mid, hi: blk.hi }] {
+            match tree_read(d, h.lo, h.hi)? {
+                .Present(text) => {
+                    sources.push(redact(text))
+                    halves.push(text)
+                }
+                .Missing => return .Missing,
+                .Blank => return .Bad(bad_summary_message(me, h.lo, h.hi, false)),
+                .Corrupt => return .Bad(bad_summary_message(me, h.lo, h.hi, true)),
+            }
+        }
+    }
+    .Ready(BlockSources { halves: halves, sources: sources, raw_context: raw_context })
 }
 
 priv fn context_lines(d: str, me: str, blk: Block) -> ContextSlice needs { std.sys.Env, std.sys.Fs } fails { AppError } {
@@ -203,10 +248,11 @@ priv fn context_lines(d: str, me: str, blk: Block) -> ContextSlice needs { std.s
     let step = size / CONTEXT_LINES_MAX
     let cur = blk.lo
     while cur < blk.hi {
-        match tree_get(d, me, cur, cur + step)? {
+        match tree_read(d, cur, cur + step)? {
             .Present(text) => lines.push("#$cur-${cur + step - 1}: ${redact(text)}"),
             .Missing => return .Missing,
-            .Blank => return .Blank("The summary of #$cur-${cur + step - 1} is blank. ${repair_order(me, cur, cur + step)}"),
+            .Blank => return .Bad(bad_summary_message(me, cur, cur + step, false)),
+            .Corrupt => return .Bad(bad_summary_message(me, cur, cur + step, true)),
         }
         cur += step
     }
@@ -214,69 +260,39 @@ priv fn context_lines(d: str, me: str, blk: Block) -> ContextSlice needs { std.s
 }
 
 priv fn try_local_join(d: str, me: str, cfg: Config, blk: Block) -> JoinCheck needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let halves: Vec<str> = []
-    let sources: Vec<str> = []
-    if blk.hi - blk.lo <= RAW_MAX {
-        for rec in log_slice(d, blk.lo, blk.hi)? {
-            sources.push(redact(rec.text))
-        }
-    } else {
-        let mid = (blk.lo + blk.hi) / 2
-        for h in [Block { lo: blk.lo, hi: mid }, Block { lo: mid, hi: blk.hi }] {
-            match tree_get(d, me, h.lo, h.hi)? {
-                .Present(text) => {
-                    sources.push(redact(text))
-                    halves.push(text)
-                }
-                .Missing => return .Missing,
-                .Blank => return .Blank("The summary of #${h.lo}-${h.hi - 1} is blank. ${repair_order(me, h.lo, h.hi)}"),
-            }
-        }
+    let src = match read_sources(d, me, blk, false)? {
+        .Ready(s) => s,
+        .Missing => return .Missing,
+        .Bad(msg) => return .Bad(msg),
     }
-    let joined = std.text.join(sources, " | ")
+    let joined = std.text.join(src.sources, " | ")
     if (try check_memory_text(joined, cfg)) is .Ok(line) {
-        .Joined(line, halves)
+        .Joined(line, src.halves)
     } else {
         .NeedsModel
     }
 }
 
 priv fn job_from_block(d: str, me: str, cfg: Config, blk: Block) -> JobBuild needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    let halves: Vec<str> = []
-    let sources: Vec<str> = []
-    let raw_context: Vec<str> = []
-    if blk.hi - blk.lo <= RAW_MAX {
-        for rec in log_slice(d, blk.lo, blk.hi)? {
-            sources.push(redact(rec.text))
-            raw_context.push(rec.shown())
-        }
-    } else {
-        let mid = (blk.lo + blk.hi) / 2
-        for h in [Block { lo: blk.lo, hi: mid }, Block { lo: mid, hi: blk.hi }] {
-            match tree_get(d, me, h.lo, h.hi)? {
-                .Present(text) => {
-                    sources.push(redact(text))
-                    halves.push(text)
-                }
-                .Missing => return .Missing,
-                .Blank => return .Blank("The summary of #${h.lo}-${h.hi - 1} is blank. ${repair_order(me, h.lo, h.hi)}"),
-            }
-        }
+    let src = match read_sources(d, me, blk, true)? {
+        .Ready(s) => s,
+        .Missing => return .Missing,
+        .Bad(msg) => return .Bad(msg),
     }
-    let joined = std.text.join(sources, " | ")
+    let joined = std.text.join(src.sources, " | ")
     let line = (try check_memory_text(joined, cfg)).ok()
     let context: Vec<str> = if line is .Some(_) {
         []
-    } else if halves.is_empty() {
-        move raw_context
+    } else if src.halves.is_empty() {
+        move src.raw_context
     } else {
         match context_lines(d, me, blk)? {
             .Ready(ctx) => ctx,
             .Missing => return .Missing,
-            .Blank(msg) => return .Blank(msg),
+            .Bad(msg) => return .Bad(msg),
         }
     }
-    .Ready(Job { blk: blk, halves: halves, sources: sources, context: context, too_long: [], line: line })
+    .Ready(Job { blk: blk, halves: src.halves, sources: src.sources, context: context, too_long: [], line: line })
 }
 
 priv const SYSTEM: str = """
@@ -768,12 +784,61 @@ priv fn plan_compact_wave(total: u64, have: [u64], width: u64, blocked: Set<u64>
     batch
 }
 
+priv fn block_level(
+    blk: Block,
+    msg: str,
+    mut blocked: Set<u64>,
+    mut blocked_blks: Map<u64, Block>,
+    mut bad_err: Option<str>,
+) {
+    if bad_err is .None {
+        bad_err = .Some(msg.clone())
+    }
+    let idx = level_index(blk)
+    let _ = blocked.insert(idx)
+    blocked_blks.insert(idx, blk)
+}
+
+priv fn recheck_blocked(
+    d: str,
+    me: str,
+    cfg: Config,
+    mut blocked: Set<u64>,
+    mut blocked_blks: Map<u64, Block>,
+    mut bad_err: Option<str>,
+) -> bool needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let keys: Vec<u64> = []
+    for k in blocked_blks.keys_view() {
+        keys.push(k)
+    }
+    let unblocked = false
+    let still_err: Option<str> = .None
+    for idx in keys {
+        let .Some(blk) = blocked_blks.lookup(idx) else { continue }
+        match job_from_block(d, me, cfg, blk)? {
+            .Bad(msg) => {
+                if still_err is .None {
+                    still_err = .Some(msg)
+                }
+            }
+            .Ready(_) | .Missing => {
+                let _ = blocked.remove(idx)
+                let _ = blocked_blks.remove(idx)
+                unblocked = true
+            }
+        }
+    }
+    bad_err = still_err
+    unblocked
+}
+
 priv fn drain_local_joins(
     d: str,
     me: str,
     cfg: Config,
     mut blocked: Set<u64>,
-    mut blank_err: Option<str>,
+    mut blocked_blks: Map<u64, Block>,
+    mut bad_err: Option<str>,
 ) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let stored: u64 = 0
     while true {
@@ -807,12 +872,7 @@ priv fn drain_local_joins(
                     }
                 }
                 .NeedsModel | .Missing => {}
-                .Blank(msg) => {
-                    if blank_err is .None {
-                        blank_err = .Some(msg)
-                    }
-                    let _ = blocked.insert(level_index(blk))
-                }
+                .Bad(msg) => block_level(blk, msg, mut blocked, mut blocked_blks, mut bad_err),
             }
         } else {
             false
@@ -836,10 +896,12 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
     let outages: u64 = 0
     let written: u64 = 0
     let rejected: u64 = 0
+    let rechecks: u64 = 0
     let blocked: Set<u64> = Set.new()
-    let blank_err: Option<str> = .None
+    let blocked_blks: Map<u64, Block> = Map.new()
+    let bad_err: Option<str> = .None
     while true {
-        let local = drain_local_joins(d, me, cfg, mut blocked, mut blank_err)?
+        let local = drain_local_joins(d, me, cfg, mut blocked, mut blocked_blks, mut bad_err)?
         if local > 0 {
             written += local
             rejected = 0
@@ -854,8 +916,13 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
         let have = level_counts(d, total)?
         let blocks = plan_compact_wave(total, have.view_of(), width, blocked)
         if blocks.is_empty() {
-            if blank_err is .Some(msg) {
-                return .Some(.NeedsPerson(msg))
+            if bad_err.is_some() {
+                let fallback = bad_err.clone() ?? ""
+                if rechecks < TRIES && recheck_blocked(d, me, cfg, mut blocked, mut blocked_blks, mut bad_err)? {
+                    rechecks += 1
+                    continue
+                }
+                return .Some(.NeedsPerson(bad_err ?? fallback))
             }
             return .None
         }
@@ -864,19 +931,16 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
             match job_from_block(d, me, cfg, blk)? {
                 .Ready(job) => jobs.push(job),
                 .Missing => break PrepState.Missing,
-                .Blank(msg) => {
-                    if blank_err is .None {
-                        blank_err = .Some(msg)
-                    }
-                    let _ = blocked.insert(level_index(blk))
-                    break PrepState.Blank
+                .Bad(msg) => {
+                    block_level(blk, msg, mut blocked, mut blocked_blks, mut bad_err)
+                    break PrepState.Bad
                 }
             }
         } else {
             PrepState.Full
         }
         if jobs.is_empty() {
-            if prep is .Blank {
+            if prep is .Bad {
                 continue
             }
             rejected += 1

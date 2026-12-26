@@ -1112,8 +1112,14 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
             blank2[bi] = 32u8
         }
         std.sys.Fs.write(p2, blank2)?
-        let .Blank(message) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        let .Bad(message) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(message.contains("blank") && message.contains("forget"))
+
+        let corrupt2 = raw2.clone()
+        corrupt2[0] = 0xffu8
+        std.sys.Fs.write(p2, corrupt2)?
+        let .Bad(cmsg) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        assert(cmsg.contains("corrupt") && cmsg.contains("forget"))
 
         std.sys.Fs.write(p2, raw2[0..raw2.len() - TREE_REC].to_vec())?
         assert(job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? is .Missing)

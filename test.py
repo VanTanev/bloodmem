@@ -2794,6 +2794,26 @@ def compact_cache_schedule():
     check(r.returncode == 0 and not lab.due() and not lab.wrong(), "restart after wave-3 kill failed")
     lab.close()
 
+    for fill_byte, label in ((b" ", "blank"), (b"\xff", "corrupt")):
+        lab = CompactLab()
+        lab.seed(32)
+        check(lab.run("compact").returncode == 0 and not lab.due(), "32-note seed compact failed")
+        lab.run("forget", "0-31")
+        p16 = os.path.join(lab.store, "TREE", "16")
+        raw16 = bytearray(open(p16, "rb").read())
+        raw16[:TREE_REC - 1] = fill_byte * (TREE_REC - 1)
+        open(p16, "wb").write(raw16)
+        for _ in range(16):
+            lab.note()
+        lab.server.seen.clear()
+        r = lab.run("compact")
+        tree16_recs = os.path.getsize(p16) // TREE_REC
+        check(r.returncode == 1 and ("0-15 is " + label) in r.stderr and "forget 0-15" in r.stderr
+              and tree16_recs == 3 and lab.due() == 1 and len(lab.server.seen) == 15,
+              "%s 0-15 blocked unrelated newer notes: rc=%d tree16=%d due=%d reqs=%d err=%s"
+              % (label, r.returncode, tree16_recs, lab.due(), len(lab.server.seen), r.stderr))
+        lab.close()
+
     lab = CompactLab()
     lab.seed(32)
     check(lab.run("compact").returncode == 0 and not lab.due(), "32-note seed compact failed")
@@ -2804,13 +2824,32 @@ def compact_cache_schedule():
     open(p16, "wb").write(raw16)
     for _ in range(16):
         lab.note()
-    lab.server.seen.clear()
-    r = lab.run("compact")
-    tree16_recs = os.path.getsize(p16) // TREE_REC
-    check(r.returncode == 1 and "0-15 is blank" in r.stderr and "forget 0-15" in r.stderr
-          and tree16_recs == 3 and lab.due() == 1 and len(lab.server.seen) == 15,
-          "blank 0-15 blocked unrelated newer notes: rc=%d tree16=%d due=%d reqs=%d err=%s"
-          % (r.returncode, tree16_recs, lab.due(), len(lab.server.seen), r.stderr))
+    gated = threading.Event()
+    release = threading.Event()
+    repaired = [False]
+
+    def on_repair_mid(auth, user, body, key):
+        with lab.server.guard:
+            lab.server.seen.append((auth, user, body))
+            should_gate = key == (32, 33) and not repaired[0]
+            if should_gate:
+                repaired[0] = True
+        if should_gate:
+            gated.set()
+            release.wait(10)
+        return "ok"
+
+    lab.server.on_request = on_repair_mid
+    active = lab.start_drain()
+    try:
+        assert gated.wait(10), "drain never reached (32, 33)"
+        lab.run("forget", "0-15")
+    finally:
+        release.set()
+        active.wait(timeout=20)
+    check(active.returncode == 0 and not lab.due() and not lab.wrong()
+          and not (lab.state / "failed").exists(),
+          "mid-run repair of blank 0-15 left stale failure: rc=%d due=%d" % (active.returncode, lab.due()))
     lab.close()
 
 

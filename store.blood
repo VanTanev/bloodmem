@@ -924,7 +924,15 @@ pub enum TreeEntry {
     Blank,
 }
 
-pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> TreeEntry needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+@derive(std.Eq, std.Show)
+pub enum TreeSlot {
+    Present(str),
+    Missing,
+    Blank,
+    Corrupt,
+}
+
+pub fn tree_read(d: str, lo: u64, hi: u64) -> TreeSlot needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     if hi <= lo {
         return .Missing
     }
@@ -953,15 +961,24 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> TreeEntry needs { std.sys.
         return .Missing
     }
     let text = buf.to_str() catch {
-        std.Malformed { .. } => fail AppError {
-            message: "The summary of #$lo-${hi - 1} is corrupt. ${repair_order(me, lo, hi)}",
-        }
+        std.Malformed { .. } => return .Corrupt,
     }
     let trimmed = rstrip_unicode(text)
     if trimmed.is_empty() {
         .Blank
     } else {
         .Present(trimmed)
+    }
+}
+
+pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> TreeEntry needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    match tree_read(d, lo, hi)? {
+        .Present(text) => .Present(text),
+        .Missing => .Missing,
+        .Blank => .Blank,
+        .Corrupt => fail AppError {
+            message: "The summary of #$lo-${hi - 1} is corrupt. ${repair_order(me, lo, hi)}",
+        },
     }
 }
 
