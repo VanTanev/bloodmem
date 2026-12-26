@@ -2691,22 +2691,29 @@ def compact_cache_schedule():
     r = lab.run("compact")
     check(r.returncode == 0 and not lab.due() and not lab.wrong() and "Trying again in 2 s." in r.stdout,
           "middle-slot outage recovery failed: %s %s" % (r.stdout, r.stderr))
-    lab.run("forget", "4-5")
-    lab.server.on_request = None
-    lab.server.seen.clear()
+    lab.close()
+    lab = CompactLab()
+    lab.seed(8)
+    wave3_seen = set()
+    wave3_gate = threading.Event()
 
     def on_hard_mid(auth, user, body, key):
         with lab.server.guard:
             lab.server.seen.append((auth, user, body))
-            if key == (4, 5):
-                return "401"
+            if key in ((4, 5), (6, 7)):
+                wave3_seen.add(key)
+                if wave3_seen == {(4, 5), (6, 7)}:
+                    wave3_gate.set()
+        if key in ((4, 5), (6, 7)):
+            wave3_gate.wait(10)
+            return "401" if key == (4, 5) else "ok"
         return "ok"
 
     lab.server.on_request = on_hard_mid
     r = lab.run("compact")
     tree2_recs = os.path.getsize(os.path.join(lab.store, "TREE", "2")) // TREE_REC
-    check(r.returncode == 1 and tree2_recs == 2 and lab.due() == 4,
-          "middle-slot 401 wrote out-of-order sibling: rc=%d tree2=%d due=%d" % (r.returncode, tree2_recs, lab.due()))
+    check(r.returncode == 1 and wave3_seen == {(4, 5), (6, 7)} and tree2_recs == 2 and lab.due() == 4,
+          "middle-slot 401 wrote out-of-order sibling: rc=%d wave3=%r tree2=%d due=%d" % (r.returncode, wave3_seen, tree2_recs, lab.due()))
     lab.close()
 
     lab = CompactLab("401")
@@ -2720,6 +2727,9 @@ def compact_cache_schedule():
 
     lab = CompactLab()
     lab.seed(4)
+    check(lab.run("compact").returncode == 0 and not lab.due(), "initial 4-note compact failed")
+    lab.run("forget", "0-3")
+    lab.server.seen.clear()
     gated = threading.Event()
     release = threading.Event()
     raced = [False]
@@ -2778,10 +2788,29 @@ def compact_cache_schedule():
             lo, hi = k * sz, (k + 1) * sz - 1
             z = lab.run("zoom", "%d-%d" % (lo, hi))
             check(z.returncode == 0 and "not compressed yet" not in z.stdout,
-                  "published parent %d-%d missing child after kill:\n%s" % (lo, hi, z.stdout))
+                  "published parent %d-%d missing child after kill during wave 3:\n%s" % (lo, hi, z.stdout))
     lab.server.on_request = None
     r = lab.run("compact")
-    check(r.returncode == 0 and not lab.due() and not lab.wrong(), "restart after mixed-wave kill failed")
+    check(r.returncode == 0 and not lab.due() and not lab.wrong(), "restart after wave-3 kill failed")
+    lab.close()
+
+    lab = CompactLab()
+    lab.seed(32)
+    check(lab.run("compact").returncode == 0 and not lab.due(), "32-note seed compact failed")
+    lab.run("forget", "0-31")
+    p16 = os.path.join(lab.store, "TREE", "16")
+    raw16 = bytearray(open(p16, "rb").read())
+    raw16[:TREE_REC - 1] = b" " * (TREE_REC - 1)
+    open(p16, "wb").write(raw16)
+    for _ in range(16):
+        lab.note()
+    lab.server.seen.clear()
+    r = lab.run("compact")
+    tree16_recs = os.path.getsize(p16) // TREE_REC
+    check(r.returncode == 1 and "0-15 is blank" in r.stderr and "forget 0-15" in r.stderr
+          and tree16_recs == 3 and lab.due() == 1 and len(lab.server.seen) == 15,
+          "blank 0-15 blocked unrelated newer notes: rc=%d tree16=%d due=%d reqs=%d err=%s"
+          % (r.returncode, tree16_recs, lab.due(), len(lab.server.seen), r.stderr))
     lab.close()
 
 

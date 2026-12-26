@@ -165,31 +165,83 @@ priv struct Job {
     line: Option<str>,
 }
 
-priv fn context_lines(d: str, me: str, blk: Block) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+priv enum ContextSlice {
+    Ready(Vec<str>),
+    Missing,
+    Blank(str),
+}
+
+priv enum JobBuild {
+    Ready(Job),
+    Missing,
+    Blank(str),
+}
+
+priv enum JoinCheck {
+    Joined(str, Vec<str>),
+    NeedsModel,
+    Missing,
+    Blank(str),
+}
+
+@derive(Copy)
+priv enum PrepState {
+    Full,
+    Missing,
+    Blank,
+}
+
+priv fn context_lines(d: str, me: str, blk: Block) -> ContextSlice needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lines: Vec<str> = []
     let size = blk.hi - blk.lo
     if size <= CONTEXT_LINES_MAX {
         for rec in log_slice(d, blk.lo, blk.hi)? {
             lines.push(rec.shown())
         }
-        return .Some(lines)
+        return .Ready(lines)
     }
     let step = size / CONTEXT_LINES_MAX
     let cur = blk.lo
     while cur < blk.hi {
         match tree_get(d, me, cur, cur + step)? {
             .Present(text) => lines.push("#$cur-${cur + step - 1}: ${redact(text)}"),
-            .Missing => return .None,
-            .Blank => fail AppError {
-                message: "The summary of #$cur-${cur + step - 1} is blank. ${repair_order(me, cur, cur + step)}",
-            },
+            .Missing => return .Missing,
+            .Blank => return .Blank("The summary of #$cur-${cur + step - 1} is blank. ${repair_order(me, cur, cur + step)}"),
         }
         cur += step
     }
-    .Some(lines)
+    .Ready(lines)
 }
 
-priv fn job_from_block(d: str, me: str, cfg: Config, blk: Block) -> Option<Job> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+priv fn try_local_join(d: str, me: str, cfg: Config, blk: Block) -> JoinCheck needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    let halves: Vec<str> = []
+    let sources: Vec<str> = []
+    if blk.hi - blk.lo <= RAW_MAX {
+        for rec in log_slice(d, blk.lo, blk.hi)? {
+            sources.push(redact(rec.text))
+        }
+    } else {
+        let mid = (blk.lo + blk.hi) / 2
+        for h in [Block { lo: blk.lo, hi: mid }, Block { lo: mid, hi: blk.hi }] {
+            match tree_get(d, me, h.lo, h.hi)? {
+                .Present(text) => {
+                    sources.push(redact(text))
+                    halves.push(text)
+                }
+                .Missing => return .Missing,
+                .Blank => return .Blank("The summary of #${h.lo}-${h.hi - 1} is blank. ${repair_order(me, h.lo, h.hi)}"),
+            }
+        }
+    }
+    let joined = std.text.join(sources, " | ")
+    if (try check_memory_text(joined, cfg)) is .Ok(line) {
+        .Joined(line, halves)
+    } else {
+        .NeedsModel
+    }
+}
+
+priv fn job_from_block(d: str, me: str, cfg: Config, blk: Block) -> JobBuild needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let halves: Vec<str> = []
     let sources: Vec<str> = []
     let raw_context: Vec<str> = []
@@ -206,10 +258,8 @@ priv fn job_from_block(d: str, me: str, cfg: Config, blk: Block) -> Option<Job> 
                     sources.push(redact(text))
                     halves.push(text)
                 }
-                .Missing => return .None,
-                .Blank => fail AppError {
-                    message: "The summary of #${h.lo}-${h.hi - 1} is blank. ${repair_order(me, h.lo, h.hi)}",
-                },
+                .Missing => return .Missing,
+                .Blank => return .Blank("The summary of #${h.lo}-${h.hi - 1} is blank. ${repair_order(me, h.lo, h.hi)}"),
             }
         }
     }
@@ -220,10 +270,13 @@ priv fn job_from_block(d: str, me: str, cfg: Config, blk: Block) -> Option<Job> 
     } else if halves.is_empty() {
         move raw_context
     } else {
-        let .Some(ctx) = context_lines(d, me, blk)? else { return .None }
-        ctx
+        match context_lines(d, me, blk)? {
+            .Ready(ctx) => ctx,
+            .Missing => return .Missing,
+            .Blank(msg) => return .Blank(msg),
+        }
     }
-    .Some(Job { blk: blk, halves: halves, sources: sources, context: context, too_long: [], line: line })
+    .Ready(Job { blk: blk, halves: halves, sources: sources, context: context, too_long: [], line: line })
 }
 
 priv const SYSTEM: str = """
@@ -636,7 +689,53 @@ priv fn level_counts(d: str, total: u64) -> Vec<u64> needs { std.sys.Env, std.sy
     have
 }
 
-priv fn plan_compact_wave(total: u64, have: [u64], width: u64) -> Vec<Block> {
+priv fn level_index(blk: Block) -> u64 {
+    let size = blk.hi - blk.lo
+    let idx: u64 = 0
+    let s: u64 = 2
+    while s < size {
+        idx += 1
+        s *= 2
+    }
+    idx
+}
+
+priv fn next_ready_block(
+    total: u64,
+    have: [u64],
+    planned: [u64],
+    idx: u64,
+    blocked: Set<u64>,
+    allow_planned_raw: bool,
+) -> Option<Block> {
+    if idx >= 63 || blocked.contains(idx) {
+        return .None
+    }
+    let size = 1u64 << (idx + 1)
+    let k = planned[idx]
+    if k >= total / size {
+        return .None
+    }
+    let lo = k * size
+    let hi = lo + size
+    if size > 2 {
+        let child_need = hi / (size / 2)
+        let child_avail = if allow_planned_raw && size <= RAW_MAX { planned[idx - 1] } else { have[idx - 1] }
+        if child_avail < child_need {
+            return .None
+        }
+    }
+    if size > CONTEXT_LINES_MAX {
+        let step_idx = idx - CONTEXT_SHIFT
+        let step = 1u64 << (step_idx + 1)
+        if have[step_idx] < hi / step {
+            return .None
+        }
+    }
+    .Some(Block { lo: lo, hi: hi })
+}
+
+priv fn plan_compact_wave(total: u64, have: [u64], width: u64, blocked: Set<u64>) -> Vec<Block> {
     let planned: Vec<u64> = []
     for c in have {
         planned.push(c)
@@ -645,72 +744,46 @@ priv fn plan_compact_wave(total: u64, have: [u64], width: u64) -> Vec<Block> {
     let batch: Vec<Block> = []
     while batch.len() < width {
         let best_idx: Option<u64> = .None
-        let best_hi: u64 = std.u64.MAX
+        let best_blk = Block { lo: 0, hi: std.u64.MAX }
         let best_size: u64 = std.u64.MAX
         for idx in 0..planned.len() {
-            if idx >= 63 {
-                break
-            }
-            let size = 1u64 << (idx + 1)
-            let k = planned[idx]
-            if k >= total / size {
+            let .Some(blk) = next_ready_block(total, have, planned.view_of(), idx, blocked, true) else {
                 continue
             }
-            let lo = k * size
-            let hi = lo + size
-            if used_lo.contains(lo) {
+            if used_lo.contains(blk.lo) {
                 continue
             }
-            if size > 2 {
-                let child_need = hi / (size / 2)
-                let child_avail = if size <= RAW_MAX { planned[idx - 1] } else { have[idx - 1] }
-                if child_avail < child_need {
-                    continue
-                }
-            }
-            if size > CONTEXT_LINES_MAX {
-                let step_idx = idx - CONTEXT_SHIFT
-                let step = 1u64 << (step_idx + 1)
-                if have[step_idx] < hi / step {
-                    continue
-                }
-            }
-            if hi < best_hi || (hi == best_hi && size < best_size) {
+            let size = blk.hi - blk.lo
+            if blk.hi < best_blk.hi || (blk.hi == best_blk.hi && size < best_size) {
                 best_idx = .Some(idx)
-                best_hi = hi
+                best_blk = blk
                 best_size = size
             }
         }
         let .Some(pick) = best_idx else { break }
-        let lo = planned[pick] * best_size
         planned[pick] += 1
-        let _ = used_lo.insert(lo)
-        batch.push(Block { lo: lo, hi: best_hi })
+        let _ = used_lo.insert(best_blk.lo)
+        batch.push(best_blk)
     }
     batch
 }
 
-priv fn drain_local_joins(d: str, me: str, cfg: Config) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+priv fn drain_local_joins(
+    d: str,
+    me: str,
+    cfg: Config,
+    mut blocked: Set<u64>,
+    mut blank_err: Option<str>,
+) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let stored: u64 = 0
     while true {
         let total = log_len(d)?
         let have = level_counts(d, total)?
         let ready: Vec<Block> = []
         for idx in 0..have.len() {
-            if idx >= 63 {
-                break
+            if next_ready_block(total, have.view_of(), have.view_of(), idx, blocked, false) is .Some(blk) {
+                ready.push(blk)
             }
-            let size = 1u64 << (idx + 1)
-            let k = have[idx]
-            if k >= total / size {
-                continue
-            }
-            let lo = k * size
-            let hi = lo + size
-            if size > 2 && have[idx - 1] < hi / (size / 2) {
-                continue
-            }
-            ready.push(Block { lo: lo, hi: hi })
         }
         ready.sort_by { a, b =>
             if a.hi < b.hi {
@@ -725,17 +798,24 @@ priv fn drain_local_joins(d: str, me: str, cfg: Config) -> u64 needs { std.sys.E
                 .Equal
             }
         }
-        let made_progress = false
-        for blk in ready {
-            if job_from_block(d, me, cfg, blk)? is .Some(job) {
-                if job.line is .Some(line) {
-                    if tree_put_from(d, me, job.blk, line, job.halves.view_of(), true)? {
+        let made_progress = for blk in ready {
+            match try_local_join(d, me, cfg, blk)? {
+                .Joined(line, halves) => {
+                    if tree_put_from(d, me, blk, line, halves.view_of(), true)? {
                         stored += 1
-                        made_progress = true
-                        break
+                        break true
                     }
                 }
+                .NeedsModel | .Missing => {}
+                .Blank(msg) => {
+                    if blank_err is .None {
+                        blank_err = .Some(msg)
+                    }
+                    let _ = blocked.insert(level_index(blk))
+                }
             }
+        } else {
+            false
         }
         if !made_progress {
             break
@@ -756,8 +836,10 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
     let outages: u64 = 0
     let written: u64 = 0
     let rejected: u64 = 0
+    let blocked: Set<u64> = Set.new()
+    let blank_err: Option<str> = .None
     while true {
-        let local = drain_local_joins(d, me, cfg)?
+        let local = drain_local_joins(d, me, cfg, mut blocked, mut blank_err)?
         if local > 0 {
             written += local
             rejected = 0
@@ -770,33 +852,45 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
         }
         let total = log_len(d)?
         let have = level_counts(d, total)?
-        let blocks = plan_compact_wave(total, have.view_of(), width)
+        let blocks = plan_compact_wave(total, have.view_of(), width, blocked)
         if blocks.is_empty() {
+            if blank_err is .Some(msg) {
+                return .Some(.NeedsPerson(msg))
+            }
             return .None
         }
         let jobs: Vec<Job> = []
-        let skipped = false
-        for blk in blocks {
-            if job_from_block(d, me, cfg, blk)? is .Some(job) {
-                jobs.push(job)
-            } else {
-                skipped = true
-                break
+        let prep = for blk in blocks {
+            match job_from_block(d, me, cfg, blk)? {
+                .Ready(job) => jobs.push(job),
+                .Missing => break PrepState.Missing,
+                .Blank(msg) => {
+                    if blank_err is .None {
+                        blank_err = .Some(msg)
+                    }
+                    let _ = blocked.insert(level_index(blk))
+                    break PrepState.Blank
+                }
             }
+        } else {
+            PrepState.Full
         }
         if jobs.is_empty() {
+            if prep is .Blank {
+                continue
+            }
             rejected += 1
             if rejected >= TRIES {
                 return .Some(.Outage("Other sessions kept changing the summaries."))
             }
             continue
         }
-        let need_http = false
-        for j in jobs {
+        let need_http = for j in jobs {
             if j.line is .None {
-                need_http = true
-                break
+                break true
             }
+        } else {
+            false
         }
         let trouble = ask_all(c, curl, cfg, mut jobs)
         let stored: u64 = 0
@@ -833,7 +927,7 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
                 return .Some(.Outage("Other sessions kept changing the summaries."))
             }
             outages = 0
-            if need_http && !skipped && !cas_miss {
+            if need_http && prep is .Full && !cas_miss {
                 width = std.num.min(width * 2, REQUESTS_MAX)
             }
             continue

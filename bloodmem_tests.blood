@@ -1070,7 +1070,7 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
 
         let prev_body = ""
         for hi in [2u64, 4u64, 8u64, 16u64, 32u64, 256u64] {
-            let .Some(job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
+            let .Ready(job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
             let task = format_task(job, cfg)
             assert(task.starts_with("<context>\n#0 2026-01-01 item 0"))
             let close = task.find("\n</context>")?
@@ -1086,8 +1086,8 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
             prev_body = body
         }
 
-        let .Some(j16_2) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 18 })? else { assert(false); return }
-        let .Some(j16_16) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 32 })? else { assert(false); return }
+        let .Ready(j16_2) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 18 })? else { assert(false); return }
+        let .Ready(j16_16) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 32 })? else { assert(false); return }
         let t16_2 = format_task(j16_2, cfg)
         let t16_16 = format_task(j16_16, cfg)
         let c2 = t16_2.find("\n</context>")?
@@ -1099,7 +1099,7 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
         let retry_task = format_task(j16_2, cfg)
         assert(retry_task.starts_with(base_retry) && retry_task.contains("Too long:") && retry_task.contains("| <- LIMIT"))
 
-        let .Some(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        let .Ready(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(j512.context.len() == 256)
         let t512 = format_task(j512, cfg)
         assert(t512.starts_with("<context>\n#0-1: pair 0") && t512.contains("#510-511: pair 255"))
@@ -1112,13 +1112,11 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
             blank2[bi] = 32u8
         }
         std.sys.Fs.write(p2, blank2)?
-        let blank_res = try { let _ = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? }
-        let .Err(AppError { message }) = blank_res else { assert(false); return }
+        let .Blank(message) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(message.contains("blank") && message.contains("forget"))
 
         std.sys.Fs.write(p2, raw2[0..raw2.len() - TREE_REC].to_vec())?
-        let miss512 = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })?
-        assert(miss512 is .None)
+        assert(job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? is .Missing)
     }
 }
 
@@ -1134,7 +1132,7 @@ test "short joins keep plain text and malformed dates redact in leaf context" {
             PendingEntry { date: "2026-01-01", text: "alpha" },
             PendingEntry { date: "2026-01-02", text: "beta" },
         ])?
-        let .Some(short_job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 2 })? else { assert(false); return }
+        let .Ready(short_job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 2 })? else { assert(false); return }
         assert(short_job.line == .Some("alpha | beta") && short_job.context.is_empty())
 
         let secret = "ghp_"
@@ -1147,33 +1145,40 @@ test "short joins keep plain text and malformed dates redact in leaf context" {
         std.sys.Fs.write_all(fd, bad_rec.view_of())?
         std.sys.Fs.write_all(fd, ok_rec.view_of())?
 
-        let .Some(bad_job) = job_from_block(d, "bmem", cfg, Block { lo: 2, hi: 4 })? else { assert(false); return }
+        let .Ready(bad_job) = job_from_block(d, "bmem", cfg, Block { lo: 2, hi: 4 })? else { assert(false); return }
         let bad_task = format_task(bad_job, cfg)
         assert(!bad_task.contains(secret) && bad_task.contains("[redacted]") && bad_task.contains(INVALID_DATE))
     }
 }
 
 test "cache-aware wave planner preserves prefix reuse and tree invariants" {
+    let none_blocked: Set<u64> = Set.new()
     let h8: Vec<u64> = [0, 0, 0]
-    let w1 = plan_compact_wave(8, h8.view_of(), 1)
+    let w1 = plan_compact_wave(8, h8.view_of(), 1, none_blocked)
     assert(w1.len() == 1 && w1[0] == Block { lo: 0, hi: 2 })
     h8[0] = 1
-    let w2 = plan_compact_wave(8, h8.view_of(), 2)
+    let w2 = plan_compact_wave(8, h8.view_of(), 2, none_blocked)
     assert(w2.len() == 2 && w2[0] == Block { lo: 2, hi: 4 } && w2[1] == Block { lo: 0, hi: 4 })
     h8[0] = 2
     h8[1] = 1
-    let w3 = plan_compact_wave(8, h8.view_of(), 4)
+    let w3 = plan_compact_wave(8, h8.view_of(), 4, none_blocked)
     assert(w3.len() == 2 && w3[0] == Block { lo: 4, hi: 6 } && w3[1] == Block { lo: 6, hi: 8 })
     h8[0] = 4
-    let w4 = plan_compact_wave(8, h8.view_of(), 8)
+    let w4 = plan_compact_wave(8, h8.view_of(), 8, none_blocked)
     assert(w4.len() == 2 && w4[0] == Block { lo: 4, hi: 8 } && w4[1] == Block { lo: 0, hi: 8 })
 
     let h512: Vec<u64> = [255, 128, 64, 32, 16, 8, 4, 2, 0]
-    let w512 = plan_compact_wave(512, h512.view_of(), 16)
+    let w512 = plan_compact_wave(512, h512.view_of(), 16, none_blocked)
     assert(w512.len() == 1 && w512[0] == Block { lo: 510, hi: 512 })
     h512[0] = 256
-    let w512_ok = plan_compact_wave(512, h512.view_of(), 16)
+    let w512_ok = plan_compact_wave(512, h512.view_of(), 16, none_blocked)
     assert(w512_ok.len() == 1 && w512_ok[0] == Block { lo: 0, hi: 512 })
+
+    let block_32: Set<u64> = Set.new()
+    let _ = block_32.insert(4)
+    let h48: Vec<u64> = [16, 8, 4, 2, 0]
+    let w48 = plan_compact_wave(48, h48.view_of(), 16, block_32)
+    assert(!w48.is_empty() && w48[0] == Block { lo: 32, hi: 34 })
 
     for total in [0u64, 1u64, 2u64, 3u64, 5u64, 8u64, 13u64, 16u64, 32u64, 64u64, 100u64, 256u64, 512u64] {
         for max_w in [1u64, 2u64, 4u64, 16u64] {
@@ -1192,7 +1197,7 @@ test "cache-aware wave planner preserves prefix reuse and tree invariants" {
             let w: u64 = 1
             let rounds: u64 = 0
             while true {
-                let wave = plan_compact_wave(total, have.view_of(), w)
+                let wave = plan_compact_wave(total, have.view_of(), w, none_blocked)
                 if wave.is_empty() {
                     break
                 }
