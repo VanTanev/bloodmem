@@ -54,14 +54,7 @@ priv fn Failure.from_line(line: str) -> Option<Failure> {
 
 priv fn last_failure(d: str) -> Option<Failure> needs { std.sys.Clock, std.sys.Fs } {
     try {
-        let fd = std.sys.Fs.open(failed_path(d), .ReadNonBlockNoFollow)?
-        defer { std.sys.Fs.close_quiet(move fd) }
-        let st = std.sys.Fs.stat_fd(fd)?
-        if st.kind != .File || st.len > 4096 {
-            return .None
-        }
-        let line = std.bytes.Bytes.new()
-        let _ = std.sys.Fs.read_at(fd, 0, st.len, mut line)?
+        let line = std.sys.Fs.read_regular_bounded_nofollow(failed_path(d), 4096)?
         let .Some(f) = Failure.from_line(line.to_str()?) else { return .None }
         if f.since <= std.sys.Clock.wall() { .Some(f) } else { .None }
     } catch {
@@ -75,8 +68,7 @@ priv fn record_failure(d: str, trouble: Trouble) -> bool needs { std.sys.Clock, 
         .Outage(why) => ("outage", why.clone()),
         .NeedsPerson(why) => ("person", why.clone()),
     }
-    let now = std.sys.Clock.wall()
-    let since = now
+    let since = std.sys.Clock.wall()
     if last_failure(d) is .Some(old) {
         if old.is_outage == (kind == "outage") {
             since = old.since
@@ -94,12 +86,7 @@ priv fn local_minute(time: std.time.Timestamp) -> str needs { std.sys.Clock } {
 }
 
 priv fn Failure.shown(f: Failure) -> str needs { std.sys.Clock } {
-    "Compaction stopped at ${local_minute(f.since)}: ${f.reason}"
-}
-
-pub struct WakeNotice {
-    pub full: str,
-    pub short: str,
+    "Compaction failing since ${local_minute(f.since)}. Latest failure: ${f.reason}"
 }
 
 priv fn clear_markers(d: str) needs { std.sys.Fs } {
@@ -148,7 +135,7 @@ pub fn Compaction.track(c: Compaction, d: str, pending: u64) needs { std.sys.Clo
 }
 
 /// What the last part of `wake` says about compaction, when a person has something to do.
-pub fn wake_notice(d: str, me: str, compaction: Compaction, pending: u64) -> Option<WakeNotice> needs { std.sys.Clock, std.sys.Fs } {
+pub fn wake_notice(d: str, me: str, compaction: Compaction, pending: u64) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     if pending == 0 || !compaction.is_on() {
         return .None
     }
@@ -163,12 +150,9 @@ pub fn wake_notice(d: str, me: str, compaction: Compaction, pending: u64) -> Opt
         if std.time.between(since, now) < std.time.seconds(STALL_MINUTES * 60) || is_compacting(d) {
             return .None
         }
-        "Compaction has made no progress for at least $STALL_MINUTES minutes. Check the host schedule or run $me compact."
+        "Compaction has made no progress for at least $STALL_MINUTES minutes. Check the host schedule."
     }
-    .Some(WakeNotice {
-        full: "$report\nNo memory is lost: ${plural(pending, "summary")} due. Tell the user, then go on with your work. To try again on the host, run: $me compact",
-        short: "Compaction has stopped. Run: $me compact --status",
-    })
+    .Some("$report\nNo memory is lost: ${plural(pending, "summary")} due. Tell the user, then go on with your work. To try again on the host, run: $me compact")
 }
 
 priv struct Job {
@@ -203,7 +187,7 @@ priv fn context_lines(d: str, me: str, blk: Block) -> Vec<str> needs { std.sys.E
 }
 
 /// `None` while a half is still being written.
-priv fn Job.from_block(d: str, me: str, cfg: Config, blk: Block) -> Option<Job> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+priv fn job_from_block(d: str, me: str, cfg: Config, blk: Block) -> Option<Job> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let halves: Vec<str> = []
     let sources: Vec<str> = []
     if blk.hi - blk.lo <= RAW_MAX {
@@ -254,30 +238,26 @@ Call no tools, and output only the line.
 Don't count characters, bytes or letters in your reasoning, and don't revise draft after draft. Paths and ids are long, so keep your one draft tight and write it at once. If it runs over, you will be told.
 """
 
-priv fn format_task(blk: Block, is_merge: bool, sources: Vec<str>, context: Vec<str>, too_long: Vec<str>, cfg: Config) -> str {
+priv fn format_task(j: Job, cfg: Config) -> str {
     // 280 bytes hold 26 to 32 words of the names, paths and ids that memories are full of.
     let low = std.num.max(cfg.entry_chars * 26 / 280, 1)
     let high = std.num.max(cfg.entry_chars * 32 / 280, 2)
-    let out = if is_merge && !context.is_empty() {
-        let mid = (blk.lo + blk.hi) / 2
-        let merge = "- #${blk.lo}-${mid - 1}: ${sources[0]}\n- #$mid-${blk.hi - 1}: ${sources[1]}"
-        "<context>\n${std.text.join(context, "\n")}\n</context>\n\nCompaction: merge the 2 summaries in <merge> (adjacent, oldest first) into one plain-text line of about $low-$high words (at most ${cfg.entry_chars} UTF-8 bytes; don't count characters). Keep the breadth of topics from <merge>, and use <context> above to keep every rule's exact scope, drop anything later superseded or finished, and fix any error in <merge>.\n<merge>\n$merge\n</merge>"
+    let out = if !j.context.is_empty() {
+        let mid = (j.blk.lo + j.blk.hi) / 2
+        let merge = "- #${j.blk.lo}-${mid - 1}: ${j.sources[0]}\n- #$mid-${j.blk.hi - 1}: ${j.sources[1]}"
+        "<context>\n${std.text.join(j.context, "\n")}\n</context>\n\nCompaction: merge the 2 summaries in <merge> (adjacent, oldest first) into one plain-text line of about $low-$high words (at most ${cfg.entry_chars} UTF-8 bytes; don't count characters). Keep the breadth of topics from <merge>, and use <context> above to keep every rule's exact scope, drop anything later superseded or finished, and fix any error in <merge>.\n<merge>\n$merge\n</merge>"
     } else {
-        let what = if !is_merge { "memories" } else { "summaries, adjacent and oldest first," }
-        "Compaction: compress the ${sources.len()} $what in <input> into one plain-text line of about $low-$high words (at most ${cfg.entry_chars} UTF-8 bytes; don't count characters).\n<input>\n- ${std.text.join(sources, "\n- ")}\n</input>"
+        let what = if j.halves.is_empty() { "memories" } else { "summaries, adjacent and oldest first," }
+        "Compaction: compress the ${j.sources.len()} $what in <input> into one plain-text line of about $low-$high words (at most ${cfg.entry_chars} UTF-8 bytes; don't count characters).\n<input>\n- ${std.text.join(j.sources, "\n- ")}\n</input>"
     }
-    if !too_long.is_empty() {
-        let last = too_long[too_long.len() - 1]
+    if !j.too_long.is_empty() {
+        let last = j.too_long[j.too_long.len() - 1]
         let cut = last.floor_char_boundary(cfg.entry_chars)
         let aim = cfg.entry_chars * 9 / 10
         let percent = (last.len() - aim) * 100 / last.len() + 1
         out.push("\n\nToo long: your last line was ${last.len()} bytes, over the ${cfg.entry_chars}-byte limit. Here it is, the limit marked in it:\n${last[0..cut]}| <- LIMIT${last[cut..last.len()]}\nWrite the whole line again about $percent% shorter, so it fits at once: leave out the least useful whole item, keep exact names, paths and outcomes, and don't count characters in your reasoning.")
     }
     out
-}
-
-priv fn Job.task(j: Job, cfg: Config) -> str {
-    format_task(j.blk, !j.halves.is_empty(), j.sources, j.context, j.too_long, cfg)
 }
 
 @derive(std.Json)
@@ -412,12 +392,7 @@ priv fn finish_answer(move child: std.sys.IoChild) -> Answer needs { std.sys.Pro
 priv fn split_protected(matcher: regex.Matcher, s: str) -> Vec<str> {
     let parts: Vec<str> = []
     let pos: u64 = 0
-    let spans = regex.find_all(matcher, s)
-    for i in 0..spans.len() {
-        let span = spans[i]
-        if span.lo < pos {
-            continue
-        }
+    for span in regex.find_all(matcher, s).view_of() {
         parts.push(s[pos..span.lo].clone())
         parts.push(s[span.lo..span.hi].clone())
         pos = span.hi
@@ -439,91 +414,48 @@ priv fn edit_outside(matcher: regex.Matcher, s: str, edit: (str) -> str) -> str 
     out
 }
 
-priv fn collapse_ascii_spaces(s: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < s.len() {
-        if s.byte(i) == 32u8 {
-            out.push(" ")
-            while i < s.len() && s.byte(i) == 32u8 {
-                i += 1
-            }
-        } else {
-            let start = i
-            while i < s.len() && s.byte(i) != 32u8 {
-                i += 1
-            }
-            out.push(s[start..i])
-        }
+priv fn ascii_punct(s: str) -> str {
+    let out = s
+        .replace("\u{00a0}", " ")
+        .replace("\u{201c}", "\"")
+        .replace("\u{201d}", "\"")
+        .replace("\u{2018}", "'")
+        .replace("\u{2019}", "'")
+        .replace("\u{2014}", "-")
+        .replace("\u{2013}", "-")
+        .replace("\u{2192}", "->")
+        .replace("\u{2190}", "<-")
+        .replace("\u{21d2}", "=>")
+        .replace("\u{2264}", "<=")
+        .replace("\u{2265}", ">=")
+        .replace("\u{2260}", "!=")
+        .replace("\u{00d7}", "x")
+        .replace("\u{2022}", "-")
+        .replace("\u{00b7}", " ")
+    while out.contains("  ") {
+        out = out.replace("  ", " ")
     }
     out
 }
 
-priv fn ascii_punct(s: str) -> str {
-    collapse_ascii_spaces(
-        s
-            .replace("\u{00a0}", " ")
-            .replace("\u{201c}", "\"")
-            .replace("\u{201d}", "\"")
-            .replace("\u{2018}", "'")
-            .replace("\u{2019}", "'")
-            .replace("\u{2014}", "-")
-            .replace("\u{2013}", "-")
-            .replace("\u{2192}", "->")
-            .replace("\u{2190}", "<-")
-            .replace("\u{21d2}", "=>")
-            .replace("\u{2264}", "<=")
-            .replace("\u{2265}", ">=")
-            .replace("\u{2260}", "!=")
-            .replace("\u{00d7}", "x")
-            .replace("\u{2022}", "-")
-            .replace("\u{00b7}", " "),
-    )
-}
-
-priv fn strip_bold(s: str) -> str {
+/// Drops `mark` around a nonempty body that does not hold the mark's own character.
+priv fn strip_pairs(s: str, mark: str) -> str {
     let out = ""
     let i: u64 = 0
     while i < s.len() {
-        if i + 2 < s.len() && s.byte(i) == 42u8 && s.byte(i + 1) == 42u8 && s.byte(i + 2) != 42u8 {
-            let j = i + 2
-            while j < s.len() && s.byte(j) != 42u8 {
-                j += 1
-            }
-            if j + 1 < s.len() && s.byte(j + 1) == 42u8 {
-                out.push(s[i + 2..j])
-                i = j + 2
+        let from = i + mark.len()
+        if s[i..s.len()].starts_with(mark) && from < s.len() {
+            let end = s.find_from(mark[0..1], from) catch { NotFound { .. } => s.len() }
+            let is_code_gap = mark == "`" && " \t\r\n".contains(s[from..from + std.text.decode_char(s, from).len])
+            if end > from && !is_code_gap && s[end..s.len()].starts_with(mark) {
+                out.push(s[from..end])
+                i = end + mark.len()
                 continue
             }
         }
-        let dec = std.text.decode_char(s, i)
-        out.push(s[i..i + dec.len])
-        i += dec.len
-    }
-    out
-}
-
-priv fn strip_backticks(s: str) -> str {
-    let out = ""
-    let i: u64 = 0
-    while i < s.len() {
-        if i + 2 < s.len() && s.byte(i) == 96u8 {
-            let next = s.byte(i + 1)
-            if next != 96u8 && next != 32u8 && next != 9u8 && next != 10u8 && next != 13u8 {
-                let j = i + 2
-                while j < s.len() && s.byte(j) != 96u8 {
-                    j += 1
-                }
-                if j < s.len() {
-                    out.push(s[i + 1..j])
-                    i = j + 1
-                    continue
-                }
-            }
-        }
-        let dec = std.text.decode_char(s, i)
-        out.push(s[i..i + dec.len])
-        i += dec.len
+        let next = i + std.text.decode_char(s, i).len
+        out.push(s[i..next])
+        i = next
     }
     out
 }
@@ -537,25 +469,22 @@ priv fn tighten(line: str, limit: u64) -> Option<str> {
     if line.len() - limit > TIGHTEN_OVER {
         return .None
     }
-    let s = one_line(line)
-    if s.len() <= limit {
-        return .Some(s)
-    }
     let matcher = regex.Matcher.compile(
         PROTECTED_RE,
         regex.CompileOptions { unicode: false, budget: regex.BudgetMode.Runtime },
     ) catch {
         regex.Refused { .. } => return .None
     }
+    let s = line.clone()
     s = edit_outside(matcher, s) { text => ascii_punct(text) }
     if s.len() <= limit {
         return .Some(s)
     }
-    s = edit_outside(matcher, s) { text => strip_bold(text) }
+    s = edit_outside(matcher, s) { text => strip_pairs(text, "**") }
     if s.len() <= limit {
         return .Some(s)
     }
-    s = edit_outside(matcher, s) { text => strip_backticks(text) }
+    s = edit_outside(matcher, s) { text => strip_pairs(text, "`") }
     if s.len() <= limit {
         return .Some(s)
     }
@@ -652,22 +581,19 @@ priv fn ask_all(c: Compactor, curl: str, cfg: Config, mut jobs: Vec<Job>) -> Opt
         let children: Vec<std.sys.IoChild> = []
         for i in 0..jobs.len() {
             if jobs[i].line is .None {
-                match try c.send(curl, chat_body(c.endpoint, SYSTEM.trim(), jobs[i].task(cfg))) {
+                match try c.send(curl, chat_body(c.endpoint, SYSTEM.trim(), format_task(jobs[i], cfg))) {
                     .Ok(child) => {
                         children.push(move child)
                         asked.push(i)
                     }
                     .Err(_) => {
-                        if !(trouble is .Some(.NeedsPerson(_))) {
-                            trouble = .Some(.Outage("curl could not be started."))
-                        }
+                        trouble = .Some(.Outage("curl could not be started."))
                         break
                     }
                 }
             }
         }
         let k: u64 = 0
-        let remaining: u64 = 0
         for child in move children {
             match finish_answer(move child) {
                 .Line(raw) => jobs[asked[k]].take_line(raw, cfg),
@@ -678,12 +604,9 @@ priv fn ask_all(c: Compactor, curl: str, cfg: Config, mut jobs: Vec<Job>) -> Opt
                     }
                 }
             }
-            if jobs[asked[k]].line is .None {
-                remaining += 1
-            }
             k += 1
         }
-        if trouble is .Some(_) || remaining == 0 {
+        if trouble is .Some(_) || asked.is_empty() {
             break
         }
     }
@@ -705,7 +628,7 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
     while true {
         let jobs: Vec<Job> = []
         for blk in pending_blocks(d, log_len(d)?, width)? {
-            if Job.from_block(d, me, cfg, blk)? is .Some(job) {
+            if job_from_block(d, me, cfg, blk)? is .Some(job) {
                 jobs.push(job)
             }
         }
@@ -767,14 +690,13 @@ priv fn note_progress(s: str) -> bool needs { std.sys.Stdio } {
 
 /// Runs under the compaction lock, so that a late failure cannot replace the result of a newer run.
 priv fn drain_and_record(d: str, me: str, cfg: Config, endpoint: Endpoint) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let trouble = try {
+    let trouble: Option<Trouble> = try {
         if pending_count(d, log_len(d)?)? == 0 {
-            clear_markers(d)
-            return .None
+            .None
+        } else {
+            observe_pending(d)
+            drain(d, me, cfg, Compactor { key: read_key(endpoint)?, endpoint: endpoint.clone() })?
         }
-        observe_pending(d)
-        let c = Compactor { key: read_key(endpoint)?, endpoint: endpoint.clone() }
-        drain(d, me, cfg, c)?
     } catch {
         AppError { message } => .Some(.NeedsPerson(message))
     }
@@ -784,8 +706,7 @@ priv fn drain_and_record(d: str, me: str, cfg: Config, endpoint: Endpoint) -> Op
     }
     let _ = record_failure(d, why)
     match move why {
-        .Outage(reason) => .Some(reason),
-        .NeedsPerson(reason) => .Some(reason),
+        .Outage(reason) | .NeedsPerson(reason) => .Some(reason),
     }
 }
 
@@ -826,8 +747,7 @@ pub fn check_endpoint(endpoint: Endpoint) needs { std.sys.Env, std.sys.Fs, std.s
         std.sys.IoError { .. } => fail AppError { message: "curl could not be started." }
     }
     match finish_answer(move child) {
-        .Failed(.Outage(why)) => fail AppError { message: why.clone() },
-        .Failed(.NeedsPerson(why)) => fail AppError { message: why.clone() },
+        .Failed(.Outage(why) | .NeedsPerson(why)) => fail AppError { message: why.clone() },
         .Line(text) if !text.trim().is_empty() => {}
         _ => fail AppError { message: "The compaction endpoint returned no usable text." },
     }
@@ -847,7 +767,6 @@ priv fn is_compacting(d: str) -> bool needs { std.sys.Fs } {
 pub fn compact_status(d: str, me: str, compaction: Compaction) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { AppError } {
     let store = redact(pretty_path(d))
     let pending = pending_count(d, log_len(d)?)?
-    compaction.track(d, pending)
     let due = "${plural(pending, "summary")} due"
     let head = match compaction {
         .Off => "Off: use $me nap to write summaries for $store.",

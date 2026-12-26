@@ -140,30 +140,25 @@ priv fn cmd_init(d: str, me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
 }
 
 priv fn cmd_compact(run: CompactRun, me: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
-    if migration_notice() is .Some(message) {
-        write_stderr_line(message)
-    }
     let compaction = Compaction.from_user()
     if run is .Status {
         write_stdout_line(compact_status(locate_store(me)?, me, compaction)?)?
         return
     }
-    if compaction is .Misconfigured(why) {
-        fail AppError { message: why.clone() }
-    }
-    if compaction is .NoHome(why) {
-        fail AppError { message: why.clone() }
-    }
-    let .On(endpoint) = compaction else {
-        let off = "Compaction is off. Configure [compact] in ${settings_location("config.toml")}."
-        if run is .Check {
-            fail AppError { message: off }
+    let endpoint = match move compaction {
+        .On(e) => e,
+        .NoHome(why) | .Misconfigured(why) => fail AppError { message: why },
+        .Off => {
+            let off = "Compaction is off. Configure [compact] in ${settings_location("config.toml")}."
+            if run is .Check {
+                fail AppError { message: off }
+            }
+            if (try locate_store(me)) is .Ok(d) {
+                clear_markers(d)
+            }
+            write_stdout_line(off)?
+            return
         }
-        if (try locate_store(me)) is .Ok(d) {
-            compaction.track(d, 0)
-        }
-        write_stdout_line(off)?
-        return
     }
     if run is .Check {
         check_endpoint(endpoint)?

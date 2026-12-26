@@ -54,7 +54,7 @@ For native Windows, see [WINDOWS.md](WINDOWS.md).
 | `bmem recall --regex <regex>` | every memory that matches the regex, case ignored |
 | `bmem recall --since 2026-12-01 <words>` | only memories dated that day or later, in both modes |
 | `bmem zoom <lo>-<hi>` | open a tree node into its two halves |
-| `bmem forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it; `--dry-run` previews it |
+| `bmem forget <lo>-<hi>` | drop a bad summary so the next nap or compact rebuilds it; `--dry-run` previews it |
 | `bmem compact` | write all due summaries and wait for completion |
 | `bmem compact --check` | test the configured endpoint without sending memories |
 | `bmem compact --status` | show progress without the key |
@@ -105,11 +105,11 @@ Use lowercase `https://` with a DNS name, IPv4 address or `[::1]`, or lowercase 
 For loopback HTTP, BloodMem maps `localhost` to `127.0.0.1` and bypasses proxies.
 Omit credentials, queries, fragments, dot segments, whitespace and curl globs from the URL.
 Both `url` and `model` are required when enabled.
-BloodMem sends `reasoning_effort` only if you specify a nonempty string supported by the model.
+BloodMem forwards any nonempty `reasoning_effort` string to the endpoint, which validates it.
 
 Save valid UTF-8 TOML in a regular file of at most 64 KiB.
 One leading UTF-8 BOM is allowed.
-BloodMem ignores unknown settings and reports malformed TOML or wrong types for known settings.
+BloodMem ignores unknown settings and reports malformed TOML, or wrong types for known settings when compaction is enabled.
 To pause compaction and resume manual summaries, set `enabled = false` or remove the setting, table or file.
 If the native home path is missing or relative, local commands keep working with manual summaries without clearing compaction markers, `bmem compact` and `bmem compact --check` exit with status 1, and `bmem compact --status` reports the missing path.
 
@@ -138,9 +138,6 @@ It exits with status 1 if compaction is off, the configuration is invalid or the
 When ready, run `bmem compact` to write the summaries.
 With compaction enabled, `note`, `wake`, `import` and `forget` leave the work for that command.
 They never launch a process, read the key or contact the endpoint.
-
-Remove obsolete `BLOODMEM_COMPACT`, `BLOODMEM_DEEPSEEK_API_KEY` and `BLOODMEM_DEEPSEEK_URL` variables from shell and job environments.
-BloodMem ignores their values and warns on stderr during the final part of `wake` and every form of `compact` when any is nonempty.
 
 ### Schedule a host job
 
@@ -257,11 +254,11 @@ The default is `160` (~38 KB, ~12k to 17k tokens): in a 4-model blinded evaluati
 
 ## Search
 
-`bmem wake --for '<task>'` prints a cover of `FOR_LINES - FOR_HITS` lines (70 by default), then up to `FOR_HITS` raw memories (20) that match the task.
+`bmem wake --for '<task>'` prints a cover of `FOR_LINES - FOR_HITS` lines (70 by default, or up to twice that while summaries are missing with compaction on), then up to `FOR_HITS` raw memories (20) that match the task.
 A hit never repeats a memory that the cover already shows word for word.
 The hits are the best ones by rank, but they are listed oldest first, so the last one is the newest and not the best.
 `bmem recall` lists the same kind of match best first.
-The default of 90 lines fits one part of output, about 23 KB on a real store.
+When summaries are up to date, the default of 90 lines fits one part of output, about 23 KB on a real store.
 A bare `bmem wake` does not search and is unchanged.
 
 `bmem recall <words>` prints the best matches first, 20 to a page.

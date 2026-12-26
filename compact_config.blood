@@ -32,13 +32,6 @@ priv fn parse_compaction(text: str) -> Compaction {
         .Some(.Bool { v }) => v,
         _ => return .Misconfigured("In config.toml, compact.enabled must be a boolean."),
     }
-    for field in ["url", "model", "reasoning_effort"] {
-        if table.get(field) is .Some(value) {
-            if !(value is .Str { .. }) {
-                return .Misconfigured("In config.toml, compact.$field must be a string.")
-            }
-        }
-    }
     if !enabled {
         return .Off
     }
@@ -53,9 +46,10 @@ priv fn parse_compaction(text: str) -> Compaction {
     if trim_unicode(model).is_empty() {
         return .Misconfigured("In config.toml, compact.model must be a non-empty string.")
     }
-    let effort = table.get_str("reasoning_effort")
-    if effort is .Some(value) && trim_unicode(value).is_empty() {
-        return .Misconfigured("In config.toml, compact.reasoning_effort must be a non-empty string.")
+    let effort: Option<str> = match table.get("reasoning_effort") {
+        .None => .None,
+        .Some(.Str { v }) if !trim_unicode(v).is_empty() => .Some(v.clone()),
+        _ => return .Misconfigured("In config.toml, compact.reasoning_effort must be a non-empty string."),
     }
     .On(Endpoint { url: url, model: model, reasoning_effort: effort })
 }
@@ -74,8 +68,7 @@ priv fn native_home(flavor: std.path.PathFlavor) -> str needs { std.sys.Env } {
 
 priv fn settings_dir(flavor: std.path.PathFlavor, home: str) -> str fails { AppError } {
     if flavor == .Windows {
-        let prefix = std.path.parse_win_prefix(home)
-        if !prefix.has_root || !std.path.has_win_prefix(home) || !std.path.win_prefix_is_complete(home, prefix) {
+        if !std.path.is_fully_qualified_win(home) {
             fail AppError { message: "Set USERPROFILE or HOMEDRIVE and HOMEPATH to an absolute Windows profile path for config.toml." }
         }
         return std.path.join_in(flavor, home, ".bloodmem")
@@ -92,15 +85,6 @@ priv fn settings_location(name: str) -> str needs { std.sys.Env } {
     }
     let base = if std.sys.Env.var_non_empty("USERPROFILE").is_some() { "%USERPROFILE%" } else { "%HOMEDRIVE%%HOMEPATH%" }
     "$base\\.bloodmem\\$name"
-}
-
-priv fn migration_notice() -> Option<str> needs { std.sys.Env } {
-    for name in ["BLOODMEM_COMPACT", "BLOODMEM_DEEPSEEK_API_KEY", "BLOODMEM_DEEPSEEK_URL"] {
-        if std.sys.Env.var_non_empty(name).is_some() {
-            return .Some("Unset obsolete BLOODMEM_COMPACT, BLOODMEM_DEEPSEEK_API_KEY and BLOODMEM_DEEPSEEK_URL. Use ${settings_location("config.toml")} and ${settings_location("compact.key")}.")
-        }
-    }
-    .None
 }
 
 priv const CONFIG_MAX: u64 = 65536
@@ -195,7 +179,7 @@ priv fn valid_host(host: str) -> bool {
         }
         for i in 0..label.len() {
             let b = label.byte(i)
-            if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-') {
+            if !std.text.is_ascii_alnum(b) && b != '-' {
                 return false
             }
         }

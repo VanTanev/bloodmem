@@ -34,7 +34,8 @@ Use this guide when changing storage, locking, credential detection, query parsi
    `note`, `wake`, `import` and `forget` read user policy and track pending work without starting processes, reading the key or contacting an endpoint.
    Bare `compact` succeeds without credentials or network access when off, idle or already running.
    The drain rechecks the count under the lock before loading the key.
-   `compact --status` stays local and `compact --check` probes the endpoint without sending memories, taking the lock or writing summaries.
+   `compact --status` is read-only and stays local without reading the key or modifying markers, and `compact --check` probes the endpoint without sending memories, taking the lock or writing summaries.
+   Setting `enabled = false` (or omitting it) always disables compaction even if other `[compact]` fields have wrong types.
    The modification time of `.compact/pending` tracks the first observation of work since the last progress.
    Repeated observations preserve the time unless it lies in the future.
    Turning compaction off or finishing all work clears both `.compact/pending` and `.compact/failed`.

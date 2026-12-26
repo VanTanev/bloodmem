@@ -108,9 +108,6 @@ d = tempfile.mkdtemp(prefix="bloodmem-test-")
 test_home = tempfile.TemporaryDirectory(prefix="bloodmem-test-home-")
 # Isolate even subprocesses that bypass make_env from the developer's user config.
 os.environ["HOME"] = os.environ["USERPROFILE"] = test_home.name
-OBSOLETE = ("BLOODMEM_COMPACT", "BLOODMEM_DEEPSEEK_API_KEY", "BLOODMEM_DEEPSEEK_URL")
-for name in OBSOLETE:
-    os.environ.pop(name, None)
 
 
 def make_env(store=None, antigravity=False, models=None, extra=None):
@@ -2088,7 +2085,7 @@ class CompactLab:
         self.server.daemon_threads = True
         self.server.mode, self.server.script, self.server.seen = mode, list(script), []
         self.server.guard, self.server.gate = threading.Lock(), threading.Event()
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.home = Path(tempfile.mkdtemp(prefix="bloodmem-key-"))
         self.state = Path(self.store, ".compact")
         directory = self.home / (".bloodmem" if os.name == "nt" else ".config/bloodmem")
@@ -2182,7 +2179,8 @@ def compact_activation():
     lab.config.unlink()
     lab.note()
     Path(lab.store, "compact.toml").write_text("invalid TOML!", encoding="utf-8")
-    for doc in (None, "future = true", "[compact]", "[compact]\nenabled=false"):
+    for doc in (None, "future = true", "[compact]", "[compact]\nenabled=false",
+                "[compact]\nenabled=false\nurl=[]\nmodel=false\nreasoning_effort=false"):
         if doc is not None:
             lab.config.write_text(doc, encoding="utf-8")
         check("pending" in lab.note().stdout and "pending" in lab.run("wake").stdout,
@@ -2191,20 +2189,10 @@ def compact_activation():
         check(c.returncode == st.returncode == 0 and "Compaction is off" in c.stdout and st.stdout.startswith("Off: ")
               and probe.returncode == 1 and "config.toml" in probe.stderr and lab.due(), "wrong off status")
     lab.config.unlink()
-    for name in OBSOLETE:
-        for args in (("compact",), ("compact", "--status"), ("compact", "--check"), ("wake",)):
-            r = lab.run(*args, **{name: COMPACT_KEY})
-            check(r.returncode == int("--check" in args) and name in r.stderr and name not in r.stdout
-                  and "config.toml" in r.stderr and "compact.key" in r.stderr and COMPACT_KEY not in r.stdout + r.stderr,
-                  "missing or unsafe migration notice for %s on %r" % (name, args))
-            empty = lab.run(*args, **{name: ""})
-            check(name not in empty.stdout + empty.stderr, "empty variable triggered migration notice for " + name)
-        r = lab.run("note", "obsolete setting", **{name: COMPACT_KEY})
-        check(r.returncode == 0 and "pending" in r.stdout and not r.stderr, "obsolete setting changed manual notes")
     for doc, why in (("mode = [", "Invalid TOML"), ("compact = 1", "table"), ('compact.enabled = "true"', "boolean"),
                      ('compact.enabled=true', "url"), ('[compact]\nenabled=true\nurl="https://example.invalid"', "model"),
                      ('[compact]\nenabled=true\nurl="http://localhost.evil.invalid"\nmodel="m"', "loopback"),
-                     ('compact.reasoning_effort=false', "reasoning_effort")):
+                     ('[compact]\nenabled=true\nurl="https://example.invalid"\nmodel="m"\nreasoning_effort=false', "reasoning_effort")):
         lab.config.write_text(doc, encoding="utf-8")
         for args in ((), ("--check",)):
             r = lab.run("compact", *args)
@@ -2235,36 +2223,25 @@ def compact_activation():
         os.mkfifo(lab.config)
         check(lab.run("compact").returncode == 1, "FIFO accepted as config")
         lab.config.unlink()
-    for args in (("extra",), ("--if-due",), ("--background",), ("--status", "--check")):
-        check(lab.run("compact", *args).returncode == 1, "compact accepted %r" % (args,))
+    bad_op = lab.run("compact", "extra")
+    check(bad_op.returncode == 1 and "compact --help" in bad_op.stderr, "bad compact operand did not point to --help: " + bad_op.stderr)
+    check(lab.run("compact", "--status", "--check").returncode == 1, "compact accepted --status --check")
     check(not lab.server.seen, "off or invalid settings sent a request")
-    lab.configure()
-    write_synthetic_store(lab.store, 30)
-    lab.env["BLOODMEM_COMPACT"] = "1"
-    w = lab.run("wake", "--bytes", "3000")
-    check(next_command(w.stdout) and not w.stderr, "migration warning on first part of paged wake")
-    for _ in range(10):
-        command = next_command(w.stdout)
-        if not command:
-            break
-        w = lab.run(*printed_args(command))
-    check("You are awake." in w.stdout and "BLOODMEM_COMPACT" in w.stderr, "final wake part missed migration warning")
     lab.close()
 
 
 def compact_requests():
     lab = CompactLab()
-    lab.env.update({name: "obsolete-secret" for name in OBSOLETE})
     lab.key.unlink()
     lab.note()
     n = lab.note()
-    check(not n.stderr and "pending" not in n.stdout and not lab.server.seen, "note used obsolete settings")
+    check(not n.stderr and "pending" not in n.stdout and not lab.server.seen, "note touched endpoint")
     for path, effort in (("", None), ("/v1", "low"), ("/api/v1/chat/completions/", None)):
         lab.configure(path=path, effort=effort)
         probe = lab.run("compact", "--check")
-        check(probe.returncode == 0 and "responded" in probe.stdout and "obsolete-secret" not in probe.stderr
-              and "BLOODMEM_COMPACT" in probe.stderr and lab.due() == 1 and not (lab.state / "lock").exists(),
-              "probe touched store, read obsolete settings or failed: " + probe.stderr)
+        check(probe.returncode == 0 and "responded" in probe.stdout and not probe.stderr
+              and lab.due() == 1 and not (lab.state / "lock").exists(),
+              "probe touched store or failed: " + probe.stderr)
         auth, user, body = lab.server.seen[-1]
         fields = {"model", "stream", "messages"} | ({"reasoning_effort"} if effort else set())
         check(auth is None and "fact" not in user and set(body) == fields and body.get("reasoning_effort") == effort
@@ -2273,9 +2250,9 @@ def compact_requests():
     lab.configure(path="/v1", effort="low")
     r = lab.run("compact")
     auth, user, body = lab.server.seen[-1]
-    check(r.returncode == 0 and "BLOODMEM_COMPACT" in r.stderr and "obsolete-secret" not in r.stderr + r.stdout
+    check(r.returncode == 0 and not r.stderr
           and auth is None and "<input>" in user and body["reasoning_effort"] == "low" and "thinking" not in body
-          and not lab.due(), "keyless drain failed or used obsolete settings")
+          and not lab.due(), "keyless drain failed")
     for mode in ("401", "503", "empty", "cut"):
         lab.server.mode = mode
         probe = lab.run("compact", "--check")
@@ -2314,13 +2291,20 @@ def compact_markers():
           "a new backlog inherited the previous stall")
     source = Path(lab.store, "facts.txt")
     source.write_text("2030-01-01 another fact\n", encoding="utf-8")
-    for args in (("wake",), ("compact", "--status"), ("compact",), ("note", "another fact"),
+    stale()
+    lab.configure(False)
+    ro_off = lab.run("compact", "--status")
+    check(ro_off.returncode == 0 and marker.exists() and failed.exists()
+          and "Pending since" not in ro_off.stdout and "Compaction failing since" not in ro_off.stdout,
+          "status mutated markers while off: " + ro_off.stdout)
+    lab.configure()
+    for args in (("wake",), ("compact",), ("note", "another fact"),
                  ("forget", "0-1"), ("import", str(source))):
         stale()
         lab.configure(False)
         r = lab.run(*args)
         check(r.returncode == 0 and not marker.exists() and not failed.exists()
-              and "Pending since" not in r.stdout and "Compaction stopped at" not in r.stdout,
+              and "Pending since" not in r.stdout and "Compaction failing since" not in r.stdout,
               "off mode retained stale state on %r" % (args,))
         lab.configure()
         w = lab.run("wake")
@@ -2332,7 +2316,7 @@ def compact_markers():
     check(abs(marker.stat().st_mtime - time.time()) < 60, "future pending time suppressed stall warnings")
     failed.write_text("2099-01-01T00:00:00Z\toutage\tfuture outage\n", encoding="utf-8")
     w = lab.run("wake")
-    check("Compaction stopped at" not in w.stdout and "future outage" not in lab.run("compact", "--status").stdout,
+    check("Compaction failing since" not in w.stdout and "future outage" not in lab.run("compact", "--status").stdout,
           "future outage timestamp was not ignored: " + w.stdout)
     failed.write_text("2099-01-01T00:00:00Z\tperson\tfuture person\n", encoding="utf-8")
     lab.server.mode = "401"
@@ -2519,7 +2503,7 @@ def compact_refused(code, why):
     asked = len(lab.server.seen)
     check(asked == 1, "%s: %d requests for one refusal" % (code, asked))
     w = lab.run("wake")
-    check(w.returncode == 0 and "You are awake.\n\nCompaction stopped at 2" in w.stdout and why in w.stdout
+    check(w.returncode == 0 and "You are awake.\n\nCompaction failing since 2" in w.stdout and why in w.stdout
           and "Tell the user" in w.stdout and " nap " not in w.stdout, "%s: wake must report it:\n%s" % (code, w.stdout))
     small = lab.run("wake", "--bytes", "1500")
     check(small.returncode == 0 and len(small.stdout.encode()) <= 1500, "%s: the notice broke --bytes" % code)
@@ -2527,7 +2511,7 @@ def compact_refused(code, why):
     n = lab.note()
     check(n.stdout == "Saved as #2.\n" and len(lab.server.seen) == 1 and lab.run("compact").returncode == 0
           and not lab.due() and not lab.wrong(), "%s: the next compact did not recover" % code)
-    check("stopped" not in lab.run("wake").stdout, "%s: the notice stayed after recovery" % code)
+    check("failing since" not in lab.run("wake").stdout, "%s: the notice stayed after recovery" % code)
     lab.close()
 
 

@@ -280,17 +280,6 @@ priv fn too_small(me: str, task: Option<str>, sensitive: bool, cap: u64, needed:
     AppError { message: "--bytes $cap is too small: this wake needs at least $needed bytes. Run: ${wake_command(me, task, sensitive, .Some(needed))}" }
 }
 
-priv fn compaction_warnings(compaction: Compaction) -> Vec<str> needs { std.sys.Env } {
-    let warnings: Vec<str> = []
-    if compaction is .Misconfigured(why) {
-        warnings.push(why.clone())
-    }
-    if migration_notice() is .Some(message) {
-        warnings.push(message)
-    }
-    warnings
-}
-
 pub fn wake_text(
     d: str,
     me: str,
@@ -325,8 +314,7 @@ pub fn wake_text(
                 fail too_small(me, task, is_sens, cap, text.len() + 1, config)
             }
         }
-        let warnings = compaction_warnings(compaction)
-        let warn: Option<str> = if warnings.is_empty() { .None } else { .Some(std.text.join(warnings, "\n")) }
+        let warn: Option<str> = if compaction is .Misconfigured(why) { .Some(why.clone()) } else { .None }
         return WakeOutput { text: text, warning: warn, handoff: .None }
     }
     let body = build_body(d, me, config, compaction, total, task, is_sens, k, again)?
@@ -349,8 +337,8 @@ pub fn wake_text(
     let current = if now == total { pending } else { pending_count(d, now)? }
     compaction.track(d, current)
     let notice = wake_notice(d, me, compaction, pending)
-    let short_nap = if notice is .Some(n) {
-        n.short.clone()
+    let short_nap = if notice is .Some(_) {
+        "Compaction has stopped. Run: $me compact --status"
     } else if compaction.is_on() || pending == 0 {
         ""
     } else {
@@ -477,9 +465,11 @@ pub fn wake_text(
     let last = first + rows - 1
     let text = "${frame.head(k, first, last)}\n${std.text.join(parts[k - 1], "\n")}\n${frame.foot(k, first, last)}"
     if k == parts.len() {
-        warnings.append_move(compaction_warnings(compaction))
+        if compaction is .Misconfigured(why) {
+            warnings.push(why.clone())
+        }
         let after: Option<str> = if notice is .Some(n) {
-            .Some(n.full.clone())
+            .Some(n.clone())
         } else if compaction.is_on() {
             .None
         } else {

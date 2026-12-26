@@ -890,7 +890,8 @@ test "a date scope limits candidates, counts, and frequencies" {
 }
 
 test "only an enabled compact table with explicit URL and model permits uploads" {
-    for doc in ["", "other = 3", "enabled = true", "[compact]", "[compact]\nenabled=false"] {
+    for doc in ["", "other = 3", "enabled = true", "[compact]", "[compact]\nenabled=false",
+                "[compact]\nenabled=false\nurl=[]\nmodel=false\nreasoning_effort={}"] {
         assert(parse_compaction(doc) is .Off)
     }
     let doc = "[compact]\nenabled=true\nurl='https://example.org/api/v1/'\nmodel='test'\n"
@@ -900,26 +901,25 @@ test "only an enabled compact table with explicit URL and model permits uploads"
     let .On(endpoint) = parsed else { assert(false); return }
     assert(endpoint.model == "test" && endpoint.url == "https://example.org/api/v1/chat/completions")
     assert(endpoint.reasoning_effort == .Some("low"))
-    for bad in ["x =", "compact=3", "[[compact]]", "compact.enabled=3", "compact.model=false", "compact.url=[]", "compact.reasoning_effort={}"] {
+    for bad in ["x =", "compact=3", "[[compact]]", "compact.enabled=3"] {
         assert(parse_compaction(bad) is .Misconfigured(_))
     }
-    for bad in ["", "url='https://example.org'", "model='x'", "url='https://example.org'\nmodel='  '", "url=''\nmodel='m'"] {
+    for bad in ["", "url='https://example.org'", "model='x'", "url='https://example.org'\nmodel='  '", "url=''\nmodel='m'",
+                "url=[]\nmodel='m'", "url='https://example.org'\nmodel=false"] {
         assert(parse_compaction("[compact]\nenabled=true\n$bad") is .Misconfigured(_))
     }
     assert(parse_compaction("[compact]\nenabled=true\nmodel='m'") is .Misconfigured("In config.toml, compact.url must be a non-empty string."))
     for bad in ["https://example.org/v1/../x", "https://example.org/v1/%2e%2e/x", "https://example.org/v1/./x", "http://127.0.0.1:8080/a/%2E/b"] {
         assert(completions_url(bad).is_none())
     }
-    for bad in ["false", "''", "'  '", "'\u{a0}'"] {
+    for bad in ["false", "{}", "''", "'  '", "'\u{a0}'"] {
         assert(parse_compaction("${doc}reasoning_effort=$bad") is .Misconfigured(_))
     }
     assert(parse_command(["compact"], "bmem")? is .Compact(.Drain))
     assert(parse_command(["compact", "--check"], "bmem")? is .Compact(.Check))
     assert(parse_command(["compact", "--status"], "bmem")? is .Compact(.Status))
     assert((try parse_command(["compact", "--status", "--check"], "bmem")).is_err())
-    for flag in ["--background", "--if-due"] {
-        assert((try parse_command(["compact", flag.clone()], "bmem")).is_err())
-    }
+    assert((try parse_command(["compact", "extra"], "bmem")).is_err())
 }
 
 test "Windows key lookup ignores HOME and falls back to both native home components" {
@@ -1068,20 +1068,21 @@ test "merge compaction jobs attach bounded ground-truth context alongside the tw
         assert(tree_put(d, 256, 512, "second 256 $pad")?)
 
         // Leaf/raw block (<= 16): uses <input> only, no <context> or <merge>.
-        let t16 = format_task(Block { lo: 0, hi: 16 }, false, ["item 0", "item 1"], [], [], cfg)
+        let .Some(j16) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 16 })? else { assert(false); return }
+        let t16 = format_task(j16, cfg)
         assert(t16.contains("<input>") && !t16.contains("<context>") && !t16.contains("<merge>"))
 
         // Merge block <= 256 (size 32): attaches all 32 raw LOG.txt notes as <context> + both halves in <merge>.
-        let c32 = context_lines(d, "bmem", Block { lo: 0, hi: 32 })?
-        assert(c32.len() == 32)
-        let t32 = format_task(Block { lo: 0, hi: 32 }, true, ["first sixteen $pad", "second sixteen $pad"], c32, [], cfg)
+        let .Some(j32) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 32 })? else { assert(false); return }
+        assert(j32.context.len() == 32)
+        let t32 = format_task(j32, cfg)
         assert(t32.contains("<context>\n#0 2026-01-01 item 0") && t32.contains("#31 2026-01-01 item 31"))
         assert(t32.contains("<merge>\n- #0-15: first sixteen") && t32.contains("- #16-31: second sixteen"))
 
         // Merge block > 256 (size 512): caps context at 256 entries from TREE/2 (step = 512 / 256 = 2).
-        let c512 = context_lines(d, "bmem", Block { lo: 0, hi: 512 })?
-        assert(c512.len() == 256)
-        let t512 = format_task(Block { lo: 0, hi: 512 }, true, ["first 256 $pad", "second 256 $pad"], c512, [], cfg)
+        let .Some(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        assert(j512.context.len() == 256)
+        let t512 = format_task(j512, cfg)
         assert(t512.contains("<context>\n#0-1: pair 0") && t512.contains("#510-511: pair 255"))
         assert(t512.contains("<merge>\n- #0-255: first 256") && t512.contains("- #256-511: second 256"))
     }
