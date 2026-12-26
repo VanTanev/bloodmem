@@ -60,7 +60,7 @@ case "$os:$arch" in
     ;;
   *)
     echo "Unsupported platform: $os/$arch." >&2
-    echo "Build from source with Blood 0.0.22: https://github.com/$REPO" >&2
+    echo "Build from source with Blood 0.0.23: https://github.com/$REPO" >&2
     exit 1
     ;;
 esac
