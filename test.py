@@ -1595,6 +1595,35 @@ run("note", "the proxy of build 135923 failed", store=dc)
 r = run("recall", "--search", "proxy build 135923", store=dc)
 check(len(mem_rows(r.stdout)) == 20 and "No memory holds" not in r.stdout, "a matched number still counts as unmatched")
 
+ADVICE = "Check the spelling or try the words separately."
+for symbol in ("GALLERY_LAYOUT", "checkoutFlow"):
+    notice = "No literal match for %s in the searched notes. %s" % (symbol, ADVICE)
+    full_sym = row_ids(run("recall", "--search", "--full", symbol + " proxy retries", store=dc).stdout)
+    pages = read_pages("recall", "--search", symbol + " proxy retries", store=dc)
+    check(len(mem_rows(pages[0])) == 20 and [i for p in pages for i in row_ids(p)] == full_sym and len(full_sym) > 100
+          and all(p.splitlines().count(notice) == 1 for p in pages), "missing symbol %s: %s" % (symbol, pages[0]))
+r = run("recall", "--search", "GALLERY_LAYOUT", store=dc)
+check("0 matches in " in r.stdout
+      and "No literal match for GALLERY_LAYOUT in the searched notes. " + ADVICE in r.stdout,
+      "missing symbol alone with zero matches: " + r.stdout)
+for words in ("proxy post-helm", "proxy API", "proxy PRs", "proxy https://example.com/docs/foo_bar",
+              "GALLERY_LAYOUT checkoutFlow proxy"):
+    r = run("recall", "--search", words, store=dc)
+    check(len(mem_rows(r.stdout)) == 20 and "No literal match" not in r.stdout, "%r counted as a missing symbol: %s" % (words, r.stdout))
+r = run("recall", "--search", "GALLERY_LAYOUT proxy " + "gh" + "p_" + rnd(36), store=dc)
+check("No literal match for a symbol of the query in the searched notes. " + ADVICE in r.stdout
+      and "GALLERY_LAYOUT" not in r.stdout + r.stderr, "a sensitive query echoed its symbol: " + r.stdout)
+with tempfile.TemporaryDirectory(prefix="bloodmem-symbol-") as ds:
+    with open(os.path.join(ds, "seed.txt"), "w", encoding="utf-8") as f:
+        f.write("2024-01-15 GALLERY_LAYOUT feeds the proxy\n2024-02-29 proxy retries doubled\n")
+    check(run("import", os.path.join(ds, "seed.txt"), store=ds).returncode == 0, "symbol store import failed")
+    r = run("recall", "--search", "--since", "2024-02-01", "GALLERY_LAYOUT proxy retries", store=ds)
+    check("No literal match for GALLERY_LAYOUT in notes dated 2024-02-01 or later. " + ADVICE in r.stdout
+          and row_ids(r.stdout) == [1], "--since must scope the missing symbol: " + r.stdout)
+run("note", "GALLERY_LAYOUT picks the proxy grid", store=dc)
+r = run("recall", "--search", "GALLERY_LAYOUT proxy retries", store=dc)
+check(len(mem_rows(r.stdout)) == 20 and "No literal match" not in r.stdout, "a present symbol still counts as missing: " + r.stdout)
+
 dl = tempfile.mkdtemp(prefix="bloodmem-long-")
 long_row = "é" * 139
 run("note", long_row, store=dl)

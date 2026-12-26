@@ -550,6 +550,48 @@ test "unmatched numbers report every missing ID while capping only when none mat
     assert(u5 == [] && !all5)
 }
 
+test "only snake_case and internal humps in ASCII letters are clear code symbols" {
+    for raw in ["GALLERY_LAYOUT", "zip_wait", "fa_pass", "foo__bar", "_foo_bar", "checkoutFlow", "ListingStore", "fetchOAuthToken"] {
+        assert(is_clear_code_symbol(raw))
+    }
+    for raw in ["post-helm", "API", "PRs", "URLs", "9917", "BG35115", "GALLERY_LAYOUT_V2", "2026-12-01", "x.com", "foo_", "_foo",
+        "_", "__", "", "ab", "aB", "iOS", "plain", "Title", "foo_bar=1", "a/fooBar", "caf\u{e9}_bar", "настройка_диска"] {
+        assert(!is_clear_code_symbol(raw))
+    }
+}
+
+test "query parser keeps the case of code symbols and skips those inside URLs" {
+    assert(search_terms("where is GALLERY_LAYOUT, (checkoutFlow)?").code_symbols == ["GALLERY_LAYOUT", "checkoutFlow"])
+    let url = search_terms("see https://example.com/docs/foo_bar?q=baz_qux now")
+    assert(url.idents.contains("foo_bar") && url.code_symbols.is_empty())
+    assert(search_terms("https://example.com/foo_bar Foo_Bar").code_symbols == ["Foo_Bar"])
+}
+
+test "unmatched symbol keeps typed case, requires a single distinct symbol, and follows date scope" {
+    assert(unmatched_symbol(["Zip_Wait", "zip_wait"], ["zip_wait", "x.com"], [[], []]) == .Some("Zip_Wait"))
+    assert(unmatched_symbol(["Zip_Wait", "fooBar"], ["zip_wait", "foobar"], [[], [3]]) == .None)
+    assert(unmatched_symbol(["fooBar"], ["foobar"], [[3]]) == .None)
+    provide { std.sys.Host, SqliteNative } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-symbol-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let entries: Vec<PendingEntry> = [
+            PendingEntry { date: "2026-12-01", text: "gallery_layout moved out of the proxy" },
+            PendingEntry { date: "2026-12-24", text: "proxy retries doubled" },
+        ]
+        let _ = log_append(d, entries.view_of())?
+        let single = search_memories(d, "proxy checkoutFlow", IdScope.all(2), 5, Set.new(), false)?
+        assert(single.unmatched_symbol == .Some("checkoutFlow"))
+        let multi = search_memories(d, "proxy checkoutFlow GALLERY_LAYOUT", IdScope.all(2), 5, Set.new(), false)?
+        assert(multi.unmatched_symbol == .None)
+        let dated = search_memories(d, "proxy GALLERY_LAYOUT", date_scope(d, 2, .Some("2026-12-24"))?, 5, Set.new(), false)?
+        assert(dated.unmatched_symbol == .Some("GALLERY_LAYOUT"))
+        let url = search_memories(d, "proxy https://example.com/foo_bar", IdScope.all(2), 5, Set.new(), false)?
+        assert(url.unmatched_symbol == .None)
+    }
+}
+
 test "a keyword match without a vector is credited, and no other memory is" {
     let scores: Map<u64, f64> = Map.new()
     scores.insert(3, 0.25)
@@ -637,6 +679,7 @@ priv fn listing_fixture(mode: RecallMode, n: u64, limit: Option<u64>) -> Listing
         literal_count: 30,
         unmatched_numbers: [],
         all_numbers_unmatched: false,
+        unmatched_symbol: .None,
         digest: digest,
     }
 }
@@ -665,6 +708,7 @@ test "only a complete hybrid search below the floor is weak" {
             best_score: .Some(best),
             unmatched_numbers: [],
             all_numbers_unmatched: false,
+            unmatched_symbol: .None,
         }
         assert(res.is_weak() == want)
     }

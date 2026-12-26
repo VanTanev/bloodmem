@@ -4,6 +4,8 @@ namespace bloodmem;
 pub struct SearchTerms {
     pub words: Vec<str>,
     pub idents: Vec<str>,
+    /// Clear code symbols typed outside URLs, in their original case.
+    pub code_symbols: Vec<str>,
     pub cleaned: str,
     ident_words: Set<str>,
 }
@@ -179,6 +181,29 @@ pub fn has_ident_shape(s: str) -> bool {
         prev_lower = is_lower
     }
     all_upper_ascii
+}
+
+/// Whether `raw` is an ASCII-letter code symbol: inner `_` (at least 3 bytes) or `aB` hump (at least 4 bytes).
+priv fn is_clear_code_symbol(raw: str) -> bool {
+    let prev = 0u8
+    let has_letter = false
+    let has_underscore = false
+    let is_snake = false
+    let has_hump = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 95u8 {
+            has_underscore = true
+        } else if std.text.is_ascii_alpha(b) {
+            is_snake = is_snake || (has_letter && prev == 95u8)
+            has_hump = has_hump || (prev >= 97u8 && b <= 90u8)
+            has_letter = true
+        } else {
+            return false
+        }
+        prev = b
+    }
+    if has_underscore { is_snake } else { has_hump && raw.len() >= 4 }
 }
 
 priv fn push_unique(mut dst: Vec<str>, val: str) {
@@ -461,23 +486,49 @@ priv fn collapse_spaces(s: str) -> str {
     std.text.join(parts, " ")
 }
 
-/// Returns `(words, idents, cleaned)` for FTS5, literal matching, and dense encoding.
+priv fn ident_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && is_ident_sep(s.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < s.len() && !is_ident_sep(s.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok = trim_ident_edges(s[start..i])
+            if count_chars(tok) >= 3 && has_ident_shape(tok) {
+                out.push(move tok)
+            }
+        }
+    }
+    out
+}
+
+/// Returns the search terms of `text` for FTS5, literal matching, and dense encoding.
 pub fn search_terms(text: str) -> SearchTerms {
     let url_words: Vec<str> = []
     let url_idents: Vec<str> = []
-    let cleaned_raw = text.clone()
+    let text_with_url_words = text.clone()
+    let outside_urls = text.clone()
     if find_url_start(text, 0) is .Some(_) {
         let buf = std.bytes.Bytes.with_capacity(text.len())
+        outside_urls = ""
         let cursor: u64 = 0
         while cursor < text.len() {
             let next_url = find_url_start(text, cursor)
             let .Some(u_start) = next_url else {
                 buf.push_str(text[cursor..text.len()])
+                outside_urls.push(text[cursor..text.len()])
                 break
             }
             if u_start > cursor {
                 buf.push_str(text[cursor..u_start])
+                outside_urls.push(text[cursor..u_start])
             }
+            outside_urls.push(" ")
             let u_end = u_start
             while u_end < text.len() && !is_url_delim(text.byte(u_end)) {
                 u_end += 1
@@ -500,9 +551,9 @@ pub fn search_terms(text: str) -> SearchTerms {
         let rebuilt = buf.to_str() catch {
             std.Malformed { .. } => text.clone()
         }
-        cleaned_raw = collapse_spaces(rebuilt)
+        text_with_url_words = collapse_spaces(rebuilt)
     }
-    let cleaned = if cleaned_raw.is_empty() { text.clone() } else { cleaned_raw }
+    let cleaned = if text_with_url_words.is_empty() { text.clone() } else { text_with_url_words }
 
     let words: Vec<str> = []
     for w in find_words(std.text.lower(cleaned)) {
@@ -520,21 +571,8 @@ pub fn search_terms(text: str) -> SearchTerms {
     }
 
     let idents: Vec<str> = []
-    let i: u64 = 0
-    while i < cleaned.len() {
-        while i < cleaned.len() && is_ident_sep(cleaned.byte(i)) {
-            i += 1
-        }
-        let start = i
-        while i < cleaned.len() && !is_ident_sep(cleaned.byte(i)) {
-            i += 1
-        }
-        if i > start {
-            let tok = trim_ident_edges(cleaned[start..i].clone())
-            if count_chars(tok) >= 3 && has_ident_shape(tok) {
-                push_unique(mut idents, std.text.lower(tok))
-            }
-        }
+    for tok in ident_tokens(cleaned) {
+        push_unique(mut idents, std.text.lower(tok))
     }
     for id in url_idents {
         push_unique(mut idents, id)
@@ -548,10 +586,12 @@ pub fn search_terms(text: str) -> SearchTerms {
     if idents.len() > 16 {
         idents = idents.slice(0, 16)
     }
+    let code_symbols = ident_tokens(outside_urls).filter { tok => is_clear_code_symbol(tok) }
 
     SearchTerms {
         words: words,
         idents: idents,
+        code_symbols: code_symbols,
         cleaned: cleaned,
         ident_words: ident_words,
     }
@@ -759,6 +799,7 @@ pub fn SearchTerms.corrected(terms: SearchTerms, fixes: Map<str, str>) -> Search
     SearchTerms {
         words: words,
         idents: terms.idents.clone(),
+        code_symbols: terms.code_symbols.clone(),
         cleaned: replace_words(terms.cleaned, allowed),
         ident_words: terms.ident_words.clone(),
     }
