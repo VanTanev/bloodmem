@@ -236,7 +236,7 @@ priv fn context_lines(d: str, me: str, blk: Block) -> ContextSlice needs { std.s
     let size = blk.hi - blk.lo
     if size <= CONTEXT_LINES_MAX {
         for rec in log_slice(d, blk.lo, blk.hi)? {
-            lines.push(rec.shown())
+            lines.push("- ${redact(rec.text)}")
         }
         return .Ready(lines)
     }

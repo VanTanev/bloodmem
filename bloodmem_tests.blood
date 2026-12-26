@@ -1078,7 +1078,7 @@ test "merge compaction jobs attach bounded ground-truth context alongside the tw
         for hi in [32u64, 64u64, 256u64] {
             let .Ready(job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
             let task = format_task(job, cfg)
-            assert(task.starts_with("<context>\n#0 2026-01-01 item 0") && task.contains("<merge>"))
+            assert(task.starts_with("<context>\n- item 0") && !task.contains("#0 2026-01-01") && task.contains("<merge>"))
             let close = task.find("\n</context>")?
             let body = task[0..close].clone()
             if !prev_body.is_empty() {
