@@ -28,7 +28,7 @@ Here is the tested DeepSeek example.
 enabled = true
 url = "https://api.deepseek.com"
 model = "deepseek-flash"
-# reasoning_effort = "low"
+# reasoning_effort = "high"  # optional; omit to use the model default
 ```
 
 For an OpenAI-compatible service, use its API base such as `https://api.openai.com/v1` and a model available to your account.

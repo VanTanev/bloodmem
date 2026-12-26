@@ -87,7 +87,7 @@ Here is a tested DeepSeek configuration.
 enabled = true
 url = "https://api.deepseek.com"
 model = "deepseek-flash"
-# reasoning_effort = "low"
+# reasoning_effort = "high"  # optional; omit to use the model default
 ```
 
 For another OpenAI-compatible service, set `url` to its API base, such as `https://api.openai.com/v1` or `https://openrouter.ai/api/v1/`, and use a model ID available to your account.
