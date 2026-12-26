@@ -42,6 +42,7 @@ pub struct SearchResult {
     pub best_score: Option<f64>,
     pub unmatched_numbers: Vec<str>,
     pub all_numbers_unmatched: bool,
+    pub unmatched_symbol: Option<str>,
 }
 
 pub fn SearchResult.is_weak(res: SearchResult) -> bool {
@@ -224,6 +225,29 @@ priv fn unmatched_numbers(idents: [str], hits: [Vec<u64>]) -> (Vec<str>, bool) {
         }
     }
     (out, !any_matched && !out.is_empty())
+}
+
+priv fn unmatched_symbol(symbols: [str], idents: [str], hits: [Vec<u64>]) -> Option<str> {
+    let distinct: Option<str> = .None
+    let distinct_lower = ""
+    for symbol in symbols {
+        let low = std.text.lower(symbol)
+        if distinct is .None {
+            distinct = .Some(symbol.clone())
+            distinct_lower = low
+        } else if low != distinct_lower {
+            return .None
+        }
+    }
+    let .Some(chosen) = distinct else {
+        return .None
+    }
+    for i in 0..idents.len() {
+        if idents[i] == distinct_lower {
+            return if hits[i].is_empty() { .Some(chosen) } else { .None }
+        }
+    }
+    .None
 }
 
 priv const VOCAB_CHUNK: u64 = 4096
@@ -522,6 +546,7 @@ priv fn run_search_on_index(
         best_score: best_score,
         unmatched_numbers: missing_nums,
         all_numbers_unmatched: all_nums_missing,
+        unmatched_symbol: unmatched_symbol(terms.code_symbols.view_of(), terms.idents.view_of(), ident_hits.view_of()),
     }
 }
 

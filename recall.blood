@@ -156,6 +156,7 @@ pub struct Listing {
     pub is_weak: bool,
     pub unmatched_numbers: Vec<str>,
     pub all_numbers_unmatched: bool,
+    pub unmatched_symbol: Option<str>,
     pub literal_count: u64,
     pub digest: str,
 }
@@ -247,6 +248,18 @@ priv fn Listing.count_line(l: Listing, offset: u64, take: u64) -> str {
     }
 }
 
+priv fn Listing.missing_symbol_notice(l: Listing) -> Option<str> {
+    if l.req.mode != RecallMode.Search || l.searched == 0 {
+        return .None
+    }
+    let .Some(symbol) = l.unmatched_symbol.clone() else {
+        return .None
+    }
+    let what = if l.req.is_sensitive() { "a symbol of the query" } else { echo_input(symbol) }
+    let where_text = if l.req.since is .Some(date) { "notes dated $date or later" } else { "the searched notes" }
+    .Some("No literal match for $what in $where_text. Check the spelling or try the words separately.")
+}
+
 priv fn Listing.frame_with(l: Listing, offset: u64, take: u64, hints: bool, bytes_override: Option<u64>) -> Frame {
     let n = l.ids.len()
     let count = l.count_line(offset, take)
@@ -262,6 +275,9 @@ priv fn Listing.frame_with(l: Listing, offset: u64, take: u64, hints: bool, byte
         } else {
             "$where_text holds $what as written; the rows below match other terms in your query."
         }
+        head.push(note)
+    }
+    if l.missing_symbol_notice() is .Some(note) {
         head.push(note)
     }
     if l.is_weak {
@@ -301,6 +317,9 @@ priv fn Listing.empty_result_with(l: Listing, bytes_override: Option<u64>) -> st
     let out: Vec<str> = [
         "0 matches in ${plural(l.searched, "memory")} for \"$shown_q\". ${l.engine_label()}, ${l.scope()}.",
     ]
+    if l.missing_symbol_notice() is .Some(note) {
+        out.push(note)
+    }
     if l.req.since is .Some(_) {
         let all_dates = l.req.clone()
         all_dates.since = .None
@@ -522,6 +541,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
     let is_weak = false
     let unmatched_numbers: Vec<str> = []
     let all_numbers_unmatched = false
+    let unmatched_symbol: Option<str> = .None
     let literal_count: u64 = 0
     if req.mode == RecallMode.Regex {
         ids = regex_ids(d, scope, req.query, me, req.since)?
@@ -542,6 +562,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
         is_weak = res.is_weak()
         unmatched_numbers = res.unmatched_numbers.clone()
         all_numbers_unmatched = res.all_numbers_unmatched
+        unmatched_symbol = res.unmatched_symbol.clone()
         literal_count = res.literal_count
     }
     let last_record = if total > 0 { record_digest(d, total - 1)? } else { "" }
@@ -558,6 +579,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
         is_weak: is_weak,
         unmatched_numbers: unmatched_numbers,
         all_numbers_unmatched: all_numbers_unmatched,
+        unmatched_symbol: unmatched_symbol,
         literal_count: literal_count,
         digest: digest,
     }
