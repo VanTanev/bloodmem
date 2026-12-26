@@ -1044,7 +1044,7 @@ test "tighten shrinks small compaction overflows losslessly without mutating pro
     assert(tighten(curly, curly.len() - 6) == .Some("Say \"a; b\";ok"))
 }
 
-test "merge compaction jobs attach bounded ground-truth context alongside the two halves" {
+test "compaction jobs share exact context prefixes across leaf and merge levels" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bloodmem-ctx-")?
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
@@ -1052,7 +1052,6 @@ test "merge compaction jobs attach bounded ground-truth context alongside the tw
         std.sys.Fs.make_dir_all(tree_dir(d))?
         let cfg = load_config(d)?
 
-        // 512 long memories so neither size-32 nor size-512 halves join without a model.
         let entries: Vec<PendingEntry> = []
         let pad = std.text.repeat("detail ", 25)
         for i in 0..512 {
@@ -1064,26 +1063,202 @@ test "merge compaction jobs attach bounded ground-truth context alongside the tw
         }
         assert(tree_put(d, 0, 16, "first sixteen $pad")?)
         assert(tree_put(d, 16, 32, "second sixteen $pad")?)
+        assert(tree_put(d, 0, 128, "first 128 $pad")?)
+        assert(tree_put(d, 128, 256, "second 128 $pad")?)
         assert(tree_put(d, 0, 256, "first 256 $pad")?)
         assert(tree_put(d, 256, 512, "second 256 $pad")?)
 
-        // Leaf/raw block (<= 16): uses <input> only, no <context> or <merge>.
-        let .Some(j16) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 16 })? else { assert(false); return }
-        let t16 = format_task(j16, cfg)
-        assert(t16.contains("<input>") && !t16.contains("<context>") && !t16.contains("<merge>"))
+        let prev_body = ""
+        for hi in [2u64, 4u64, 8u64, 16u64, 32u64, 256u64] {
+            let .Ready(job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
+            let task = format_task(job, cfg)
+            assert(task.starts_with("<context>\n#0 2026-01-01 item 0"))
+            let close = task.find("\n</context>")?
+            let body = task[0..close].clone()
+            if !prev_body.is_empty() {
+                assert(body.starts_with(prev_body))
+            }
+            if hi <= 16 {
+                assert(!task.contains("<input>") && !task.contains("<merge>") && task.contains("compress the $hi memories in <context> above"))
+            } else {
+                assert(task.contains("<merge>") && task.contains("merge the 2 summaries in <merge>"))
+            }
+            prev_body = body
+        }
 
-        // Merge block <= 256 (size 32): attaches all 32 raw LOG.txt notes as <context> + both halves in <merge>.
-        let .Some(j32) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 32 })? else { assert(false); return }
-        assert(j32.context.len() == 32)
-        let t32 = format_task(j32, cfg)
-        assert(t32.contains("<context>\n#0 2026-01-01 item 0") && t32.contains("#31 2026-01-01 item 31"))
-        assert(t32.contains("<merge>\n- #0-15: first sixteen") && t32.contains("- #16-31: second sixteen"))
+        let .Ready(j16_2) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 18 })? else { assert(false); return }
+        let .Ready(j16_16) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 32 })? else { assert(false); return }
+        let t16_2 = format_task(j16_2, cfg)
+        let t16_16 = format_task(j16_16, cfg)
+        let c2 = t16_2.find("\n</context>")?
+        assert(t16_2.starts_with("<context>\n#16 2026-01-01 item 16"))
+        assert(t16_16.starts_with(t16_2[0..c2]))
 
-        // Merge block > 256 (size 512): caps context at 256 entries from TREE/2 (step = 512 / 256 = 2).
-        let .Some(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        let base_retry = t16_2.clone()
+        j16_2.too_long.push(std.text.repeat("x", 300))
+        let retry_task = format_task(j16_2, cfg)
+        assert(retry_task.starts_with(base_retry) && retry_task.contains("Too long:") && retry_task.contains("| <- LIMIT"))
+
+        let .Ready(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(j512.context.len() == 256)
         let t512 = format_task(j512, cfg)
-        assert(t512.contains("<context>\n#0-1: pair 0") && t512.contains("#510-511: pair 255"))
+        assert(t512.starts_with("<context>\n#0-1: pair 0") && t512.contains("#510-511: pair 255"))
         assert(t512.contains("<merge>\n- #0-255: first 256") && t512.contains("- #256-511: second 256"))
+
+        let p2 = tree_path(d, 2)
+        let raw2 = std.sys.Fs.read(p2)?
+        let blank2 = raw2.clone()
+        for bi in 0..TREE_REC - 1 {
+            blank2[bi] = 32u8
+        }
+        std.sys.Fs.write(p2, blank2)?
+        let .Bad(message) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        assert(message.contains("blank") && message.contains("forget"))
+
+        let corrupt2 = raw2.clone()
+        corrupt2[0] = 0xffu8
+        std.sys.Fs.write(p2, corrupt2)?
+        let .Bad(cmsg) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        assert(cmsg.contains("corrupt") && cmsg.contains("forget"))
+
+        std.sys.Fs.write(p2, raw2[0..raw2.len() - TREE_REC].to_vec())?
+        assert(job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? is .Missing)
+    }
+}
+
+test "short joins keep plain text and malformed dates redact in leaf context" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-leaf-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let cfg = load_config(d)?
+
+        let _ = log_append(d, [
+            PendingEntry { date: "2026-01-01", text: "alpha" },
+            PendingEntry { date: "2026-01-02", text: "beta" },
+        ])?
+        let .Ready(short_job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 2 })? else { assert(false); return }
+        assert(short_job.line == .Some("alpha | beta") && short_job.context.is_empty())
+
+        let secret = "ghp_"
+        secret.push("Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2")
+        let filler = std.text.repeat("detail ", 38)
+        let bad_rec = pad_record("#2 bad-date token $secret", LOG_REC)?
+        let ok_rec = pad_record("#3 2026-01-03 ok $filler", LOG_REC)?
+        let fd = std.sys.Fs.open(log_path(d), std.sys.OpenHow.Append)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, bad_rec.view_of())?
+        std.sys.Fs.write_all(fd, ok_rec.view_of())?
+
+        let .Ready(bad_job) = job_from_block(d, "bmem", cfg, Block { lo: 2, hi: 4 })? else { assert(false); return }
+        let bad_task = format_task(bad_job, cfg)
+        assert(!bad_task.contains(secret) && bad_task.contains("[redacted]") && bad_task.contains(INVALID_DATE))
+    }
+}
+
+test "cache-aware wave planner preserves prefix reuse and tree invariants" {
+    let none_blocked: Set<u64> = Set.new()
+    let h8: Vec<u64> = [0, 0, 0]
+    let w1 = plan_compact_wave(8, h8.view_of(), 1, none_blocked)
+    assert(w1.len() == 1 && w1[0] == Block { lo: 0, hi: 2 })
+    h8[0] = 1
+    let w2 = plan_compact_wave(8, h8.view_of(), 2, none_blocked)
+    assert(w2.len() == 2 && w2[0] == Block { lo: 2, hi: 4 } && w2[1] == Block { lo: 0, hi: 4 })
+    h8[0] = 2
+    h8[1] = 1
+    let w3 = plan_compact_wave(8, h8.view_of(), 4, none_blocked)
+    assert(w3.len() == 2 && w3[0] == Block { lo: 4, hi: 6 } && w3[1] == Block { lo: 6, hi: 8 })
+    h8[0] = 4
+    let w4 = plan_compact_wave(8, h8.view_of(), 8, none_blocked)
+    assert(w4.len() == 2 && w4[0] == Block { lo: 4, hi: 8 } && w4[1] == Block { lo: 0, hi: 8 })
+
+    let h512: Vec<u64> = [255, 128, 64, 32, 16, 8, 4, 2, 0]
+    let w512 = plan_compact_wave(512, h512.view_of(), 16, none_blocked)
+    assert(w512.len() == 1 && w512[0] == Block { lo: 510, hi: 512 })
+    h512[0] = 256
+    let w512_ok = plan_compact_wave(512, h512.view_of(), 16, none_blocked)
+    assert(w512_ok.len() == 1 && w512_ok[0] == Block { lo: 0, hi: 512 })
+
+    let block_32: Set<u64> = Set.new()
+    let _ = block_32.insert(4)
+    let h48: Vec<u64> = [16, 8, 4, 2, 0]
+    let w48 = plan_compact_wave(48, h48.view_of(), 16, block_32)
+    assert(!w48.is_empty() && w48[0] == Block { lo: 32, hi: 34 })
+
+    for total in [0u64, 1u64, 2u64, 3u64, 5u64, 8u64, 13u64, 16u64, 32u64, 64u64, 100u64, 256u64, 512u64] {
+        for max_w in [1u64, 2u64, 4u64, 16u64] {
+            let have: Vec<u64> = []
+            let want_total: u64 = 0
+            let sz: u64 = 2
+            while sz <= total {
+                have.push(0)
+                want_total += total / sz
+                if sz > total / 2 {
+                    break
+                }
+                sz *= 2
+            }
+            let writes: u64 = 0
+            let w: u64 = 1
+            let rounds: u64 = 0
+            while true {
+                let wave = plan_compact_wave(total, have.view_of(), w, none_blocked)
+                if wave.is_empty() {
+                    break
+                }
+                rounds += 1
+                assert(rounds <= want_total + 1 && wave.len() <= w)
+                let seen_lo: Set<u64> = Set.new()
+                let planned = have.clone()
+                for blk in wave {
+                    let size = blk.hi - blk.lo
+                    let idx: u64 = 0
+                    let s: u64 = 2
+                    while s < size {
+                        idx += 1
+                        s *= 2
+                    }
+                    assert(blk.lo == planned[idx] * size && blk.hi <= total)
+                    assert(!seen_lo.contains(blk.lo))
+                    let _ = seen_lo.insert(blk.lo)
+                    if size > 2 {
+                        let need = blk.hi / (size / 2)
+                        if size <= RAW_MAX {
+                            assert(planned[idx - 1] >= need)
+                        } else {
+                            assert(have[idx - 1] >= need)
+                        }
+                    }
+                    if size > CONTEXT_LINES_MAX {
+                        let step_idx = idx - CONTEXT_SHIFT
+                        let step = 1u64 << (step_idx + 1)
+                        assert(have[step_idx] >= blk.hi / step)
+                    }
+                    planned[idx] += 1
+                    writes += 1
+                }
+                have = move planned
+                w = std.num.min(w * 2, max_w)
+            }
+            assert(writes == want_total)
+            for idx in 0..have.len() {
+                assert(have[idx] == total / (1u64 << (idx + 1)))
+            }
+        }
+    }
+}
+
+test "tree_put_from guards raw parent writes against missing children" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-raw-parent-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        assert(!tree_put_from(d, "bmem", Block { lo: 0, hi: 4 }, "parent", [], true)?)
+        assert(tree_put_from(d, "bmem", Block { lo: 0, hi: 2 }, "left", [], true)?)
+        assert(!tree_put_from(d, "bmem", Block { lo: 0, hi: 4 }, "parent", [], true)?)
+        assert(tree_put_from(d, "bmem", Block { lo: 2, hi: 4 }, "right", [], true)?)
+        assert(tree_put_from(d, "bmem", Block { lo: 0, hi: 4 }, "parent", [], true)?)
     }
 }

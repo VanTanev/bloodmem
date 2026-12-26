@@ -2035,14 +2035,18 @@ class FakeChat(http.server.BaseHTTPRequestHandler):
             return self.reply(404, "wrong endpoint")
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         user = body["messages"][-1]["content"]
-        with s.guard:
-            s.seen.append((self.headers["authorization"], user, body))
-            mode = s.script.pop(0) if s.script else s.mode
+        ids = [int(n) for n in re.findall(r"fact (\d+)", user.split("Too long:")[0])]
+        key = (min(ids), max(ids)) if ids else None
+        hook = getattr(s, "on_request", None)
+        mode = hook(self.headers["authorization"], user, body, key) if hook else None
+        if mode is None:
+            with s.guard:
+                s.seen.append((self.headers["authorization"], user, body))
+                mode = s.script.pop(0) if s.script else s.mode
         if mode == "gate":
             s.gate.wait(20)
         if mode.isdigit():
             return self.reply(int(mode), json.dumps({"error": {"message": "no"}}))
-        ids = [int(n) for n in re.findall(r"fact (\d+)", user.split("Too long:")[0])]
         text = "Covers fact %d to fact %d%s" % (min(ids or [0]), max(ids or [0]), FILLER)
         if mode == "long":
             text = "word " * 80
@@ -2251,7 +2255,9 @@ def compact_requests():
     r = lab.run("compact")
     auth, user, body = lab.server.seen[-1]
     check(r.returncode == 0 and not r.stderr
-          and auth is None and "<input>" in user and body["reasoning_effort"] == "low" and "thinking" not in body
+          and auth is None and user.startswith("<context>\n#0 ") and "compress the 2 memories in <context> above" in user
+          and "<input>" not in user and "<merge>" not in user
+          and body["reasoning_effort"] == "low" and "thinking" not in body
           and not lab.due(), "keyless drain failed")
     for mode in ("401", "503", "empty", "cut"):
         lab.server.mode = mode
@@ -2468,10 +2474,10 @@ def compact_drain():
     check(active.returncode == 0 and lab.due() == 0 and not lab.wrong() and len(lab.server.seen) == 4
           and not marker.exists() and not (lab.state / "failed").exists(), "timer did not drain with a single key read")
     for auth, user, body in lab.server.seen:
-        if "<input>" in user:
+        if "<context>" in user:
             check(auth == "Bearer " + COMPACT_KEY and body["model"] == "test-model" and body["stream"] is False
                   and set(body) == {"model", "stream", "messages"}, "unexpected summary request")
-    check(any("- " + odd + "\n" in u for _, u, _ in lab.server.seen), "a memory changed on its way to the endpoint")
+    check(any(odd + "\n" in u for _, u, _ in lab.server.seen if "<context>" in u), "a memory changed on its way to the endpoint")
     lab.write_key(b"invalid key")
     marker.touch()
     (lab.state / "failed").touch()
@@ -2624,6 +2630,229 @@ def compact_behind():
     lab.close()
 
 
+def compact_cache_schedule():
+    lab = CompactLab()
+    lab.seed(8)
+    expected_waves = [{(0, 1)}, {(2, 3), (0, 3)}, {(4, 5), (6, 7)}, {(4, 7), (0, 7)}]
+    wave_idx = [0]
+    in_wave = set()
+    wave_gate = [threading.Event()]
+    seen_users = {}
+    recorded_waves = []
+    overlap_seen = [False]
+    same_lo_overlap = [False]
+
+    def on_req(auth, user, body, key):
+        with lab.server.guard:
+            lab.server.seen.append((auth, user, body))
+            seen_users[key] = user
+            cur_lo = key[0]
+            if any(k[0] == cur_lo for k in in_wave):
+                same_lo_overlap[0] = True
+            in_wave.add(key)
+            if len(in_wave) >= 2:
+                overlap_seen[0] = True
+            ev = wave_gate[0]
+            target = expected_waves[wave_idx[0]] if wave_idx[0] < len(expected_waves) else None
+            if target is not None and in_wave == target:
+                recorded_waves.append(set(in_wave))
+                in_wave.clear()
+                wave_idx[0] += 1
+                wave_gate[0] = threading.Event()
+                ev.set()
+                return "ok"
+        ev.wait(10)
+        return "ok"
+
+    lab.server.on_request = on_req
+    r = lab.run("compact")
+    check(r.returncode == 0 and not lab.due() and not lab.wrong(), "8-note scheduled drain failed: " + r.stderr)
+    check(recorded_waves == expected_waves, "unexpected wave sequence: %r" % (recorded_waves,))
+    check(overlap_seen[0] and not same_lo_overlap[0], "distinct starts did not overlap or same start overlapped")
+    p01 = seen_users[(0, 1)].split("\n</context>")[0]
+    p03 = seen_users[(0, 3)].split("\n</context>")[0]
+    p07 = seen_users[(0, 7)].split("\n</context>")[0]
+    check(p03.startswith(p01) and p07.startswith(p03), "same-lo blocks did not share exact <context> prefix")
+    lab.close()
+
+    lab = CompactLab()
+    lab.seed(8)
+    fail_once = [True]
+
+    def on_outage(auth, user, body, key):
+        with lab.server.guard:
+            lab.server.seen.append((auth, user, body))
+            if key == (4, 5) and fail_once[0]:
+                fail_once[0] = False
+                return "503"
+        return "ok"
+
+    lab.server.on_request = on_outage
+    r = lab.run("compact")
+    check(r.returncode == 0 and not lab.due() and not lab.wrong() and "Trying again in 2 s." in r.stdout,
+          "middle-slot outage recovery failed: %s %s" % (r.stdout, r.stderr))
+    lab.close()
+    lab = CompactLab()
+    lab.seed(8)
+    wave3_seen = set()
+    wave3_gate = threading.Event()
+
+    def on_hard_mid(auth, user, body, key):
+        with lab.server.guard:
+            lab.server.seen.append((auth, user, body))
+            if key in ((4, 5), (6, 7)):
+                wave3_seen.add(key)
+                if wave3_seen == {(4, 5), (6, 7)}:
+                    wave3_gate.set()
+        if key in ((4, 5), (6, 7)):
+            wave3_gate.wait(10)
+            return "401" if key == (4, 5) else "ok"
+        return "ok"
+
+    lab.server.on_request = on_hard_mid
+    r = lab.run("compact")
+    tree2_recs = os.path.getsize(os.path.join(lab.store, "TREE", "2")) // TREE_REC
+    check(r.returncode == 1 and wave3_seen == {(4, 5), (6, 7)} and tree2_recs == 2 and lab.due() == 4,
+          "middle-slot 401 wrote out-of-order sibling: rc=%d wave3=%r tree2=%d due=%d" % (r.returncode, wave3_seen, tree2_recs, lab.due()))
+    lab.close()
+
+    lab = CompactLab("401")
+    for i in range(6):
+        lab.run("note", "short fact %d %s" % (i, "x" * 100))
+    r = lab.run("compact")
+    tree2_recs = os.path.getsize(os.path.join(lab.store, "TREE", "2")) // TREE_REC
+    check(r.returncode == 1 and tree2_recs == 3 and len(lab.server.seen) == 1,
+          "local joins widened 401 probe: tree2=%d requests=%d" % (tree2_recs, len(lab.server.seen)))
+    lab.close()
+
+    lab = CompactLab()
+    lab.seed(4)
+    check(lab.run("compact").returncode == 0 and not lab.due(), "initial 4-note compact failed")
+    lab.run("forget", "0-3")
+    lab.server.seen.clear()
+    gated = threading.Event()
+    release = threading.Event()
+    raced = [False]
+
+    def on_raw_race(auth, user, body, key):
+        with lab.server.guard:
+            lab.server.seen.append((auth, user, body))
+            should_gate = key == (0, 3) and not raced[0]
+            if should_gate:
+                raced[0] = True
+        if should_gate:
+            gated.set()
+            release.wait(10)
+        return "ok"
+
+    lab.server.on_request = on_raw_race
+    active = lab.start_drain()
+    try:
+        assert gated.wait(10), "raw parent 0-3 never reached server"
+        lab.run("forget", "0-1")
+    finally:
+        release.set()
+        active.wait(timeout=20)
+    check(active.returncode == 0 and not lab.due() and not lab.wrong(), "raw-parent forget race broke tree")
+    parent_asks = [u for _, u, _ in lab.server.seen if "compress the 4 memories" in u]
+    check(len(parent_asks) >= 2, "raw parent 0-3 was stored across a forget of 0-1")
+    lab.close()
+
+    lab = CompactLab()
+    lab.seed(16)
+    seen_wave3 = threading.Event()
+    hold_wave3 = threading.Event()
+
+    def on_kill_wave(auth, user, body, key):
+        with lab.server.guard:
+            lab.server.seen.append((auth, user, body))
+            hit = key == (4, 5)
+        if hit:
+            seen_wave3.set()
+            hold_wave3.wait(10)
+        return "ok"
+
+    lab.server.on_request = on_kill_wave
+    active = lab.start_drain()
+    try:
+        assert seen_wave3.wait(10), "drain never reached wave 3"
+        active.kill()
+        active.wait(timeout=10)
+    finally:
+        hold_wave3.set()
+    for sz in (4, 8, 16):
+        tp = os.path.join(lab.store, "TREE", str(sz))
+        if not os.path.exists(tp):
+            continue
+        for k in range(os.path.getsize(tp) // TREE_REC):
+            lo, hi = k * sz, (k + 1) * sz - 1
+            z = lab.run("zoom", "%d-%d" % (lo, hi))
+            check(z.returncode == 0 and "not compressed yet" not in z.stdout,
+                  "published parent %d-%d missing child after kill during wave 3:\n%s" % (lo, hi, z.stdout))
+    lab.server.on_request = None
+    r = lab.run("compact")
+    check(r.returncode == 0 and not lab.due() and not lab.wrong(), "restart after wave-3 kill failed")
+    lab.close()
+
+    for fill_byte, label in ((b" ", "blank"), (b"\xff", "corrupt")):
+        lab = CompactLab()
+        lab.seed(32)
+        check(lab.run("compact").returncode == 0 and not lab.due(), "32-note seed compact failed")
+        lab.run("forget", "0-31")
+        p16 = os.path.join(lab.store, "TREE", "16")
+        raw16 = bytearray(open(p16, "rb").read())
+        raw16[:TREE_REC - 1] = fill_byte * (TREE_REC - 1)
+        open(p16, "wb").write(raw16)
+        for _ in range(16):
+            lab.note()
+        lab.server.seen.clear()
+        r = lab.run("compact")
+        tree16_recs = os.path.getsize(p16) // TREE_REC
+        check(r.returncode == 1 and ("0-15 is " + label) in r.stderr and "forget 0-15" in r.stderr
+              and tree16_recs == 3 and lab.due() == 1 and len(lab.server.seen) == 15,
+              "%s 0-15 blocked unrelated newer notes: rc=%d tree16=%d due=%d reqs=%d err=%s"
+              % (label, r.returncode, tree16_recs, lab.due(), len(lab.server.seen), r.stderr))
+        lab.close()
+
+    lab = CompactLab()
+    lab.seed(32)
+    check(lab.run("compact").returncode == 0 and not lab.due(), "32-note seed compact failed")
+    lab.run("forget", "0-31")
+    p16 = os.path.join(lab.store, "TREE", "16")
+    raw16 = bytearray(open(p16, "rb").read())
+    raw16[:TREE_REC - 1] = b" " * (TREE_REC - 1)
+    open(p16, "wb").write(raw16)
+    for _ in range(16):
+        lab.note()
+    gated = threading.Event()
+    release = threading.Event()
+    repaired = [False]
+
+    def on_repair_mid(auth, user, body, key):
+        with lab.server.guard:
+            lab.server.seen.append((auth, user, body))
+            should_gate = key == (32, 33) and not repaired[0]
+            if should_gate:
+                repaired[0] = True
+        if should_gate:
+            gated.set()
+            release.wait(10)
+        return "ok"
+
+    lab.server.on_request = on_repair_mid
+    active = lab.start_drain()
+    try:
+        assert gated.wait(10), "drain never reached (32, 33)"
+        lab.run("forget", "0-15")
+    finally:
+        release.set()
+        active.wait(timeout=20)
+    check(active.returncode == 0 and not lab.due() and not lab.wrong()
+          and not (lab.state / "failed").exists(),
+          "mid-run repair of blank 0-15 left stale failure: rc=%d due=%d" % (active.returncode, lab.due()))
+    lab.close()
+
+
 def compact_import():
     lab = CompactLab()
     path = os.path.join(lab.store, "facts.txt")
@@ -2651,7 +2880,7 @@ with concurrent.futures.ThreadPoolExecutor(8) as pool:
         pool.submit(compact_bad_lines, "credential", r"Not summarized: zoom 0-1", 5),
         pool.submit(compact_bad_lines, "empty", r"Not summarized: zoom 0-1", 5),
         pool.submit(compact_store_rules), pool.submit(compact_forget_race), pool.submit(compact_kills),
-        pool.submit(compact_behind), pool.submit(compact_import),
+        pool.submit(compact_cache_schedule), pool.submit(compact_behind), pool.submit(compact_import),
     ]
     for case in cases:
         case.result()

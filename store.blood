@@ -924,7 +924,15 @@ pub enum TreeEntry {
     Blank,
 }
 
-pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> TreeEntry needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+@derive(std.Eq, std.Show)
+pub enum TreeSlot {
+    Present(str),
+    Missing,
+    Blank,
+    Corrupt,
+}
+
+pub fn tree_read(d: str, lo: u64, hi: u64) -> TreeSlot needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     if hi <= lo {
         return .Missing
     }
@@ -953,9 +961,7 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> TreeEntry needs { std.sys.
         return .Missing
     }
     let text = buf.to_str() catch {
-        std.Malformed { .. } => fail AppError {
-            message: "The summary of #$lo-${hi - 1} is corrupt. ${repair_order(me, lo, hi)}",
-        }
+        std.Malformed { .. } => return .Corrupt,
     }
     let trimmed = rstrip_unicode(text)
     if trimmed.is_empty() {
@@ -965,13 +971,25 @@ pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> TreeEntry needs { std.sys.
     }
 }
 
+pub fn tree_get(d: str, me: str, lo: u64, hi: u64) -> TreeEntry needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    match tree_read(d, lo, hi)? {
+        .Present(text) => .Present(text),
+        .Missing => .Missing,
+        .Blank => .Blank,
+        .Corrupt => fail AppError {
+            message: "The summary of #$lo-${hi - 1} is corrupt. ${repair_order(me, lo, hi)}",
+        },
+    }
+}
+
 pub fn tree_put(d: str, lo: u64, hi: u64, text: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { AppError } {
-    tree_put_from(d, "", Block { lo: lo, hi: hi }, text, [])?
+    tree_put_from(d, "", Block { lo: lo, hi: hi }, text, [], false)?
 }
 
 /// Stores a summary only while the `halves` it was written from are still the stored ones:
 /// a `forget` during the request must not leave a summary of the dropped text.
-pub fn tree_put_from(d: str, me: str, blk: Block, text: str, halves: [str]) -> bool needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+/// When `require_children` is true on a raw parent (`size > 2`, empty `halves`), also requires both child slots.
+pub fn tree_put_from(d: str, me: str, blk: Block, text: str, halves: [str], require_children: bool) -> bool needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lo = blk.lo
     let size = blk.hi - blk.lo
     let lp = lock_path(d)
@@ -980,6 +998,13 @@ pub fn tree_put_from(d: str, me: str, blk: Block, text: str, halves: [str]) -> b
         repair_file(p, TREE_REC)?
         if record_count(p, TREE_REC)? != lo / size {
             return false
+        }
+        if require_children && size > 2 && halves.len() == 0 {
+            let child_p = tree_path(d, size / 2)
+            repair_file(child_p, TREE_REC)?
+            if record_count(child_p, TREE_REC)? < blk.hi / (size / 2) {
+                return false
+            }
         }
         for i in 0..halves.len() {
             let from = lo + i * (size / 2)
