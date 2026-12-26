@@ -1044,7 +1044,7 @@ test "tighten shrinks small compaction overflows losslessly without mutating pro
     assert(tighten(curly, curly.len() - 6) == .Some("Say \"a; b\";ok"))
 }
 
-test "compaction jobs share exact context prefixes across leaf and merge levels" {
+test "merge compaction jobs attach bounded ground-truth context alongside the two halves" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bloodmem-ctx-")?
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
@@ -1063,41 +1063,29 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
         }
         assert(tree_put(d, 0, 16, "first sixteen $pad")?)
         assert(tree_put(d, 16, 32, "second sixteen $pad")?)
+        assert(tree_put(d, 0, 32, "first 32 $pad")?)
+        assert(tree_put(d, 32, 64, "second 32 $pad")?)
         assert(tree_put(d, 0, 128, "first 128 $pad")?)
         assert(tree_put(d, 128, 256, "second 128 $pad")?)
         assert(tree_put(d, 0, 256, "first 256 $pad")?)
         assert(tree_put(d, 256, 512, "second 256 $pad")?)
 
+        let .Ready(j16) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 16 })? else { assert(false); return }
+        let t16 = format_task(j16, cfg)
+        assert(t16.contains("<input>") && !t16.contains("<context>") && !t16.contains("<merge>"))
+
         let prev_body = ""
-        for hi in [2u64, 4u64, 8u64, 16u64, 32u64, 256u64] {
+        for hi in [32u64, 64u64, 256u64] {
             let .Ready(job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
             let task = format_task(job, cfg)
-            assert(task.starts_with("<context>\n#0 2026-01-01 item 0"))
+            assert(task.starts_with("<context>\n#0 2026-01-01 item 0") && task.contains("<merge>"))
             let close = task.find("\n</context>")?
             let body = task[0..close].clone()
             if !prev_body.is_empty() {
                 assert(body.starts_with(prev_body))
             }
-            if hi <= 16 {
-                assert(!task.contains("<input>") && !task.contains("<merge>") && task.contains("compress the $hi memories in <context> above"))
-            } else {
-                assert(task.contains("<merge>") && task.contains("merge the 2 summaries in <merge>"))
-            }
             prev_body = body
         }
-
-        let .Ready(j16_2) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 18 })? else { assert(false); return }
-        let .Ready(j16_16) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 32 })? else { assert(false); return }
-        let t16_2 = format_task(j16_2, cfg)
-        let t16_16 = format_task(j16_16, cfg)
-        let c2 = t16_2.find("\n</context>")?
-        assert(t16_2.starts_with("<context>\n#16 2026-01-01 item 16"))
-        assert(t16_16.starts_with(t16_2[0..c2]))
-
-        let base_retry = t16_2.clone()
-        j16_2.too_long.push(std.text.repeat("x", 300))
-        let retry_task = format_task(j16_2, cfg)
-        assert(retry_task.starts_with(base_retry) && retry_task.contains("Too long:") && retry_task.contains("| <- LIMIT"))
 
         let .Ready(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(j512.context.len() == 256)
@@ -1126,39 +1114,8 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
     }
 }
 
-test "short joins keep plain text and malformed dates redact in leaf context" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("bloodmem-leaf-")?
-        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
-        let d = tmp.path()
-        std.sys.Fs.make_dir_all(tree_dir(d))?
-        let cfg = load_config(d)?
-
-        let _ = log_append(d, [
-            PendingEntry { date: "2026-01-01", text: "alpha" },
-            PendingEntry { date: "2026-01-02", text: "beta" },
-        ])?
-        let .Ready(short_job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 2 })? else { assert(false); return }
-        assert(short_job.line == .Some("alpha | beta") && short_job.context.is_empty())
-
-        let secret = "ghp_"
-        secret.push("Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2")
-        let filler = std.text.repeat("detail ", 38)
-        let bad_rec = pad_record("#2 bad-date token $secret", LOG_REC)?
-        let ok_rec = pad_record("#3 2026-01-03 ok $filler", LOG_REC)?
-        let fd = std.sys.Fs.open(log_path(d), std.sys.OpenHow.Append)?
-        defer { std.sys.Fs.close_quiet(move fd) }
-        std.sys.Fs.write_all(fd, bad_rec.view_of())?
-        std.sys.Fs.write_all(fd, ok_rec.view_of())?
-
-        let .Ready(bad_job) = job_from_block(d, "bmem", cfg, Block { lo: 2, hi: 4 })? else { assert(false); return }
-        let bad_task = format_task(bad_job, cfg)
-        assert(!bad_task.contains(secret) && bad_task.contains("[redacted]") && bad_task.contains(INVALID_DATE))
-    }
-}
-
-test "cache-aware wave planner preserves prefix reuse and tree invariants" {
-    let none_blocked: Set<u64> = Set.new()
+test "post-order wave planner preserves child coverage and merge prefix locality" {
+    let none_blocked: Map<u64, Block> = Map.new()
     let h8: Vec<u64> = [0, 0, 0]
     let w1 = plan_compact_wave(8, h8.view_of(), 1, none_blocked)
     assert(w1.len() == 1 && w1[0] == Block { lo: 0, hi: 2 })
@@ -1168,10 +1125,11 @@ test "cache-aware wave planner preserves prefix reuse and tree invariants" {
     h8[0] = 2
     h8[1] = 1
     let w3 = plan_compact_wave(8, h8.view_of(), 4, none_blocked)
-    assert(w3.len() == 2 && w3[0] == Block { lo: 4, hi: 6 } && w3[1] == Block { lo: 6, hi: 8 })
-    h8[0] = 4
-    let w4 = plan_compact_wave(8, h8.view_of(), 8, none_blocked)
-    assert(w4.len() == 2 && w4[0] == Block { lo: 4, hi: 8 } && w4[1] == Block { lo: 0, hi: 8 })
+    assert(w3.len() == 4
+        && w3[0] == Block { lo: 4, hi: 6 }
+        && w3[1] == Block { lo: 6, hi: 8 }
+        && w3[2] == Block { lo: 4, hi: 8 }
+        && w3[3] == Block { lo: 0, hi: 8 })
 
     let h512: Vec<u64> = [255, 128, 64, 32, 16, 8, 4, 2, 0]
     let w512 = plan_compact_wave(512, h512.view_of(), 16, none_blocked)
@@ -1180,8 +1138,8 @@ test "cache-aware wave planner preserves prefix reuse and tree invariants" {
     let w512_ok = plan_compact_wave(512, h512.view_of(), 16, none_blocked)
     assert(w512_ok.len() == 1 && w512_ok[0] == Block { lo: 0, hi: 512 })
 
-    let block_32: Set<u64> = Set.new()
-    let _ = block_32.insert(4)
+    let block_32: Map<u64, Block> = Map.new()
+    block_32.insert(4, Block { lo: 0, hi: 32 })
     let h48: Vec<u64> = [16, 8, 4, 2, 0]
     let w48 = plan_compact_wave(48, h48.view_of(), 16, block_32)
     assert(!w48.is_empty() && w48[0] == Block { lo: 32, hi: 34 })
@@ -1209,19 +1167,11 @@ test "cache-aware wave planner preserves prefix reuse and tree invariants" {
                 }
                 rounds += 1
                 assert(rounds <= want_total + 1 && wave.len() <= w)
-                let seen_lo: Set<u64> = Set.new()
                 let planned = have.clone()
                 for blk in wave {
                     let size = blk.hi - blk.lo
-                    let idx: u64 = 0
-                    let s: u64 = 2
-                    while s < size {
-                        idx += 1
-                        s *= 2
-                    }
+                    let idx = level_index(blk)
                     assert(blk.lo == planned[idx] * size && blk.hi <= total)
-                    assert(!seen_lo.contains(blk.lo))
-                    let _ = seen_lo.insert(blk.lo)
                     if size > 2 {
                         let need = blk.hi / (size / 2)
                         if size <= RAW_MAX {

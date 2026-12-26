@@ -2255,9 +2255,7 @@ def compact_requests():
     r = lab.run("compact")
     auth, user, body = lab.server.seen[-1]
     check(r.returncode == 0 and not r.stderr
-          and auth is None and user.startswith("<context>\n#0 ") and "compress the 2 memories in <context> above" in user
-          and "<input>" not in user and "<merge>" not in user
-          and body["reasoning_effort"] == "low" and "thinking" not in body
+          and auth is None and "<input>" in user and body["reasoning_effort"] == "low" and "thinking" not in body
           and not lab.due(), "keyless drain failed")
     for mode in ("401", "503", "empty", "cut"):
         lab.server.mode = mode
@@ -2474,10 +2472,10 @@ def compact_drain():
     check(active.returncode == 0 and lab.due() == 0 and not lab.wrong() and len(lab.server.seen) == 4
           and not marker.exists() and not (lab.state / "failed").exists(), "timer did not drain with a single key read")
     for auth, user, body in lab.server.seen:
-        if "<context>" in user:
+        if "<input>" in user:
             check(auth == "Bearer " + COMPACT_KEY and body["model"] == "test-model" and body["stream"] is False
                   and set(body) == {"model", "stream", "messages"}, "unexpected summary request")
-    check(any(odd + "\n" in u for _, u, _ in lab.server.seen if "<context>" in u), "a memory changed on its way to the endpoint")
+    check(any("- " + odd + "\n" in u for _, u, _ in lab.server.seen), "a memory changed on its way to the endpoint")
     lab.write_key(b"invalid key")
     marker.touch()
     (lab.state / "failed").touch()
@@ -2633,22 +2631,16 @@ def compact_behind():
 def compact_cache_schedule():
     lab = CompactLab()
     lab.seed(8)
-    expected_waves = [{(0, 1)}, {(2, 3), (0, 3)}, {(4, 5), (6, 7)}, {(4, 7), (0, 7)}]
+    expected_waves = [{(0, 1)}, {(2, 3), (0, 3)}, {(4, 5), (6, 7), (4, 7), (0, 7)}]
     wave_idx = [0]
     in_wave = set()
     wave_gate = [threading.Event()]
-    seen_users = {}
     recorded_waves = []
     overlap_seen = [False]
-    same_lo_overlap = [False]
 
     def on_req(auth, user, body, key):
         with lab.server.guard:
             lab.server.seen.append((auth, user, body))
-            seen_users[key] = user
-            cur_lo = key[0]
-            if any(k[0] == cur_lo for k in in_wave):
-                same_lo_overlap[0] = True
             in_wave.add(key)
             if len(in_wave) >= 2:
                 overlap_seen[0] = True
@@ -2667,12 +2659,7 @@ def compact_cache_schedule():
     lab.server.on_request = on_req
     r = lab.run("compact")
     check(r.returncode == 0 and not lab.due() and not lab.wrong(), "8-note scheduled drain failed: " + r.stderr)
-    check(recorded_waves == expected_waves, "unexpected wave sequence: %r" % (recorded_waves,))
-    check(overlap_seen[0] and not same_lo_overlap[0], "distinct starts did not overlap or same start overlapped")
-    p01 = seen_users[(0, 1)].split("\n</context>")[0]
-    p03 = seen_users[(0, 3)].split("\n</context>")[0]
-    p07 = seen_users[(0, 7)].split("\n</context>")[0]
-    check(p03.startswith(p01) and p07.startswith(p03), "same-lo blocks did not share exact <context> prefix")
+    check(recorded_waves == expected_waves and overlap_seen[0], "unexpected wave sequence: %r" % (recorded_waves,))
     lab.close()
 
     lab = CompactLab()
@@ -2696,15 +2683,16 @@ def compact_cache_schedule():
     lab.seed(8)
     wave3_seen = set()
     wave3_gate = threading.Event()
+    wave3_keys = {(4, 5), (6, 7), (4, 7), (0, 7)}
 
     def on_hard_mid(auth, user, body, key):
         with lab.server.guard:
             lab.server.seen.append((auth, user, body))
-            if key in ((4, 5), (6, 7)):
+            if key in wave3_keys:
                 wave3_seen.add(key)
-                if wave3_seen == {(4, 5), (6, 7)}:
+                if wave3_seen == wave3_keys:
                     wave3_gate.set()
-        if key in ((4, 5), (6, 7)):
+        if key in wave3_keys:
             wave3_gate.wait(10)
             return "401" if key == (4, 5) else "ok"
         return "ok"
@@ -2712,7 +2700,7 @@ def compact_cache_schedule():
     lab.server.on_request = on_hard_mid
     r = lab.run("compact")
     tree2_recs = os.path.getsize(os.path.join(lab.store, "TREE", "2")) // TREE_REC
-    check(r.returncode == 1 and wave3_seen == {(4, 5), (6, 7)} and tree2_recs == 2 and lab.due() == 4,
+    check(r.returncode == 1 and wave3_seen == wave3_keys and tree2_recs == 2 and lab.due() == 4,
           "middle-slot 401 wrote out-of-order sibling: rc=%d wave3=%r tree2=%d due=%d" % (r.returncode, wave3_seen, tree2_recs, lab.due()))
     lab.close()
 
