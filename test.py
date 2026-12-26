@@ -2181,11 +2181,15 @@ def compact_activation():
     lab.config.unlink()
     for name in ("BLOODMEM_COMPACT", "BLOODMEM_DEEPSEEK_API_KEY"):
         extra = {name: COMPACT_KEY}
-        for args in ((), ("--status",), ("--if-due",)):
-            r = lab.run("compact", *args, **extra)
-            check(r.returncode == (0 if args == ("--status",) else 1) and name in r.stderr
+        for args in (("compact",), ("compact", "--status"), ("wake",)):
+            r = lab.run(*args, **extra)
+            check(r.returncode == (1 if args == ("compact",) else 0) and name in r.stderr and name not in r.stdout
                   and "compact.toml" in r.stderr and "deepseek.key" in r.stderr and COMPACT_KEY not in r.stdout + r.stderr,
-                  "missing or unsafe migration notice for " + name)
+                  "missing or unsafe migration notice for %s on %r" % (name, args))
+            empty = lab.run(*args, **{name: ""})
+            check(name not in empty.stdout + empty.stderr, "empty variable triggered migration notice for " + name)
+        tick = lab.run("compact", "--if-due", **extra)
+        check(tick.returncode == 0 and not tick.stdout + tick.stderr, "obsolete setting disturbed off timer")
         r = lab.run("note", "obsolete setting", **extra)
         check(r.returncode == 0 and "pending" in r.stdout and not r.stderr, "obsolete setting changed manual notes")
     for doc, why in (("mode = [", "Invalid TOML"), ("mode = 1", "mode"), ('mode = "other"', "mode"),
@@ -2197,6 +2201,21 @@ def compact_activation():
             check(r.returncode == 1 and "compact.toml" in r.stderr and why in r.stderr, "bad config: " + r.stderr)
         n, w = lab.note(), lab.run("wake")
         check(n.returncode == w.returncode == 0 and "pending" in n.stdout and why in w.stderr, "bad config blocked local work")
+    config = b'mode="scheduled"\nprovider="deepseek"\n#'.ljust(65536, b'x')
+    lab.config.write_bytes(config)
+    check("scheduled" in lab.run("compact", "--status").stdout, "64 KiB config rejected")
+    lab.config.write_bytes(config + b"x")
+    r = lab.run("compact", "--if-due")
+    check(r.returncode == 1 and "65536" in r.stderr, "oversize compact.toml was read")
+    if os.name != "nt":
+        target = lab.home / "config"
+        lab.config.rename(target)
+        target.write_bytes(config)
+        lab.config.symlink_to(target)
+        r = lab.run("compact", "--if-due")
+        check(r.returncode == 1 and "regular file" in r.stderr and "symbolic link" in r.stderr,
+              "unclear symlinked compact.toml error: " + r.stderr)
+        lab.config.unlink()
     r = lab.run("compact", "extra")
     check(r.returncode == 1 and "takes no operands" in r.stderr, "compact took an operand: " + r.stderr)
     lab.configure("scheduled")
@@ -2204,7 +2223,114 @@ def compact_activation():
         r = lab.run("compact", "--if-due", BLOODMEM_DEEPSEEK_URL=url)
         check(r.returncode == 1 and "loopback" in r.stderr, "unsafe endpoint accepted: " + r.stderr)
     check(not lab.server.seen, "off or invalid settings sent a request")
+    write_synthetic_store(lab.store, 30)
+    lab.env["BLOODMEM_COMPACT"] = "1"
+    w = lab.run("wake", "--bytes", "3000")
+    check(next_command(w.stdout) and not w.stderr, "migration warning on first part of paged wake")
+    for _ in range(10):
+        command = next_command(w.stdout)
+        if not command:
+            break
+        w = lab.run(*printed_args(command))
+    check("You are awake." in w.stdout and "BLOODMEM_COMPACT" in w.stderr, "final wake part missed migration warning")
     lab.close()
+
+
+def compact_migration():
+    lab = CompactLab()
+    lab.env.update(BLOODMEM_COMPACT="1", BLOODMEM_DEEPSEEK_API_KEY="obsolete-secret")
+    lab.config.unlink()
+    w = lab.run("wake")
+    check(w.returncode == 0 and "BLOODMEM_COMPACT" in w.stderr and "obsolete-secret" not in w.stderr + w.stdout,
+          "empty wake missed migration warning or exposed the old key")
+    lab.configure("scheduled")
+    lab.note()
+    n = lab.note()
+    r = lab.run("compact")
+    check(not n.stderr and r.returncode == 0 and "BLOODMEM_COMPACT" in r.stderr
+          and "obsolete-secret" not in r.stderr + r.stdout and not lab.due(), "old settings blocked foreground drain")
+    tick = lab.run("compact", "--if-due")
+    check(tick.returncode == 0 and not tick.stdout + tick.stderr, "obsolete setting disturbed idle timer")
+    lab.run("forget", "0-1")
+    tick = lab.run("compact", "--if-due")
+    check(tick.returncode == 0 and not tick.stderr and not lab.due() and len(lab.server.seen) == 2,
+          "obsolete setting disturbed an active timer")
+    lab.configure("background")
+    lab.note()
+    n = lab.note()
+    check(n.returncode == 0 and not n.stderr and lab.settle() and not lab.wrong()
+          and all(auth == "Bearer " + COMPACT_KEY for auth, _, _ in lab.server.seen),
+          "old settings disrupted the background worker")
+    log = (lab.state / "log").read_bytes()
+    check(b"BLOODMEM_COMPACT" not in log and b"obsolete-secret" not in log, "old settings leaked to the worker log")
+    lab.close()
+
+
+def compact_markers():
+    lab = CompactLab()
+    lab.configure("scheduled")
+    marker, failed = lab.state / "pending", lab.state / "failed"
+    lab.note()
+    lab.note()
+    old = time.time() - 3600
+
+    def stale():
+        os.utime(marker, (old, old))
+        failed.write_text("2025-01-01T00:00:00Z\tperson\told failure", encoding="utf-8")
+
+    stale()
+    status = lab.run("compact", "--status")
+    stamp = datetime.datetime.fromtimestamp(marker.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    check("Pending since " + stamp + "." in status.stdout and "old failure" in status.stdout,
+          "status omitted a failure or did not use local minutes: " + status.stdout)
+    nap = lab.run("nap", "0-1", "Two facts.")
+    check(nap.returncode == 0 and not lab.due() and not marker.exists() and not failed.exists(),
+          "manual nap left stale markers")
+    lab.note()
+    lab.note()
+    w = lab.run("wake")
+    check(marker.stat().st_mtime > old + 3500 and "old failure" not in w.stdout and "no progress" not in w.stdout,
+          "a new backlog inherited the previous stall")
+    source = Path(lab.store, "facts.txt")
+    source.write_text("2030-01-01 another fact\n", encoding="utf-8")
+    for args in (("wake",), ("compact", "--status"), ("compact", "--if-due"), ("note", "another fact"),
+                 ("forget", "0-1"), ("import", str(source))):
+        stale()
+        lab.configure("off")
+        r = lab.run(*args)
+        check(r.returncode == 0 and not marker.exists() and not failed.exists()
+              and "Pending since" not in r.stdout and "Compaction stopped at" not in r.stdout,
+              "off mode retained stale state on %r" % (args,))
+        lab.configure("scheduled")
+        w = lab.run("wake")
+        check(marker.stat().st_mtime > old + 3500 and "no progress" not in w.stdout and "old failure" not in w.stdout,
+              "re-enabling compaction failed to restart stall timer after %r" % (args,))
+    future = time.time() + 86400
+    os.utime(marker, (future, future))
+    lab.run("wake")
+    check(abs(marker.stat().st_mtime - time.time()) < 60, "future pending time suppressed stall warnings")
+    lab.close()
+
+
+def compact_read_only():
+    lab = CompactLab()
+    lab.seed()
+    lab.configure("scheduled")
+    store = Path(lab.store)
+    if os.name != "nt" and os.geteuid() != 0:
+        store.chmod(0o555)
+    else:
+        lab.state.touch()  # Simulate an unavailable marker directory where chmod cannot.
+    try:
+        w = lab.run("wake")
+        check(w.returncode == 0 and "You are awake." in w.stdout and not w.stderr and not lab.state.is_dir(),
+              "scheduled wake warned on a read-only store: " + w.stderr)
+        lab.configure("background")
+        w = lab.run("wake")
+        check(w.returncode == 0 and "Could not start compaction" in w.stderr, "failed worker launch went unreported")
+    finally:
+        store.chmod(0o700)
+        lab.close()
 
 
 def compact_keys():
@@ -2219,7 +2345,7 @@ def compact_keys():
 
     home = "USERPROFILE" if os.name == "nt" else "HOME"
     for invalid in ("", "relative"):
-        refused("absolute", **{home: invalid})
+        refused("absolute", **{home: invalid, "HOMEDRIVE": "", "HOMEPATH": ""})
     lab.key.unlink()
     refused()
     lab.key.mkdir()
@@ -2512,6 +2638,7 @@ def compact_import():
 with concurrent.futures.ThreadPoolExecutor(8) as pool:
     cases = [
         pool.submit(compact_activation), pool.submit(compact_background),
+        pool.submit(compact_migration), pool.submit(compact_markers), pool.submit(compact_read_only),
         pool.submit(compact_keys), pool.submit(compact_scheduled),
         pool.submit(compact_refused, "401", "does not accept deepseek.key"),
         pool.submit(compact_refused, "402", "no credit left"), pool.submit(compact_refused, "422", "HTTP 422"),

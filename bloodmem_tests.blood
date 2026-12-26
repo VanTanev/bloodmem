@@ -902,6 +902,46 @@ test "only explicit compaction modes with a known provider enable uploads" {
     assert((try parse_command(["compact", "--status", "--if-due"], "bmem")).is_err())
 }
 
+test "compact.toml accepts exactly one optional leading UTF-8 BOM" {
+    let doc = "mode='scheduled'\r\nprovider='deepseek'\r\n"
+    assert(parse_compaction("\u{feff}$doc") is .Scheduled)
+    assert(parse_compaction("\u{feff}\u{feff}$doc") is .Misconfigured(_))
+}
+
+test "Windows key lookup ignores HOME and falls back to both native home components" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", r"C:\Wrong")
+        std.sys.Env.Test.set("HOMEDRIVE", "D:")
+        assert(native_home(.Windows).is_empty())
+        std.sys.Env.Test.set("HOMEPATH", r"\Users\Me")
+        assert(key_path(.Windows, native_home(.Windows))?.replace("\\", "/") == "D:/Users/Me/.bloodmem/deepseek.key")
+        std.sys.Env.Test.set("USERPROFILE", r"C:\Preferred")
+        assert(native_home(.Windows) == r"C:\Preferred")
+        std.sys.Env.Test.set("USERPROFILE", "")
+        std.sys.Env.Test.set("HOMEDRIVE", "")
+        assert(native_home(.Windows).is_empty())
+    }
+}
+
+test "network failures report only the curl exit code" {
+    let out = std.sys.Output { status: .Code { code: 60 }, stdout: "private response", stderr: "private diagnostic" }
+    assert(read_answer(out) is .Failed(.Outage("DeepSeek could not be reached (curl exit 60). A sandbox without network access has the same effect.")))
+}
+
+test "a drain that finds work already settled clears both markers before reading the key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-drain-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(compact_dir(d))?
+        std.sys.write_text(pending_path(d), "")?
+        std.sys.write_text(failed_path(d), "stale")?
+        assert(drain_and_record(d, "bmem", Config {}, .IfDue).is_none())
+        assert(!std.sys.Fs.exists(pending_path(d))?)
+        assert(!std.sys.Fs.exists(failed_path(d))?)
+    }
+}
+
 test "key file requires a native absolute home and one ASCII token" {
     assert(key_path(.Posix, "/home/user")? == "/home/user/.config/bloodmem/deepseek.key")
     assert(key_path(.Windows, r"C:\Users\Me")?.replace("\\", "/") == "C:/Users/Me/.bloodmem/deepseek.key")

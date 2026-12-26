@@ -30,7 +30,12 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Pure-Blood 6-layer 384-dim BERT embeddings (`bert.blood`, model tag `mdbr-leaf-ir-blood-v1:<size>`) use exact `i32` `MatMulInteger` accumulation via `std.simd.i16x16.madd`, matching Python `onnxruntime` within `>= 0.99` cosine similarity on x86-64 AVX2 (where ORT's own `vpmaddubsw` saturation shifts embeddings by ~0.005 cosine between optimization levels).
 6. **Zero leaked SQLite handles.**
    Every `SqliteDb`, `SqliteStmt`, and `SearchIndex` handle is `linear` and consumed via `defer` or explicit close on every normal and error exit path.
-7. **Background compaction stores only true summaries.**
+7. **Background and scheduled compaction store only true summaries.**
+   In scheduled mode, `note`, `wake`, `import`, and `forget` leave work for the host's `compact --if-due` job without starting a worker or reading a key.
+   The modification time of `.compact/pending` tracks the first observation of work since the last progress.
+   Repeated observations preserve the time unless it lies in the future.
+   Turning compaction off or finishing all work clears both `.compact/pending` and `.compact/failed`.
+   A read-only store can prevent tracking without blocking `wake`.
    One worker per store holds `.compact/lock`, and the operating system frees it on any death.
    The work list is the gap between `LOG.txt` and `TREE/`, so nothing else has to survive a kill.
    The worker looks for work once more after it frees the lock, so a `note` that found the lock taken is not missed.

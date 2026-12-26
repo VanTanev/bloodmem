@@ -96,15 +96,15 @@ priv fn record_failure(d: str, trouble: Trouble) -> bool needs { std.sys.Clock, 
     (try std.sys.write_text(failed_path(d), line)).is_ok()
 }
 
-priv fn clear_failure(d: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.remove(failed_path(d))).is_ok()
+priv fn local_minute(time: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let local = std.time.local(time) catch {
+        std.sys.IoError { .. } => std.time.utc(time)
+    }
+    std.time.format_civil(local, "%Y-%m-%d %H:%M")
 }
 
 priv fn Failure.shown(f: Failure) -> str needs { std.sys.Clock } {
-    let local = std.time.local(f.since) catch {
-        std.sys.IoError { .. } => std.time.utc(f.since)
-    }
-    "Compaction stopped at ${std.time.format_civil(local, "%Y-%m-%d %H:%M")}: ${f.reason}"
+    "Compaction stopped at ${local_minute(f.since)}: ${f.reason}"
 }
 
 pub struct WakeNotice {
@@ -112,21 +112,12 @@ pub struct WakeNotice {
     pub short: str,
 }
 
-/// Exclusive creation preserves the first observation across retries and new notes.
-/// Only actual progress starts a new grace period. This marker never queues work.
-priv fn observe_pending(d: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.make_dir_all(compact_dir(d))?
-        let fd = std.sys.Fs.open(pending_path(d), .CreateNew)?
-        std.sys.Fs.close_quiet(move fd)
-        true
-    } catch {
-        std.sys.IoError { kind, .. } => kind == .Exists
+priv fn clear_markers(d: str) needs { std.sys.Fs } {
+    for path in [pending_path(d), failed_path(d)] {
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { .. } => continue
+        }
     }
-}
-
-priv fn clear_pending(d: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.remove(pending_path(d))).is_ok()
 }
 
 priv fn pending_since(d: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
@@ -136,12 +127,36 @@ priv fn pending_since(d: str) -> Option<std.time.Timestamp> needs { std.sys.Fs }
     if st.kind == .File { .Some(st.modified) } else { .None }
 }
 
-pub fn Compaction.on_due(c: Compaction, d: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let tracked = observe_pending(d)
-    if c is .Background {
-        return start_worker(d)
+/// Markers are best effort, including on read-only stores. Exclusive creation
+/// preserves the first observation across retries and new notes.
+priv fn observe_pending(d: str) needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        if pending_since(d) is .Some(since) {
+            if since <= std.sys.Clock.wall() {
+                return
+            }
+            std.sys.Fs.remove(pending_path(d))?
+        } else {
+            std.sys.Fs.make_dir_all(compact_dir(d))?
+        }
+        let fd = std.sys.Fs.open(pending_path(d), .CreateNew)?
+        std.sys.Fs.close_quiet(move fd)
+    } catch {
+        std.sys.IoError { .. } => return
     }
-    tracked
+}
+
+pub fn Compaction.track(c: Compaction, d: str, pending: u64) needs { std.sys.Clock, std.sys.Fs } {
+    if !c.is_on() || pending == 0 {
+        clear_markers(d)
+    } else {
+        observe_pending(d)
+    }
+}
+
+pub fn Compaction.on_change(c: Compaction, d: str, pending: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    c.track(d, pending)
+    pending == 0 || !(c is .Background) || start_worker(d)
 }
 
 /// What the last part of `wake` says about compaction, when a person has something to do.
@@ -421,8 +436,10 @@ priv fn read_reply(json: str) -> Answer {
 }
 
 priv fn read_answer(out: std.sys.Output) -> Answer {
-    if !(out.status is .Code { code: 0 }) {
-        return .Failed(.Outage("DeepSeek could not be reached. A sandbox without network access has the same effect."))
+    match out.status {
+        .Code { code: 0 } => {}
+        .Code { code } => return .Failed(.Outage("DeepSeek could not be reached (curl exit $code). A sandbox without network access has the same effect.")),
+        _ => return .Failed(.Outage("curl was stopped.")),
     }
     let (body, code) = match try std.text.rsplit_once(out.stdout, "\n") {
         .Ok(p) => (p.before.trim(), p.after.trim()),
@@ -783,11 +800,10 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor, run: CompactRun) -> Op
         }
         written += stored
         if stored > 0 {
-            let _ = clear_failure(d)
             let remaining = pending_count(d, log_len(d)?)?
-            let _ = clear_pending(d)
+            clear_markers(d)
             if remaining > 0 {
-                let _ = observe_pending(d)
+                observe_pending(d)
             }
             let _ = run.say("${plural(written, "summary")} written, $remaining due.")
         }
@@ -819,17 +835,17 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor, run: CompactRun) -> Op
 priv fn drain_and_record(d: str, me: str, cfg: Config, run: CompactRun) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let trouble = try {
         if pending_count(d, log_len(d)?)? == 0 {
+            clear_markers(d)
             return .None
         }
-        let _ = observe_pending(d)
+        observe_pending(d)
         let c = Compactor.load()?
         drain(d, me, cfg, c, run)?
     } catch {
         AppError { message } => .Some(.NeedsPerson(message))
     }
     let .Some(why) = trouble else {
-        let _ = clear_failure(d)
-        let _ = clear_pending(d)
+        clear_markers(d)
         return .None
     }
     let _ = record_failure(d, why)
@@ -906,6 +922,7 @@ priv fn is_worker_running(d: str) -> bool needs { std.sys.Fs } {
 pub fn compact_status(d: str, me: str, compaction: Compaction) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs } fails { AppError } {
     let store = redact(pretty_path(d))
     let pending = pending_count(d, log_len(d)?)?
+    compaction.track(d, pending)
     let due = "${plural(pending, "summary")} due"
     let head = match compaction {
         .Off => "Off: the agent writes the summaries for $store. To enable DeepSeek, see: $me compact --help",
@@ -921,13 +938,13 @@ pub fn compact_status(d: str, me: str, compaction: Compaction) -> str needs { st
         "Not running: $due."
     }
     let out = "$head\n$state"
-    if pending > 0 {
+    if compaction.is_on() && pending > 0 {
         if pending_since(d) is .Some(since) {
-            out.push("\nPending since ${std.time.format_rfc3339(since)}.")
+            out.push("\nPending since ${local_minute(since)}.")
         }
-    }
-    if last_failure(d) is .Some(f) {
-        out.push("\n${f.shown()}")
+        if last_failure(d) is .Some(f) {
+            out.push("\n${f.shown()}")
+        }
     }
     if compaction is .Background {
         out.push("\nLog: ${redact(pretty_path(worker_log_path(d)))}")

@@ -13,7 +13,8 @@ pub fn Compaction.is_on(c: Compaction) -> bool {
 }
 
 priv fn parse_compaction(text: str) -> Compaction {
-    let doc = toml.parse(text) catch {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let doc = toml.parse(text[start..text.len()]) catch {
         toml.Error { line, col, .. } => return .Misconfigured("Invalid TOML in compact.toml at line $line, column $col.")
     }
     let provider = doc.get("provider")
@@ -32,6 +33,8 @@ priv fn parse_compaction(text: str) -> Compaction {
     mode
 }
 
+priv const CONFIG_MAX: u64 = 65536
+
 pub fn Compaction.from_store(d: str) -> Compaction needs { std.sys.Fs } {
     let path = std.path.join(d, "compact.toml")
     let text = try {
@@ -41,12 +44,22 @@ pub fn Compaction.from_store(d: str) -> Compaction needs { std.sys.Fs } {
         if st.kind != std.sys.FileKind.File {
             return .Misconfigured("compact.toml must be a regular file.")
         }
+        if st.len > CONFIG_MAX {
+            return .Misconfigured("compact.toml exceeds $CONFIG_MAX bytes.")
+        }
         let data = std.bytes.Bytes.new()
         let _ = std.sys.Fs.read_at(fd, 0, st.len, mut data)?
         data.to_str()?
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => return .Off,
-        std.sys.IoError { kind, .. } => return .Misconfigured("Cannot read compact.toml: ${kind.message()}."),
+        std.sys.IoError { kind, .. } => {
+            if (try std.sys.Fs.stat(path)) is .Ok(st) {
+                if st.kind == .Symlink {
+                    return .Misconfigured("compact.toml must be a regular file, not a symbolic link.")
+                }
+            }
+            return .Misconfigured("Cannot read compact.toml: ${kind.message()}.")
+        }
         std.Malformed { .. } => return .Misconfigured("compact.toml must be UTF-8 text."),
     }
     parse_compaction(text)
@@ -57,17 +70,29 @@ priv fn key_location() -> str {
 }
 
 priv fn migration_notice() -> Option<str> needs { std.sys.Env } {
-    if std.sys.Env.var("BLOODMEM_COMPACT").is_some() || std.sys.Env.var("BLOODMEM_DEEPSEEK_API_KEY").is_some() {
+    if std.sys.Env.var_non_empty("BLOODMEM_COMPACT").is_some() || std.sys.Env.var_non_empty("BLOODMEM_DEEPSEEK_API_KEY").is_some() {
         return .Some("Unset BLOODMEM_COMPACT and BLOODMEM_DEEPSEEK_API_KEY. Use compact.toml in the memory directory and a private key file at ${key_location()}.")
     }
     .None
+}
+
+priv fn native_home(flavor: std.path.PathFlavor) -> str needs { std.sys.Env } {
+    if flavor == .Posix {
+        return std.sys.Env.var("HOME") ?? ""
+    }
+    if std.sys.Env.var_non_empty("USERPROFILE") is .Some(profile) {
+        return profile
+    }
+    let .Some(drive) = std.sys.Env.var_non_empty("HOMEDRIVE") else { return "" }
+    let .Some(path) = std.sys.Env.var_non_empty("HOMEPATH") else { return "" }
+    "$drive$path"
 }
 
 priv fn key_path(flavor: std.path.PathFlavor, home: str) -> str fails { AppError } {
     if flavor == .Windows {
         let prefix = std.path.parse_win_prefix(home)
         if !prefix.has_root || !std.path.has_win_prefix(home) || !std.path.win_prefix_is_complete(home, prefix) {
-            fail AppError { message: "Set USERPROFILE to an absolute Windows profile path for deepseek.key." }
+            fail AppError { message: "Set USERPROFILE or HOMEDRIVE and HOMEPATH to an absolute Windows profile path for deepseek.key." }
         }
         return std.path.join_in(flavor, home, r".bloodmem\deepseek.key")
     }
@@ -101,8 +126,7 @@ priv fn key_token(text: str) -> str fails { AppError } {
 priv fn read_key() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     // Use the native target even under Git Bash or a shell that overrides OS.
     let flavor = std.path.host_flavor()
-    let home = std.sys.Env.var(if flavor == .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
-    let path = key_path(flavor, home)?
+    let path = key_path(flavor, native_home(flavor))?
     let text = try {
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer { std.sys.Fs.close_quiet(move fd) }
@@ -110,7 +134,7 @@ priv fn read_key() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
         if st.kind != std.sys.FileKind.File {
             fail AppError { message: "${key_location()} must be a regular file." }
         }
-        if flavor == .Posix && st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+        if flavor == .Posix && (st.mode & 0o077u16) != 0u16 {
             fail AppError { message: "deepseek.key allows group or other access. Run chmod 600 ${key_location()}." }
         }
         let data = std.bytes.Bytes.new()

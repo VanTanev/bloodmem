@@ -140,13 +140,17 @@ priv fn cmd_init(d: str, me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
 }
 
 priv fn cmd_compact(d: str, me: str, cfg: Config, run: CompactRun) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
-    if migration_notice() is .Some(message) {
-        fail AppError { message: message }
+    if run == .Foreground {
+        if migration_notice() is .Some(message) {
+            write_stderr_line(message)
+        }
     }
     let compaction = Compaction.from_store(d)
     if compaction is .Misconfigured(why) {
         fail AppError { message: why.clone() }
     }
+    let pending = if compaction.is_on() { pending_count(d, log_len(d)?)? } else { 0 }
+    compaction.track(d, pending)
     if run == .Background && !(compaction is .Background) {
         return
     }
@@ -154,7 +158,7 @@ priv fn cmd_compact(d: str, me: str, cfg: Config, run: CompactRun) needs { std.s
         if run == .IfDue { return }
         fail AppError { message: compact_status(d, me, compaction)? }
     }
-    if pending_count(d, log_len(d)?)? > 0 {
+    if pending > 0 {
         run_compact(d, me, cfg, run)?
     } else if run == .Foreground {
         check_key(me)?
@@ -215,12 +219,12 @@ priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: b
     try {
         write_stdout_line("Saved as #$id.")?
         let compaction = Compaction.from_store(d)
-        if compaction.is_on() {
-            if pending_count(d, id + 1)? > 0 {
-                let _ = compaction.on_due(d)
+        let total = log_len(d)?
+        let _ = compaction.on_change(d, pending_count(d, total)?)
+        if !compaction.is_on() {
+            if next_nap(d, me, cfg, total, false)? is .Some(nap) {
+                write_stdout_line("\n$nap")?
             }
-        } else if next_nap(d, me, cfg, id + 1, false)? is .Some(nap) {
-            write_stdout_line("\n$nap")?
         }
     } catch {
         AppError { message } => fail AppError {
@@ -229,12 +233,14 @@ priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: b
     }
 }
 
-priv fn cmd_next_nap(d: str, me: str, cfg: Config) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
-    let prompt = next_nap(d, me, cfg, log_len(d)?, false)?
+priv fn cmd_next_nap(d: str, me: str, cfg: Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let total = log_len(d)?
+    Compaction.from_store(d).track(d, pending_count(d, total)?)
+    let prompt = next_nap(d, me, cfg, total, false)?
     write_stdout_line(prompt ?? "Nothing left to compress: 0 pending.")?
 }
 
-priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, check_only: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, check_only: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let total = log_len(d)?
     let id = "${blk.lo}-${blk.hi - 1}"
     if check_only {
@@ -258,6 +264,7 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, ch
     }
     let todo = pending_blocks(d, total, 1)?
     let .Some(first) = todo.get_cloned(0) else {
+        clear_markers(d)
         write_stdout_line("Nothing left to compress: 0 pending. Nothing was saved.")?
         return
     }
@@ -279,7 +286,11 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, ch
             }
         }
     }
-    let prompt = next_nap(d, me, cfg, total, true) catch {
+    let prompt = try {
+        let current = log_len(d)?
+        Compaction.from_store(d).track(d, pending_count(d, current)?)
+        next_nap(d, me, cfg, current, true)?
+    } catch {
         AppError { message } => fail AppError {
             message: "$id is saved, so do not save it again. The next compression could not be prepared: $message\nTo resume after that, run: $me nap",
         }
@@ -337,7 +348,7 @@ priv fn cmd_config(d: str, me: str, changes: [ConfigChange]) needs { std.sys.Env
     }
 }
 
-priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let id = "${blk.lo}-${blk.hi - 1}"
     let total = log_len(d)?
     if blk.hi > total {
@@ -349,8 +360,8 @@ priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.E
         count += level.count()
     }
     let compaction = Compaction.from_store(d)
-    if compaction.is_on() && !dry_run {
-        let _ = compaction.on_due(d)
+    if !dry_run {
+        let _ = compaction.on_change(d, pending_count(d, log_len(d)?)?)
     }
     if count == 0 {
         let next = if compaction.is_on() { "compact --status" } else { "nap" }
@@ -448,7 +459,7 @@ priv fn cmd_zoom(d: str, me: str, blk: Block) needs { std.sys.Env, std.sys.Fs, s
     write_stdout_line(std.text.join(out, "\n"))?
 }
 
-priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let content = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, path: ep } => fail io_app_error(std.sys.IoError { kind: kind, path: ep }, path),
         std.Malformed { .. } => fail AppError { message: "${redact(pretty_path(path))} is not UTF-8 text. Convert it, then import again." },
@@ -514,8 +525,8 @@ priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Env,
         write_stdout_line("Imported ${plural(out.len(), "memory")}, $range.")?
         let n = pending_count(d, log_len(d)?)?
         let compaction = Compaction.from_store(d)
+        let _ = compaction.on_change(d, n)
         if n > 0 && compaction.is_on() {
-            let _ = compaction.on_due(d)
             let next = if compaction is .Scheduled {
                 "The next scheduled run writes them. Check with $me compact --status."
             } else {

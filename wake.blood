@@ -280,6 +280,17 @@ priv fn too_small(me: str, task: Option<str>, sensitive: bool, cap: u64, needed:
     AppError { message: "--bytes $cap is too small: this wake needs at least $needed bytes. Run: ${wake_command(me, task, sensitive, .Some(needed))}" }
 }
 
+priv fn compaction_warnings(compaction: Compaction) -> Vec<str> needs { std.sys.Env } {
+    let warnings: Vec<str> = []
+    if compaction is .Misconfigured(why) {
+        warnings.push(why.clone())
+    }
+    if migration_notice() is .Some(message) {
+        warnings.push(message)
+    }
+    warnings
+}
+
 pub fn wake_text(
     d: str,
     me: str,
@@ -302,6 +313,9 @@ pub fn wake_text(
     let is_sens = req.sensitive || sensitive
     let again = wake_command(me, task, is_sens, req.bytes)
     let compaction = Compaction.from_store(d)
+    if !compaction.is_on() || now == 0 {
+        clear_markers(d)
+    }
     if total == 0 {
         if k > 1 {
             fail AppError { message: "No part $k: the memory has 1 part. Run: $again" }
@@ -313,10 +327,8 @@ pub fn wake_text(
                 fail too_small(me, task, is_sens, cap, text.len() + 1, config)
             }
         }
-        let warn: Option<str> = match compaction {
-            .Misconfigured(why) => .Some(why),
-            _ => .None,
-        }
+        let warnings = compaction_warnings(compaction)
+        let warn: Option<str> = if warnings.is_empty() { .None } else { .Some(std.text.join(warnings, "\n")) }
         return WakeOutput { text: text, warning: warn, handoff: .None }
     }
     let body = build_body(d, me, config, compaction, total, task, is_sens, k, again)?
@@ -465,8 +477,10 @@ pub fn wake_text(
     let last = first + rows - 1
     let text = "${frame.head(k, first, last)}\n${std.text.join(parts[k - 1], "\n")}\n${frame.foot(k, first, last)}"
     if k == parts.len() {
-        if compaction.is_on() && pending > 0 && !compaction.on_due(d) {
-            warnings.push("Could not start or track compaction. ${plural(pending, "summary")} due. Run: $me compact")
+        warnings.append_move(compaction_warnings(compaction))
+        let current = if now == total { pending } else { pending_count(d, now)? }
+        if !compaction.on_change(d, current) {
+            warnings.push("Could not start compaction. ${plural(current, "summary")} due. Run: $me compact")
         }
         let after: Option<str> = if notice is .Some(n) {
             .Some(n.full.clone())
@@ -478,9 +492,6 @@ pub fn wake_text(
         if after is .Some(tail) {
             let has_room = if output_cap is .Some(cap) { use_files || text.len() + tail.len() + 3 <= cap } else { true }
             text.push(if has_room { "\n\n$tail" } else { "\n\n$short_nap" })
-        }
-        if compaction is .Misconfigured(why) {
-            warnings.push(why)
         }
     }
     if body.search_error is .Some(message) {

@@ -75,6 +75,8 @@ BloodMem redacts text that looks like a credential, but the scanner can miss sec
 ### Choose how to run compaction
 
 Create `compact.toml` in the memory directory that `bmem init` reports.
+Use a regular UTF-8 file of at most 64 KiB, with an optional leading byte order mark.
+BloodMem rejects symbolic links to this file.
 Keep the existing `config` file for sizes.
 
 For sandboxed agents, use a host job outside the sandbox.
@@ -125,6 +127,7 @@ Replace the file atomically to rotate the key.
 Each new worker reads it once per drain.
 
 Remove the obsolete `BLOODMEM_COMPACT` and `BLOODMEM_DEEPSEEK_API_KEY` variables from the shell and job environment.
+BloodMem ignores their values and warns on stderr during the final part of `wake`, `compact`, and `compact --status` when either variable is nonempty.
 Run `bmem compact` on the host to write all due summaries.
 When none are due, this command sends a small request to check the key.
 
@@ -200,6 +203,7 @@ It reports a rejected key or an empty account immediately and an outage after 24
 If no worker holds the lock and no failure was recorded, `wake` warns after 30 minutes without progress.
 The modification time of the empty `.compact/pending` file records the first observation of work since the last progress.
 New notes and repeated launches leave that time unchanged.
+When BloodMem sees that compaction is off or all summaries are complete, it clears the timer and the last failure.
 
 ### Network access
 
