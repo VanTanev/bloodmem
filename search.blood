@@ -451,16 +451,25 @@ priv fn run_search_on_index(
 
     let scores: Map<u64, f64> = Map.new()
     let ident_hits: Vec<Vec<u64>> = Vec.with_capacity(terms.idents.len())
+    let literal_checked: Map<str, bool> = Map.new()
     let has_rare_ident = false
     for ident in terms.idents {
         let hits = idx.literal(ident, scope)?
         if hits.len() > 0 && hits.len() <= RARE_IDENT_HITS {
             has_rare_ident = true
         }
+        literal_checked.insert(ident.clone(), !hits.is_empty())
         ident_hits.push(move hits)
     }
     let bm25_weight = if has_rare_ident { BM25_WEIGHT_RARE_IDENT } else { BM25_WEIGHT }
-    let kw_hits = idx.keywords(terms.words.view_of(), scope)?
+    let kw_words = terms.words.clone()
+    for split in terms.camel_splits {
+        let has_lit = literal_checked.lookup(split.ident) ?? !idx.literal(split.ident, scope)?.is_empty()
+        if !has_lit && !idx.has_keyword(split.ident, scope)? && !kw_words.contains(split.phrase) {
+            kw_words.push(split.phrase.clone())
+        }
+    }
+    let kw_hits = idx.keywords(kw_words.view_of(), scope)?
     apply_ranked(kw_hits.view_of(), bm25_weight, 0.15, mut scores)
 
     let literal_count: u64 = 0
