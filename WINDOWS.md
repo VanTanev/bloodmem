@@ -90,7 +90,7 @@ To pipe text in PowerShell 5.1, first set `$OutputEncoding = [System.Text.UTF8En
 
 ## Build and test on Windows
 
-Requires Blood 0.0.22, Clang 16+, `lld-link`, Visual Studio Build Tools, and the Windows SDK:
+Requires Blood 0.0.23, Clang 16+, `lld-link`, Visual Studio Build Tools, and the Windows SDK:
 
 ```powershell
 blood pkg fetch

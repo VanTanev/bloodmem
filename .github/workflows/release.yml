@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.22"
+  BLOOD_VERSION: "0.0.23"
 
 jobs:
   build-linux-x86_64:
@@ -35,7 +35,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld musl-dev musl-tools
-          sh .github/scripts/install-blood.sh linux-x86_64 f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+          sh .github/scripts/install-blood.sh linux-x86_64 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
       - name: Build static musl binary
         run: |
           mkdir -p dist
@@ -63,7 +63,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld musl-dev musl-tools
-          sh .github/scripts/install-blood.sh linux-arm64 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+          sh .github/scripts/install-blood.sh linux-arm64 d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
       - name: Build static musl binary
         env:
           BLOOD_CPU: generic
@@ -90,7 +90,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Blood
-        run: sh .github/scripts/install-blood.sh macos-arm64 c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+        run: sh .github/scripts/install-blood.sh macos-arm64 f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
       - name: Build macOS arm64 binary
         run: |
           mkdir -p dist
@@ -142,7 +142,7 @@ jobs:
           $zip = Join-Path $env:RUNNER_TEMP $archive
           $root = Join-Path $env:RUNNER_TEMP "blood"
           Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$archive" -OutFile $zip
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "52292dd17861f8f33edab7b8f395e52487d184c5da01c6e2392d2cb2132cfbff") {
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc") {
             throw "SHA-256 mismatch for $archive"
           }
           Expand-Archive -Path $zip -DestinationPath $root

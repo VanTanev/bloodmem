@@ -412,7 +412,7 @@ Run `python3 tools/gen_credentials.py` to regenerate `credentials_generated.bloo
 
 ## Build from source
 
-Requires Blood 0.0.22 (`0d07ddcf89721ce27cff19f8a346029fc0f28937`) and Clang 16+:
+Requires Blood 0.0.23 (`f3fc22cb0beab5bef698feaf274a7d472deb61af`) and Clang 16+:
 
 ```sh
 blood pkg fetch
