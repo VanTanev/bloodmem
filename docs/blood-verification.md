@@ -45,7 +45,8 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Ignore future failure times and repair future pending times.
    With no active run or recorded failure, `wake` reports a stall after 30 minutes.
    It reports failures requiring action immediately and outages after 24 hours.
-   `tree_put_from` stores a summary only at the next slot, and only while both halves are still the text that was sent.
+   `tree_put_from` stores a summary only at the next slot, and only while both halves are still the text that was sent (or, for raw parents written by compaction, while both child slots are committed).
+   Compaction drains ready local joins without building large contexts or widening the initial single-request probe, isolates a blank or corrupt half or stepped context to its level and ancestors so newer unrelated notes still compact (and rechecks before reporting if repaired mid-run), and schedules HTTP waves in post-order `(hi, size)` with child-before-parent coverage and at most one block per starting offset per wave so consecutive levels reuse the same instruction-first `<input>` bullet prefix through size 256 (keeping stepped `<context>` summaries above size 256).
    `tree_drop` truncates the largest level first, so a kill halfway leaves no summary of dropped text.
    Text from the model passes `check_memory_text`, and memories pass `redact` before they are sent.
    With compaction on, `wake` never fails because a summary is missing.
