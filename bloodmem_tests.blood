@@ -1068,7 +1068,6 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
         assert(tree_put(d, 0, 256, "first 256 $pad")?)
         assert(tree_put(d, 256, 512, "second 256 $pad")?)
 
-        // Leaf and raw-context merges share the exact <context> prefix for lo=0 across sizes 2..256.
         let prev_body = ""
         for hi in [2u64, 4u64, 8u64, 16u64, 32u64, 256u64] {
             let .Some(job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
@@ -1087,7 +1086,6 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
             prev_body = body
         }
 
-        // Nonzero start index shares prefixes across leaf and merge levels too.
         let .Some(j16_2) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 18 })? else { assert(false); return }
         let .Some(j16_16) = job_from_block(d, "bmem", cfg, Block { lo: 16, hi: 32 })? else { assert(false); return }
         let t16_2 = format_task(j16_2, cfg)
@@ -1096,20 +1094,17 @@ test "compaction jobs share exact context prefixes across leaf and merge levels"
         assert(t16_2.starts_with("<context>\n#16 2026-01-01 item 16"))
         assert(t16_16.starts_with(t16_2[0..c2]))
 
-        // Retries append after the identical task prefix.
         let base_retry = t16_2.clone()
         j16_2.too_long.push(std.text.repeat("x", 300))
         let retry_task = format_task(j16_2, cfg)
         assert(retry_task.starts_with(base_retry) && retry_task.contains("Too long:") && retry_task.contains("| <- LIMIT"))
 
-        // Merge block > 256 (size 512): caps context at 256 entries from TREE/2 (step = 512 / 256 = 2).
         let .Some(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(j512.context.len() == 256)
         let t512 = format_task(j512, cfg)
         assert(t512.starts_with("<context>\n#0-1: pair 0") && t512.contains("#510-511: pair 255"))
         assert(t512.contains("<merge>\n- #0-255: first 256") && t512.contains("- #256-511: second 256"))
 
-        // Missing stepped TREE/2 returns None; blank stepped TREE/2 fails with repair order.
         let p2 = tree_path(d, 2)
         let raw2 = std.sys.Fs.read(p2)?
         let blank2 = raw2.clone()
@@ -1159,7 +1154,6 @@ test "short joins keep plain text and malformed dates redact in leaf context" {
 }
 
 test "cache-aware wave planner preserves prefix reuse and tree invariants" {
-    // 8-note counterexample: wave 3 must not pick 0-7 while 4-7 is blocked by lo=4 collision.
     let h8: Vec<u64> = [0, 0, 0]
     let w1 = plan_compact_wave(8, h8.view_of(), 1)
     assert(w1.len() == 1 && w1[0] == Block { lo: 0, hi: 2 })
@@ -1174,7 +1168,6 @@ test "cache-aware wave planner preserves prefix reuse and tree invariants" {
     let w4 = plan_compact_wave(8, h8.view_of(), 8)
     assert(w4.len() == 2 && w4[0] == Block { lo: 4, hi: 8 } && w4[1] == Block { lo: 0, hi: 8 })
 
-    // Missing stepped TREE/2 blocks size 512 even when TREE/256 has both halves.
     let h512: Vec<u64> = [255, 128, 64, 32, 16, 8, 4, 2, 0]
     let w512 = plan_compact_wave(512, h512.view_of(), 16)
     assert(w512.len() == 1 && w512[0] == Block { lo: 510, hi: 512 })
@@ -1182,7 +1175,6 @@ test "cache-aware wave planner preserves prefix reuse and tree invariants" {
     let w512_ok = plan_compact_wave(512, h512.view_of(), 16)
     assert(w512_ok.len() == 1 && w512_ok[0] == Block { lo: 0, hi: 512 })
 
-    // Simulate full drains across totals and widths; verify contiguity, coverage, unique lo, and exact write count.
     for total in [0u64, 1u64, 2u64, 3u64, 5u64, 8u64, 13u64, 16u64, 32u64, 64u64, 100u64, 256u64, 512u64] {
         for max_w in [1u64, 2u64, 4u64, 16u64] {
             let have: Vec<u64> = []

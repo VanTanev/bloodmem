@@ -165,9 +165,6 @@ priv struct Job {
     line: Option<str>,
 }
 
-/// Finest ground-truth slice for a block, capped at `CONTEXT_LINES_MAX` lines.
-/// Uses raw `LOG.txt` up to 256 memories and steps up to `TREE[size / 256]` above that.
-/// Returns `.None` if a stepped context entry is missing; fails if one is blank.
 priv fn context_lines(d: str, me: str, blk: Block) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let lines: Vec<str> = []
     let size = blk.hi - blk.lo
@@ -192,7 +189,6 @@ priv fn context_lines(d: str, me: str, blk: Block) -> Option<Vec<str>> needs { s
     .Some(lines)
 }
 
-/// `None` while a required half or stepped context entry is not yet stored.
 priv fn job_from_block(d: str, me: str, cfg: Config, blk: Block) -> Option<Job> needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let halves: Vec<str> = []
     let sources: Vec<str> = []
@@ -217,7 +213,6 @@ priv fn job_from_block(d: str, me: str, cfg: Config, blk: Block) -> Option<Job> 
             }
         }
     }
-    // Sources that fit one line together need no model, and lose nothing.
     let joined = std.text.join(sources, " | ")
     let line = (try check_memory_text(joined, cfg)).ok()
     let context: Vec<str> = if line is .Some(_) {
@@ -255,7 +250,6 @@ Don't count characters, bytes or letters in your reasoning, and don't revise dra
 """
 
 priv fn format_task(j: Job, cfg: Config) -> str {
-    // 280 bytes hold 26 to 32 words of the names, paths and ids that memories are full of.
     let low = std.num.max(cfg.entry_chars * 26 / 280, 1)
     let high = std.num.max(cfg.entry_chars * 32 / 280, 2)
     let ctx = "<context>\n${std.text.join(j.context, "\n")}\n</context>"
@@ -642,10 +636,6 @@ priv fn level_counts(d: str, total: u64) -> Vec<u64> needs { std.sys.Env, std.sy
     have
 }
 
-/// Selects up to `width` ready blocks in post-order `(hi, size)` while reserving each
-/// start index `lo` at most once per wave so same-start ancestors reuse the KV prefix.
-/// Raw parents may follow children planned earlier in the wave; merges and stepped
-/// contexts require committed entries on disk.
 priv fn plan_compact_wave(total: u64, have: [u64], width: u64) -> Vec<Block> {
     let planned: Vec<u64> = []
     for c in have {
@@ -700,8 +690,6 @@ priv fn plan_compact_wave(total: u64, have: [u64], width: u64) -> Vec<Block> {
     batch
 }
 
-/// Commits ready zero-call joins at each level's next append slot before sending HTTP
-/// work, so local joins never widen the initial authentication probe or consume `lo`.
 priv fn drain_local_joins(d: str, me: str, cfg: Config) -> u64 needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     let stored: u64 = 0
     while true {

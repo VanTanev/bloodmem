@@ -2631,7 +2631,6 @@ def compact_behind():
 
 
 def compact_cache_schedule():
-    # 1. Wave ordering, same-lo separation, distinct-lo overlap, and exact shared <context> prefix.
     lab = CompactLab()
     lab.seed(8)
     expected_waves = [{(0, 1)}, {(2, 3), (0, 3)}, {(4, 5), (6, 7)}, {(4, 7), (0, 7)}]
@@ -2676,7 +2675,6 @@ def compact_cache_schedule():
     check(p03.startswith(p01) and p07.startswith(p03), "same-lo blocks did not share exact <context> prefix")
     lab.close()
 
-    # 2. Middle-slot outage with a successful later slot in the same wave commits neither out-of-order slot.
     lab = CompactLab()
     lab.seed(8)
     fail_once = [True]
@@ -2693,7 +2691,6 @@ def compact_cache_schedule():
     r = lab.run("compact")
     check(r.returncode == 0 and not lab.due() and not lab.wrong() and "Trying again in 2 s." in r.stdout,
           "middle-slot outage recovery failed: %s %s" % (r.stdout, r.stderr))
-    # Also verify hard failure mid-wave (401 on 4-5 while 6-7 returns 200) leaves 6-7 uncommitted.
     lab.run("forget", "4-5")
     lab.server.on_request = None
     lab.server.seen.clear()
@@ -2712,7 +2709,6 @@ def compact_cache_schedule():
           "middle-slot 401 wrote out-of-order sibling: rc=%d tree2=%d due=%d" % (r.returncode, tree2_recs, lab.due()))
     lab.close()
 
-    # 3. Local joins before an HTTP refusal must not widen the initial 1-request probe.
     lab = CompactLab("401")
     for i in range(6):
         lab.run("note", "short fact %d %s" % (i, "x" * 100))
@@ -2722,7 +2718,6 @@ def compact_cache_schedule():
           "local joins widened 401 probe: tree2=%d requests=%d" % (tree2_recs, len(lab.server.seen)))
     lab.close()
 
-    # 4. Concurrent forget racing a raw parent (0-3) must not publish 0-3 without committed children.
     lab = CompactLab()
     lab.seed(4)
     gated = threading.Event()
@@ -2753,7 +2748,6 @@ def compact_cache_schedule():
     check(len(parent_asks) >= 2, "raw parent 0-3 was stored across a forget of 0-1")
     lab.close()
 
-    # 5. Killing after a mixed-level wave leaves every published parent zoomable before restart.
     lab = CompactLab()
     lab.seed(16)
     seen_wave3 = threading.Event()
