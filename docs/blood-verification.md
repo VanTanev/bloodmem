@@ -30,12 +30,31 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Pure-Blood 6-layer 384-dim BERT embeddings (`bert.blood`, model tag `mdbr-leaf-ir-blood-v1:<size>`) use exact `i32` `MatMulInteger` accumulation via `std.simd.i16x16.madd`, matching Python `onnxruntime` within `>= 0.99` cosine similarity on x86-64 AVX2 (where ORT's own `vpmaddubsw` saturation shifts embeddings by ~0.005 cosine between optimization levels).
 6. **Zero leaked SQLite handles.**
    Every `SqliteDb`, `SqliteStmt`, and `SearchIndex` handle is `linear` and consumed via `defer` or explicit close on every normal and error exit path.
+7. **Synchronous compaction preserves valid summaries.**
+   `note`, `wake`, `import` and `forget` read user policy and track pending work without starting processes, reading the key or contacting an endpoint.
+   Bare `compact` succeeds without credentials or network access when off, idle or already running.
+   The drain rechecks the count under the lock before loading the key.
+   `compact --status` is read-only and stays local without reading the key or modifying markers, and `compact --check` probes the endpoint without sending memories, taking the lock or writing summaries.
+   Setting `enabled = false` (or omitting it) always disables compaction even if other `[compact]` fields have wrong types.
+   The modification time of `.compact/pending` tracks the first observation of work since the last progress.
+   Repeated observations preserve the time unless it lies in the future.
+   Turning compaction off or finishing all work clears both `.compact/pending` and `.compact/failed`.
+   A read-only store can prevent tracking without blocking `wake`.
+   One run per store holds `.compact/lock`, and the operating system releases it when the process exits.
+   The work list is the gap between `LOG.txt` and `TREE/`, so nothing else has to survive a kill.
+   Ignore future failure times and repair future pending times.
+   With no active run or recorded failure, `wake` reports a stall after 30 minutes.
+   It reports failures requiring action immediately and outages after 24 hours.
+   `tree_put_from` stores a summary only at the next slot, and only while both halves are still the text that was sent.
+   `tree_drop` truncates the largest level first, so a kill halfway leaves no summary of dropped text.
+   Text from the model passes `check_memory_text`, and memories pass `redact` before they are sent.
+   With compaction on, `wake` never fails because a summary is missing.
 
 ## Verification layers
 
 - **Contracts (`requires` and `ensures`)** guard dyadic cover bounds and record padding alignment.
 - **Native Blood tests (`bloodmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `dyn_quantize_u8`, `layer_norm_inplace`, `matmul_q8` SIMD vs scalar reference, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild, typo correction, identifier, recency and score-floor ranking, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
-- **Black-box CLI suite (`python3 test.py --bin target/bmem`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, `~/.bloodmem` and `~/.optmem` fallback precedence, symlinked `PATH` tool path (skipping directories and non-executable files), stdout write failure exit status, multibyte stdin truncation, Unicode/spaces paths, and real-model hybrid search when `BLOODMEM_MODELS` or `OPTMEM_MODELS` is set.
+- **Black-box CLI suite (`python3 test.py --bin target/bmem`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, `~/.bloodmem` and `~/.optmem` fallback precedence, symlinked `PATH` tool path (skipping directories and non-executable files), stdout write failure exit status, multibyte stdin truncation, Unicode/spaces paths, synchronous compaction against a loopback Chat Completions server (isolated profiles, optional keys, base paths, request fields, probes, contention, refusals, outages, clock skew, bad replies, process death and a `forget` during a request), and real-model hybrid search when `BLOODMEM_MODELS` or `OPTMEM_MODELS` is set.
 - **Generator checks** (`python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`) verify both generated Blood files match their pinned upstream definitions (`gen_unicode_bert.py` pins Unicode `16.0.0`, requiring Python 3.14+).
 
 ## Running checks

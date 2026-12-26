@@ -284,7 +284,7 @@ test "tree reads distinguish missing, partial, blank and written summaries durin
         assert(tree_get(d, "bmem", 0, 2)? is .Missing)
         std.sys.write_text(tree_path(d, 2), "partial")?
         assert(tree_get(d, "bmem", 0, 2)? is .Missing)
-        let missing = try { build_body(d, "bmem", cfg, 2, .None, false, 0, "bmem wake")? }
+        let missing = try { build_body(d, "bmem", cfg, .Off, 2, .None, false, 0, "bmem wake")? }
         let .Err(AppError { message }) = missing else {
             fail AppError { message: "wake accepted a partial summary" }
         }
@@ -296,7 +296,7 @@ test "tree reads distinguish missing, partial, blank and written summaries durin
             fail AppError { message: "a blank summary hid pending compressions" }
         }
         assert(prompt.starts_with("Cannot wake: the memory context needs #0-1, which is not compressed yet."))
-        let blank = try { build_body(d, "bmem", cfg, 2, .None, false, 0, "bmem wake")? }
+        let blank = try { build_body(d, "bmem", cfg, .Off, 2, .None, false, 0, "bmem wake")? }
         assert(blank is .Err(AppError { message: "The summary of #0-1 is blank. Run: bmem forget --dry-run 0-1\nThen run: bmem forget 0-1" }))
         std.sys.Fs.write(tree_path(d, 2), pad_record("café", TREE_REC)?)?
         assert(tree_get(d, "bmem", 0, 2)? == .Present("café"))
@@ -822,9 +822,9 @@ test "config distinguishes an explicit default value from a reset" {
     assert(changes[1].value == .ResetDefault)
 }
 
-test "the command table lists nine commands, and each parses its own examples" {
+test "the command table lists ten commands, and each parses its own examples" {
     let table = command_table()
-    assert(table.len() == 9)
+    assert(table.len() == 10)
     for spec in table {
         for args in spec.examples {
             let parsed = try { parse_command(args.view_of(), "bmem")? }
@@ -886,5 +886,204 @@ test "a date scope limits candidates, counts, and frequencies" {
         let skip: Set<u64> = Set.new()
         skip.insert(0)
         assert(search_memories(d, "proxy", IdScope.all(251), 5, skip, false)?.searched_count == 250)
+    }
+}
+
+test "only an enabled compact table with explicit URL and model permits uploads" {
+    for doc in ["", "other = 3", "enabled = true", "[compact]", "[compact]\nenabled=false",
+                "[compact]\nenabled=false\nurl=[]\nmodel=false\nreasoning_effort={}"] {
+        assert(parse_compaction(doc) is .Off)
+    }
+    let doc = "[compact]\nenabled=true\nurl='https://example.org/api/v1/'\nmodel='test'\n"
+    assert(parse_compaction("\u{feff}$doc") is .On(_))
+    assert(parse_compaction("\u{feff}\u{feff}$doc") is .Misconfigured(_))
+    let parsed = parse_compaction("unknown=3\n${doc}extra=[1]\nreasoning_effort='low'\n[future]\nx=true")
+    let .On(endpoint) = parsed else { assert(false); return }
+    assert(endpoint.model == "test" && endpoint.url == "https://example.org/api/v1/chat/completions")
+    assert(endpoint.reasoning_effort == .Some("low"))
+    for bad in ["x =", "compact=3", "[[compact]]", "compact.enabled=3"] {
+        assert(parse_compaction(bad) is .Misconfigured(_))
+    }
+    for bad in ["", "url='https://example.org'", "model='x'", "url='https://example.org'\nmodel='  '", "url=''\nmodel='m'",
+                "url=[]\nmodel='m'", "url='https://example.org'\nmodel=false"] {
+        assert(parse_compaction("[compact]\nenabled=true\n$bad") is .Misconfigured(_))
+    }
+    assert(parse_compaction("[compact]\nenabled=true\nmodel='m'") is .Misconfigured("In config.toml, compact.url must be a non-empty string."))
+    for bad in ["https://example.org/v1/../x", "https://example.org/v1/%2e%2e/x", "https://example.org/v1/./x", "http://127.0.0.1:8080/a/%2E/b"] {
+        assert(completions_url(bad).is_none())
+    }
+    for bad in ["false", "{}", "''", "'  '", "'\u{a0}'"] {
+        assert(parse_compaction("${doc}reasoning_effort=$bad") is .Misconfigured(_))
+    }
+    assert(parse_command(["compact"], "bmem")? is .Compact(.Drain))
+    assert(parse_command(["compact", "--check"], "bmem")? is .Compact(.Check))
+    assert(parse_command(["compact", "--status"], "bmem")? is .Compact(.Status))
+    assert((try parse_command(["compact", "--status", "--check"], "bmem")).is_err())
+    assert((try parse_command(["compact", "extra"], "bmem")).is_err())
+}
+
+test "Windows key lookup ignores HOME and falls back to both native home components" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", r"C:\Wrong")
+        std.sys.Env.Test.set("HOMEDRIVE", "D:")
+        assert(native_home(.Windows).is_empty())
+        std.sys.Env.Test.set("HOMEPATH", r"\Users\Me")
+        assert(settings_dir(.Windows, native_home(.Windows))?.replace("\\", "/") == "D:/Users/Me/.bloodmem")
+        std.sys.Env.Test.set("USERPROFILE", r"C:\Preferred")
+        assert(native_home(.Windows) == r"C:\Preferred")
+        std.sys.Env.Test.set("USERPROFILE", "")
+        std.sys.Env.Test.set("HOMEDRIVE", "")
+        assert(native_home(.Windows).is_empty())
+    }
+}
+
+test "network failures report only the curl exit code and transient HTTP codes retry as outages" {
+    let out = std.sys.Output { status: .Code { code: 60 }, stdout: "private response", stderr: "private diagnostic" }
+    assert(read_answer(out) is .Failed(.Outage("The compaction endpoint could not be reached (curl exit 60). A sandbox without network access has the same effect.")))
+    for code in ["408", "425", "429", "500", "520", "522", "524", "529"] {
+        let resp = std.sys.Output { status: .Code { code: 0 }, stdout: "body\n$code", stderr: "" }
+        assert(read_answer(resp) is .Failed(.Outage(_)))
+    }
+    for code in ["400", "403", "404", "301"] {
+        let resp = std.sys.Output { status: .Code { code: 0 }, stdout: "body\n$code", stderr: "" }
+        assert(read_answer(resp) is .Failed(.NeedsPerson(_)))
+    }
+}
+
+test "a drain that finds work already settled clears both markers before reading the key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-drain-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(compact_dir(d))?
+        std.sys.write_text(pending_path(d), "")?
+        std.sys.write_text(failed_path(d), "stale")?
+        let endpoint = Endpoint { url: "https://example.org/chat/completions", model: "test", reasoning_effort: .None }
+        assert(drain_and_record(d, "bmem", Config {}, endpoint).is_none())
+        assert(!std.sys.Fs.exists(pending_path(d))?)
+        assert(!std.sys.Fs.exists(failed_path(d))?)
+    }
+}
+
+test "key file requires a native absolute home and one ASCII token" {
+    assert(settings_dir(.Posix, "/home/user")? == "/home/user/.config/bloodmem")
+    assert(settings_dir(.Windows, r"C:\Users\Me")?.replace("\\", "/") == "C:/Users/Me/.bloodmem")
+    for path in ["", "relative", r"C:relative", r"\rooted"] {
+        assert((try settings_dir(.Windows, path)).is_err())
+        assert((try settings_dir(.Posix, path)).is_err())
+    }
+    for text in ["key", "key\n", "\u{feff}key\r\n"] {
+        assert(key_token(text)? == "key")
+    }
+    for text in ["", "\n", "\u{feff}\r\n", "\u{feff}\u{feff}key", "key ", " key", "key\r", "key\n\n", "key\t", "clé", "key\u{7f}"] {
+        assert((try key_token(text)).is_err())
+    }
+}
+
+test "Chat Completions preserves base paths and only accepts safe authorities" {
+    for base in ["https://api.deepseek.com", "https://api.deepseek.com/v1", "https://openrouter.ai/api/v1", "https://host:443/foo", "http://127.0.0.1:8080/v1", "http://[::1]:9"] {
+        let expected = "$base/chat/completions"
+        for url in [base.clone(), "$base/", expected.clone(), "$expected/"] {
+            assert(completions_url(url) == .Some(expected.clone()))
+        }
+    }
+    assert(completions_url("http://localhost:80/v1") == .Some("http://127.0.0.1:80/v1/chat/completions"))
+    for url in ["", "https://", "https:///v1", "https://a@b", "https://a:", "https://a:0", "https://a:65536", "https://a:-1", "https://a:1:2", "https://.example", "https://[::1]x", "http://127.0.0.1.evil.example", "http://127.0.0.1:1@evil.example", "http://[::1]:65536", "http://localhost:0", "http://localhost:1\nurl = evil", "http://localhost:{80,81}", "http://example.org", "ftp://x"] {
+        assert(completions_url(url) is .None)
+    }
+    for bad in [" ", "\t", "\r", "\n", "\u{0}", "\u{7f}", "\u{a0}", "'", "\"", "\\", "[", "]", "{", "}", "?", "#"] {
+        assert(completions_url("https://a/v${bad}1") is .None)
+        assert(completions_url("http://localhost/v${bad}1") is .None)
+    }
+}
+
+test "loopback curl bypasses proxies and omits absent authorization and reasoning" {
+    let endpoint = Endpoint { url: "http://127.0.0.1/chat/completions", model: "test", reasoning_effort: .None }
+    let body = chat_body(endpoint, "system", "task")
+    assert(!body.contains("thinking") && !body.contains("reasoning_effort"))
+    let client = Compactor { key: .None, endpoint: endpoint }
+    let config = curl_config(client, body)
+    assert(config.contains("noproxy = \"*\"") && !config.contains("Authorization"))
+}
+
+test "tighten shrinks small compaction overflows losslessly without mutating protected tokens" {
+    // Already fits: returned unchanged, including Unicode punctuation and formatting.
+    let fits = "Keep **bold** — `code`, /srv/app."
+    assert(tighten(fits, fits.len()) == .Some(fits))
+
+    // Too far over the limit (> 32 bytes): skipped so the model rewrites cleanly.
+    let too_far = std.text.repeat("a, ", 20)
+    assert(tighten(too_far, too_far.len() - 33) is .None)
+
+    // Step 1: Unicode punctuation to ASCII stops as soon as it fits, leaving later formatting alone.
+    let uni = "Rule — use `foo` → bar; **keep**."
+    assert(tighten(uni, uni.len() - 3) == .Some("Rule - use `foo` -> bar; **keep**."))
+
+    // Steps 2-5: bold, backticks, arrows, slashes, hyphens, and trailing period (not ellipsis).
+    let fmt = "**Rule**: `cfg` -> x / y - z."
+    assert(tighten(fmt, fmt.len() - 12) == .Some("Rule: cfg->x/y-z."))
+    assert(tighten(fmt, fmt.len() - 13) == .Some("Rule: cfg->x/y-z"))
+    let ell = "Wait; keep..."
+    assert(tighten(ell, ell.len() - 1) == .Some("Wait;keep..."))
+
+    // Right-to-left space trimming takes only the bytes needed in priority order (; , ( :).
+    let punct = "a: b (c), d; e; f"
+    assert(tighten(punct, punct.len() - 1) == .Some("a: b (c), d; e;f"))
+    assert(tighten(punct, punct.len() - 3) == .Some("a: b (c),d;e;f"))
+    assert(tighten(punct, punct.len() - 5) == .Some("a:b(c),d;e;f"))
+    assert(tighten(punct, punct.len() - 6) is .None)
+
+    // Protected tokens (quoted strings, URLs, paths, name:line) stay intact even under tightening.
+    // The comma after a URL stays inside `https?://\S+`, so the space separating it from the next token stays too.
+    let prot = "Set \"a — b; c, d\" at https://x.test/a/b, ~/p/a-b, /srv/app, src/a/b.ts, main:10-20; end."
+    let want = "Set \"a — b; c, d\" at https://x.test/a/b, ~/p/a-b,/srv/app,src/a/b.ts,main:10-20;end"
+    assert(tighten(prot, want.len()) == .Some(want))
+
+    // Curly quotes normalize first, then the resulting quoted string stays protected from space stripping.
+    let curly = "Say \u{201c}a; b\u{201d}; ok."
+    assert(tighten(curly, curly.len() - 6) == .Some("Say \"a; b\";ok"))
+}
+
+test "merge compaction jobs attach bounded ground-truth context alongside the two halves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodmem-ctx-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
+        let d = tmp.path()
+        std.sys.Fs.make_dir_all(tree_dir(d))?
+        let cfg = load_config(d)?
+
+        // 512 long memories so neither size-32 nor size-512 halves join without a model.
+        let entries: Vec<PendingEntry> = []
+        let pad = std.text.repeat("detail ", 25)
+        for i in 0..512 {
+            entries.push(PendingEntry { date: "2026-01-01", text: "item $i $pad" })
+        }
+        let _ = log_append(d, entries.view_of())?
+        for k in 0..256 {
+            assert(tree_put(d, k * 2, k * 2 + 2, "pair $k $pad")?)
+        }
+        assert(tree_put(d, 0, 16, "first sixteen $pad")?)
+        assert(tree_put(d, 16, 32, "second sixteen $pad")?)
+        assert(tree_put(d, 0, 256, "first 256 $pad")?)
+        assert(tree_put(d, 256, 512, "second 256 $pad")?)
+
+        // Leaf/raw block (<= 16): uses <input> only, no <context> or <merge>.
+        let .Some(j16) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 16 })? else { assert(false); return }
+        let t16 = format_task(j16, cfg)
+        assert(t16.contains("<input>") && !t16.contains("<context>") && !t16.contains("<merge>"))
+
+        // Merge block <= 256 (size 32): attaches all 32 raw LOG.txt notes as <context> + both halves in <merge>.
+        let .Some(j32) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 32 })? else { assert(false); return }
+        assert(j32.context.len() == 32)
+        let t32 = format_task(j32, cfg)
+        assert(t32.contains("<context>\n#0 2026-01-01 item 0") && t32.contains("#31 2026-01-01 item 31"))
+        assert(t32.contains("<merge>\n- #0-15: first sixteen") && t32.contains("- #16-31: second sixteen"))
+
+        // Merge block > 256 (size 512): caps context at 256 entries from TREE/2 (step = 512 / 256 = 2).
+        let .Some(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        assert(j512.context.len() == 256)
+        let t512 = format_task(j512, cfg)
+        assert(t512.contains("<context>\n#0-1: pair 0") && t512.contains("#510-511: pair 255"))
+        assert(t512.contains("<merge>\n- #0-255: first 256") && t512.contains("- #256-511: second 256"))
     }
 }

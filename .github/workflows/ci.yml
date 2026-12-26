@@ -49,8 +49,8 @@ jobs:
           git diff --exit-code -- package.lock
           blood load .
           blood check --all-errors
-          blood lint main.blood cover.blood store.blood credentials.blood credentials_generated.blood query.blood sqlite.blood wordpiece.blood wordpiece_unicode.blood bert.blood search.blood bloodmem_tests.blood
-          blood lint --dead --entry bloodmem.main main.blood cover.blood store.blood credentials.blood credentials_generated.blood query.blood sqlite.blood wordpiece.blood wordpiece_unicode.blood bert.blood search.blood
+          blood lint main.blood cli.blood wake.blood recall.blood handoff.blood shell.blood compact.blood compact_config.blood store.blood cover.blood credentials.blood credentials_generated.blood query.blood search.blood sqlite.blood bert.blood wordpiece.blood wordpiece_unicode.blood bloodmem_tests.blood
+          blood lint --dead --entry bloodmem.main main.blood cli.blood wake.blood recall.blood handoff.blood shell.blood compact.blood compact_config.blood store.blood cover.blood credentials.blood credentials_generated.blood query.blood search.blood sqlite.blood bert.blood wordpiece.blood wordpiece_unicode.blood
           blood test --show-output
 
       - name: Build release binary and run black-box CLI suite

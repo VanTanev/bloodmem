@@ -24,7 +24,7 @@ BloodMem enforces `blood-lint.json` in CI and local checks:
 ## Modules, types, and naming
 
 1. **Keep one namespace.**
-   Group BloodMem modules under `bloodmem` (`main`, `shell`, `cli`, `handoff`, `wake`, `recall`, `cover`, `store`, `credentials`, `query`, `sqlite`, `wordpiece`, `bert`, `search`).
+   Group BloodMem modules under `bloodmem` (`main`, `shell`, `cli`, `handoff`, `wake`, `recall`, `cover`, `store`, `compact`, `compact_config`, `credentials`, `query`, `sqlite`, `wordpiece`, `bert`, `search`).
    Mark exported declarations and fields `pub` and internal helpers `priv`.
 2. **Decode once at the boundary.**
    Parse CLI arguments, config knobs, block IDs (`lo-hi`), fixed-width records, and ONNX tensor metadata into checked domain types on entry.
@@ -60,3 +60,10 @@ BloodMem enforces `blood-lint.json` in CI and local checks:
 9. **Use `std.crypto.sha1` only for cache sync.**
    The last-record SHA-1 digest in `.search/index.sqlite` detects log replacement and carries no security authority.
    Do not use unaudited Blood crypto or TLS primitives for authentication, encryption, or signing.
+   Only a due `compact` run and `compact --check` may read `compact.key` and invoke the system's `curl`.
+   Pass URL, headers and body on stdin, with curl's default configuration disabled.
+10. **Separate user settings from the memory store.**
+    Read `[compact]` from the native profile's `config.toml` and require both a URL and a model before sending memory text.
+    Open both settings files without following links or blocking on FIFOs and check the opened descriptors.
+    Require a private key for HTTPS and send it on loopback HTTP only when present.
+    Keep local commands synchronous and let the host schedule bare `compact`.

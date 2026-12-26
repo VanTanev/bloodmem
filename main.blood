@@ -130,10 +130,43 @@ priv fn cmd_init(d: str, me: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio
         write_stdout_line("Found $pd: ${plural(log_len(d)?, "memory")}.")?
     }
     write_stdout_line("Sizes live in $pd/config; the defaults are fine.")?
+    if !Compaction.from_user().is_on() {
+        write_stdout_line("Optional: configure [compact] in ${settings_location("config.toml")}. See: $me compact --help")?
+    }
     write_stdout_line("")?
     write_stdout_line("Paste this at the top of your agent's AGENTS.md (or CLAUDE.md), done:")?
     write_stdout_line("")?
     write_stdout_line(setup_template(me, pd, cfg))?
+}
+
+priv fn cmd_compact(run: CompactRun, me: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let compaction = Compaction.from_user()
+    if run is .Status {
+        write_stdout_line(compact_status(locate_store(me)?, me, compaction)?)?
+        return
+    }
+    let endpoint = match move compaction {
+        .On(e) => e,
+        .NoHome(why) | .Misconfigured(why) => fail AppError { message: why },
+        .Off => {
+            let off = "Compaction is off. Configure [compact] in ${settings_location("config.toml")}."
+            if run is .Check {
+                fail AppError { message: off }
+            }
+            if (try locate_store(me)) is .Ok(d) {
+                clear_markers(d)
+            }
+            write_stdout_line(off)?
+            return
+        }
+    }
+    if run is .Check {
+        check_endpoint(endpoint)?
+        write_stdout_line("The compaction endpoint responded successfully.")?
+        return
+    }
+    let d = locate_store(me)?
+    run_compact(d, me, load_config(d)?, endpoint)?
 }
 
 priv fn cmd_wake(d: str, me: str, cfg: Config, req: WakeRequest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, SqliteNative } fails { AppError } {
@@ -180,8 +213,13 @@ priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: b
     let id = log_append(d, entries.view_of())?
     try {
         write_stdout_line("Saved as #$id.")?
-        if next_nap(d, me, cfg, id + 1, false)? is .Some(nap) {
-            write_stdout_line("\n$nap")?
+        let compaction = Compaction.from_user()
+        let total = log_len(d)?
+        compaction.track(d, pending_count(d, total)?)
+        if !compaction.is_on() {
+            if next_nap(d, me, cfg, total, false)? is .Some(nap) {
+                write_stdout_line("\n$nap")?
+            }
         }
     } catch {
         AppError { message } => fail AppError {
@@ -190,12 +228,14 @@ priv fn cmd_note(d: str, me: str, cfg: Config, source: TextSource, check_only: b
     }
 }
 
-priv fn cmd_next_nap(d: str, me: str, cfg: Config) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
-    let prompt = next_nap(d, me, cfg, log_len(d)?, false)?
+priv fn cmd_next_nap(d: str, me: str, cfg: Config) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    let total = log_len(d)?
+    Compaction.from_user().track(d, pending_count(d, total)?)
+    let prompt = next_nap(d, me, cfg, total, false)?
     write_stdout_line(prompt ?? "Nothing left to compress: 0 pending.")?
 }
 
-priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, check_only: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, check_only: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let total = log_len(d)?
     let id = "${blk.lo}-${blk.hi - 1}"
     if check_only {
@@ -219,6 +259,7 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, ch
     }
     let todo = pending_blocks(d, total, 1)?
     let .Some(first) = todo.get_cloned(0) else {
+        clear_markers(d)
         write_stdout_line("Nothing left to compress: 0 pending. Nothing was saved.")?
         return
     }
@@ -240,7 +281,11 @@ priv fn cmd_nap(d: str, me: str, cfg: Config, blk: Block, source: TextSource, ch
             }
         }
     }
-    let prompt = next_nap(d, me, cfg, total, true) catch {
+    let prompt = try {
+        let current = log_len(d)?
+        Compaction.from_user().track(d, pending_count(d, current)?)
+        next_nap(d, me, cfg, current, true)?
+    } catch {
         AppError { message } => fail AppError {
             message: "$id is saved, so do not save it again. The next compression could not be prepared: $message\nTo resume after that, run: $me nap",
         }
@@ -298,7 +343,7 @@ priv fn cmd_config(d: str, me: str, changes: [ConfigChange]) needs { std.sys.Env
     }
 }
 
-priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let id = "${blk.lo}-${blk.hi - 1}"
     let total = log_len(d)?
     if blk.hi > total {
@@ -309,8 +354,13 @@ priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.E
     for level in levels {
         count += level.count()
     }
+    let compaction = Compaction.from_user()
+    if !dry_run {
+        compaction.track(d, pending_count(d, log_len(d)?)?)
+    }
     if count == 0 {
-        write_stdout_line("0 summaries to forget: $id is already absent. To build it, run: $me nap")?
+        let next = if compaction.is_on() { "compact --status" } else { "nap" }
+        write_stdout_line("0 summaries to forget: $id is already absent. Run: $me $next")?
         return
     }
     let verb = if dry_run { "Would forget" } else { "Forgot" }
@@ -324,7 +374,13 @@ priv fn cmd_forget(d: str, me: str, blk: Block, dry_run: bool) needs { std.sys.E
         }
         out.push("  ${level.size} memories each: ${plural(level.count(), "summary")}, $range")
     }
-    out.push(if dry_run { "Nothing was changed. To forget them, run: $me forget $id" } else { "To rebuild them, run: $me nap" })
+    out.push(if dry_run {
+        "Nothing was changed. To forget them, run: $me forget $id"
+    } else if compaction.is_on() {
+        "The next run of $me compact rebuilds them."
+    } else {
+        "To rebuild them, run: $me nap"
+    })
     write_stdout_line(std.text.join(out, "\n"))?
 }
 
@@ -396,7 +452,7 @@ priv fn cmd_zoom(d: str, me: str, blk: Block) needs { std.sys.Env, std.sys.Fs, s
     write_stdout_line(std.text.join(out, "\n"))?
 }
 
-priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
+priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { AppError } {
     let content = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, path: ep } => fail io_app_error(std.sys.IoError { kind: kind, path: ep }, path),
         std.Malformed { .. } => fail AppError { message: "${redact(pretty_path(path))} is not UTF-8 text. Convert it, then import again." },
@@ -461,7 +517,11 @@ priv fn cmd_import(d: str, me: str, cfg: Config, path: str) needs { std.sys.Env,
     try {
         write_stdout_line("Imported ${plural(out.len(), "memory")}, $range.")?
         let n = pending_count(d, log_len(d)?)?
-        if n > 0 {
+        let compaction = Compaction.from_user()
+        compaction.track(d, n)
+        if n > 0 && compaction.is_on() {
+            write_stdout_line("${plural(n, "compression")} pending. The next run of $me compact writes them.")?
+        } else if n > 0 {
             write_stdout_line("${plural(n, "compression")} pending. Run: $me nap")?
         }
     } catch {
@@ -484,6 +544,10 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
     match cmd {
         .Help(text) => {
             write_stdout_line(text)?
+            return
+        }
+        .Compact(run) => {
+            cmd_compact(run, me)?
             return
         }
         .Init => {
@@ -512,6 +576,7 @@ priv fn run_command(cmd: Command, me: str) needs { std.sys.Clock, std.sys.Env, s
         .Forget { block, dry_run } => cmd_forget(d, me, block, dry_run)?,
         .Config(changes) => cmd_config(d, me, changes.view_of())?,
         .Import(path) => cmd_import(d, me, cfg, path)?,
+        .Compact(_) => {}
     }
 }
 
