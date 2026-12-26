@@ -1073,18 +1073,16 @@ test "merge compaction jobs attach bounded ground-truth context alongside the tw
         let .Ready(j16) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 16 })? else { assert(false); return }
         let t16 = format_task(j16, cfg)
         assert(t16.contains("<input>") && !t16.contains("<context>") && !t16.contains("<merge>"))
+        let close16 = t16.find("\n</input>")?
+        let prev_prefix = t16[0..close16 + 1].clone()
 
-        let prev_body = ""
         for hi in [32u64, 64u64, 256u64] {
             let .Ready(job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
             let task = format_task(job, cfg)
-            assert(task.starts_with("<context>\n- item 0") && !task.contains("#0 2026-01-01") && task.contains("<merge>"))
-            let close = task.find("\n</context>")?
-            let body = task[0..close].clone()
-            if !prev_body.is_empty() {
-                assert(body.starts_with(prev_body))
-            }
-            prev_body = body
+            assert(task.contains("<input>\n- item 0") && !task.contains("<context>") && !task.contains("#0 2026-01-01") && task.contains("<merge>"))
+            assert(task.starts_with(prev_prefix))
+            let close = task.find("\n</input>")?
+            prev_prefix = task[0..close + 1].clone()
         }
 
         let .Ready(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
