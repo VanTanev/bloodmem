@@ -2721,10 +2721,13 @@ def compact_cache_schedule():
     gated = threading.Event()
     release = threading.Event()
     raced = [False]
+    parent_asks = [0]
 
     def on_raw_race(auth, user, body, key):
         with lab.server.guard:
             lab.server.seen.append((auth, user, body))
+            if key == (0, 3) and "compress the memories in <input>" in user:
+                parent_asks[0] += 1
             should_gate = key == (0, 3) and not raced[0]
             if should_gate:
                 raced[0] = True
@@ -2742,8 +2745,7 @@ def compact_cache_schedule():
         release.set()
         active.wait(timeout=20)
     check(active.returncode == 0 and not lab.due() and not lab.wrong(), "raw-parent forget race broke tree")
-    parent_asks = [u for _, u, _ in lab.server.seen if "compress the 4 memories" in u]
-    check(len(parent_asks) >= 2, "raw parent 0-3 was stored across a forget of 0-1")
+    check(parent_asks[0] >= 2, "raw parent 0-3 was stored across a forget of 0-1")
     lab.close()
 
     lab = CompactLab()

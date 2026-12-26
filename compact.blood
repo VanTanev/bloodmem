@@ -319,8 +319,8 @@ priv fn format_task(j: Job, cfg: Config) -> str {
         let merge = "- #${j.blk.lo}-${mid - 1}: ${j.sources[0]}\n- #$mid-${j.blk.hi - 1}: ${j.sources[1]}"
         "<context>\n${std.text.join(j.context, "\n")}\n</context>\n\nCompaction: merge the 2 summaries in <merge> (adjacent, oldest first) into one plain-text line of about $low-$high words (at most ${cfg.entry_chars} UTF-8 bytes; don't count characters). Keep the breadth of topics from <merge>, and use <context> above to keep every rule's exact scope, drop anything later superseded or finished, and fix any error in <merge>.\n<merge>\n$merge\n</merge>"
     } else {
-        let what = if j.halves.is_empty() { "memories" } else { "summaries, adjacent and oldest first," }
-        "Compaction: compress the ${j.sources.len()} $what in <input> into one plain-text line of about $low-$high words (at most ${cfg.entry_chars} UTF-8 bytes; don't count characters).\n<input>\n- ${std.text.join(j.sources, "\n- ")}\n</input>"
+        let what = if j.halves.is_empty() { "memories" } else { "${j.sources.len()} summaries, adjacent and oldest first," }
+        "Compaction: compress the $what in <input> into one plain-text line of about $low-$high words (at most ${cfg.entry_chars} UTF-8 bytes; don't count characters).\n<input>\n- ${std.text.join(j.sources, "\n- ")}\n</input>"
     }
     if !j.too_long.is_empty() {
         let last = j.too_long[j.too_long.len() - 1]
