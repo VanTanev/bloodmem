@@ -101,9 +101,9 @@ model = "my-local-model"
 ```
 
 BloodMem preserves the base path and appends `/chat/completions` unless the URL already ends with it.
-Use HTTPS or loopback HTTP on `127.0.0.1`, `localhost` or `[::1]`.
+Use lowercase `https://` with a DNS name, IPv4 address or `[::1]`, or lowercase loopback `http://` on `127.0.0.1`, `localhost` or `[::1]`.
 For loopback HTTP, BloodMem maps `localhost` to `127.0.0.1` and bypasses proxies.
-Omit credentials, queries, fragments, whitespace and curl globs from the URL.
+Omit credentials, queries, fragments, dot segments, whitespace and curl globs from the URL.
 Both `url` and `model` are required when enabled.
 BloodMem sends `reasoning_effort` only if you specify a nonempty string supported by the model.
 
@@ -111,7 +111,7 @@ Save valid UTF-8 TOML in a regular file of at most 64 KiB.
 One leading UTF-8 BOM is allowed.
 BloodMem ignores unknown settings and reports malformed TOML or wrong types for known settings.
 To pause compaction and resume manual summaries, set `enabled = false` or remove the setting, table or file.
-If the native home path is missing or relative, local commands keep working with manual summaries.
+If the native home path is missing or relative, local commands keep working with manual summaries without clearing compaction markers, `bmem compact` and `bmem compact --check` exit with status 1, and `bmem compact --status` reports the missing path.
 
 ### Install the key and test the connection
 

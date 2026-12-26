@@ -151,11 +151,12 @@ priv fn cmd_compact(run: CompactRun, me: str) needs { std.sys.Clock, std.sys.Env
     if compaction is .Misconfigured(why) {
         fail AppError { message: why.clone() }
     }
+    if compaction is .NoHome(why) {
+        fail AppError { message: why.clone() }
+    }
     let .On(endpoint) = compaction else {
         let off = "Compaction is off. Configure [compact] in ${settings_location("config.toml")}."
         if run is .Check {
-            let flavor = std.path.host_flavor()
-            let _ = settings_dir(flavor, native_home(flavor))?
             fail AppError { message: off }
         }
         if (try locate_store(me)) is .Ok(d) {

@@ -3,6 +3,7 @@ namespace bloodmem;
 /// Only the synchronous drain and probe load credentials.
 pub enum Compaction {
     Off,
+    NoHome(str),
     Misconfigured(str),
     On(Endpoint),
 }
@@ -41,8 +42,12 @@ priv fn parse_compaction(text: str) -> Compaction {
     if !enabled {
         return .Off
     }
-    let .Some(url) = completions_url(table.get_str("url") ?? "") else {
-        return .Misconfigured("In config.toml, compact.url requires an HTTPS URL or a loopback HTTP URL without credentials, query or fragment.")
+    let raw_url = table.get_str("url") ?? ""
+    if trim_unicode(raw_url).is_empty() {
+        return .Misconfigured("In config.toml, compact.url must be a non-empty string.")
+    }
+    let .Some(url) = completions_url(raw_url) else {
+        return .Misconfigured("In config.toml, compact.url requires lowercase https:// with a DNS, IPv4 or [::1] host, or loopback http:// (127.0.0.1, localhost or [::1]), with no credentials, query, fragment or dot segments.")
     }
     let model = table.get_str("model") ?? ""
     if trim_unicode(model).is_empty() {
@@ -141,7 +146,7 @@ priv fn read_setting(dir: str, name: str, limit: u64) -> Option<str> needs { std
 pub fn Compaction.from_user() -> Compaction needs { std.sys.Env, std.sys.Fs } {
     let flavor = std.path.host_flavor()
     let dir = settings_dir(flavor, native_home(flavor)) catch {
-        AppError { .. } => return .Off
+        AppError { message } => return .NoHome(message)
     }
     let text = read_setting(dir, "config.toml", CONFIG_MAX) catch {
         AppError { message } => return .Misconfigured(message)
@@ -230,10 +235,16 @@ priv fn completions_url(base: str) -> Option<str> {
     while end > slash && base.byte(end - 1) == '/' {
         end -= 1
     }
-    let path = base[slash..end]
+    let path = base[slash..end].clone()
     for i in 0..path.len() {
         let ch = path.byte(i)
         if ch < 33 || ch > 126 || "\"'\\?#[]{}<>`|^".contains(path[i..i + 1]) {
+            return .None
+        }
+    }
+    for seg in path.split("/") {
+        let low = std.text.ascii_lower_str(seg)
+        if low == "." || low == ".." || low == "%2e" || low == "%2e." || low == ".%2e" || low == "%2e%2e" {
             return .None
         }
     }

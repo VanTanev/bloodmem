@@ -137,6 +137,9 @@ priv fn observe_pending(d: str) needs { std.sys.Clock, std.sys.Fs } {
 }
 
 pub fn Compaction.track(c: Compaction, d: str, pending: u64) needs { std.sys.Clock, std.sys.Fs } {
+    if c is .NoHome(_) {
+        return
+    }
     if c is .Off || pending == 0 {
         clear_markers(d)
     } else if c.is_on() {
@@ -384,13 +387,19 @@ priv fn read_answer(out: std.sys.Output) -> Answer {
     if code.len() != 3 || !is_ascii_digits(code) {
         return .Failed(.Outage("curl returned no HTTP status."))
     }
-    match code {
-        "200" => read_reply(body),
-        "401" => .Failed(.NeedsPerson("The compaction endpoint rejected authentication (HTTP 401). Check compact.key.")),
-        "402" => .Failed(.NeedsPerson("The compaction endpoint requires payment (HTTP 402). Check your account balance.")),
-        "429" | "500" | "502" | "503" | "504" => .Failed(.Outage("The compaction endpoint is busy (HTTP $code).")),
-        _ => .Failed(.NeedsPerson("The compaction endpoint refused the request (HTTP $code). Check config.toml.")),
+    if code == "200" {
+        return read_reply(body)
     }
+    if code == "401" {
+        return .Failed(.NeedsPerson("The compaction endpoint rejected authentication (HTTP 401). Check compact.key."))
+    }
+    if code == "402" {
+        return .Failed(.NeedsPerson("The compaction endpoint requires payment (HTTP 402). Check your account balance."))
+    }
+    if code == "408" || code == "425" || code == "429" || code.starts_with("5") {
+        return .Failed(.Outage("The compaction endpoint is busy (HTTP $code)."))
+    }
+    .Failed(.NeedsPerson("The compaction endpoint refused the request (HTTP $code). Check config.toml."))
 }
 
 priv fn finish_answer(move child: std.sys.IoChild) -> Answer needs { std.sys.Process } {
@@ -726,7 +735,7 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
             if remaining > 0 {
                 observe_pending(d)
             }
-            write_stdout_line("${plural(written, "summary")} written, $remaining due.")?
+            let _ = note_progress("${plural(written, "summary")} written, $remaining due.")
         }
         let .Some(why) = trouble else {
             rejected = if stored == 0 { rejected + 1 } else { 0 }
@@ -746,10 +755,14 @@ priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> nee
             return .Some(.Outage(reason.clone()))
         }
         let wait = 1u64 << outages
-        write_stdout_line("$reason Trying again in $wait s.")?
+        let _ = note_progress("$reason Trying again in $wait s.")
         std.sys.Clock.sleep(std.time.seconds(wait.to_i64()))
     }
     .None
+}
+
+priv fn note_progress(s: str) -> bool needs { std.sys.Stdio } {
+    (try write_stdout_line(s)).is_ok()
 }
 
 /// Runs under the compaction lock, so that a late failure cannot replace the result of a newer run.
@@ -838,6 +851,7 @@ pub fn compact_status(d: str, me: str, compaction: Compaction) -> str needs { st
     let due = "${plural(pending, "summary")} due"
     let head = match compaction {
         .Off => "Off: use $me nap to write summaries for $store.",
+        .NoHome(why) => "Unavailable: $why\nUse $me nap to write summaries for $store.",
         .Misconfigured(why) => "Misconfigured: $why\nUse $me nap to write summaries for $store.",
         .On(endpoint) => "On: $store\nURL: ${endpoint.url}\nModel: ${one_line(endpoint.model)}",
     }

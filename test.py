@@ -2370,11 +2370,26 @@ def compact_keys():
               "missing or unsafe key diagnostic for " + hint)
 
     home = "USERPROFILE" if os.name == "nt" else "HOME"
+    lab.configure()
+    lab.note()
+    lab.note()
+    marker, failed = lab.state / "pending", lab.state / "failed"
+    old = time.time() - 3600
+    os.utime(marker, (old, old))
+    failed.write_text("2025-01-01T00:00:00Z\tperson\tkeep me", encoding="utf-8")
     for invalid in ("", "relative"):
         env = {home: invalid, "HOMEDRIVE": "", "HOMEPATH": ""}
         refused("absolute", **env)
+        c = lab.run("compact", **env)
+        s = lab.run("compact", "--status", **env)
+        check(c.returncode == 1 and "absolute" in c.stderr, "compact without native home exited cleanly: " + c.stdout + c.stderr)
+        check(s.returncode == 0 and "absolute" in s.stdout and "keep me" in s.stdout, "status hid missing native home: " + s.stdout)
         check(lab.run("note", "manual note", **env).returncode == 0 and not lab.run("wake", **env).stderr,
               "missing native home blocked local operations")
+        check(marker.exists() and failed.exists() and marker.stat().st_mtime < old + 60,
+              "missing native home cleared compaction markers")
+    marker.unlink()
+    failed.unlink()
     lab.key.unlink()
     lab.configure(url="https://example.invalid/v1")
     refused()

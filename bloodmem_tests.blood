@@ -906,6 +906,10 @@ test "only an enabled compact table with explicit URL and model permits uploads"
     for bad in ["", "url='https://example.org'", "model='x'", "url='https://example.org'\nmodel='  '", "url=''\nmodel='m'"] {
         assert(parse_compaction("[compact]\nenabled=true\n$bad") is .Misconfigured(_))
     }
+    assert(parse_compaction("[compact]\nenabled=true\nmodel='m'") is .Misconfigured("In config.toml, compact.url must be a non-empty string."))
+    for bad in ["https://example.org/v1/../x", "https://example.org/v1/%2e%2e/x", "https://example.org/v1/./x", "http://127.0.0.1:8080/a/%2E/b"] {
+        assert(completions_url(bad).is_none())
+    }
     for bad in ["false", "''", "'  '", "'\u{a0}'"] {
         assert(parse_compaction("${doc}reasoning_effort=$bad") is .Misconfigured(_))
     }
@@ -933,9 +937,17 @@ test "Windows key lookup ignores HOME and falls back to both native home compone
     }
 }
 
-test "network failures report only the curl exit code" {
+test "network failures report only the curl exit code and transient HTTP codes retry as outages" {
     let out = std.sys.Output { status: .Code { code: 60 }, stdout: "private response", stderr: "private diagnostic" }
     assert(read_answer(out) is .Failed(.Outage("The compaction endpoint could not be reached (curl exit 60). A sandbox without network access has the same effect.")))
+    for code in ["408", "425", "429", "500", "520", "522", "524", "529"] {
+        let resp = std.sys.Output { status: .Code { code: 0 }, stdout: "body\n$code", stderr: "" }
+        assert(read_answer(resp) is .Failed(.Outage(_)))
+    }
+    for code in ["400", "403", "404", "301"] {
+        let resp = std.sys.Output { status: .Code { code: 0 }, stdout: "body\n$code", stderr: "" }
+        assert(read_answer(resp) is .Failed(.NeedsPerson(_)))
+    }
 }
 
 test "a drain that finds work already settled clears both markers before reading the key" {
