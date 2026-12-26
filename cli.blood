@@ -255,17 +255,21 @@ pub fn command_table() -> Vec<CommandSpec> {
         },
         CommandSpec {
             name: "compact",
-            synopsis: ["compact [--status]"],
+            synopsis: ["compact [--status | --if-due]"],
             summary: "write the due summaries with DeepSeek",
-            options: [switch_option("--status", "say if it is on, what is due, and why it stopped; send nothing")],
-            details: [
-                "Takes no operands. It sends the text of the memories to api.deepseek.com, and waits until no summary is due.",
-                "It needs two environment variables: BLOODMEM_COMPACT=deepseek and BLOODMEM_DEEPSEEK_API_KEY.",
-                "While both are set, note, wake, import and forget start it in the background, and note asks for no compression.",
-                "To turn it off, unset BLOODMEM_COMPACT.",
+            options: [
+                switch_option("--status", "show mode, due count, worker and failures without reading the key"),
+                switch_option("--if-due", "run synchronously for a host timer, quietly skipping off, idle or busy stores"),
             ],
-            examples: [["compact", "--status"], ["compact"]],
-            status: "0 when no summary is due, or the status was printed. 1 for invalid input, missing settings, or failed work, with the fix on stderr.",
+            details: [
+                "Takes no operands. Bare compact sends due memory text to DeepSeek or tests the key when idle.",
+                "In the memory directory, create compact.toml with provider = \"deepseek\" and mode = \"scheduled\" or \"background\" on separate lines.",
+                "Scheduled mode leaves work for a host timer. Background mode lets note, wake, import and forget start a worker.",
+                "Save one key in ${key_location()}. On Linux and macOS run chmod 600 ~/.config/bloodmem/deepseek.key.",
+                "Remove compact.toml or set mode = \"off\" to resume manual nap prompts and pause the timer.",
+            ],
+            examples: [["compact", "--status"], ["compact"], ["compact", "--if-due"]],
+            status: "0 on success or when --if-due skips work. 1 for invalid input, missing settings or failed work.",
             needs_args: false,
             takes_text: false,
         },
@@ -768,7 +772,16 @@ pub fn parse_command(args: [str], me: str) -> Command fails { AppError } {
             if !p.operands.is_empty() {
                 fail AppError { message: "compact takes no operands, but got ${echo_input(p.operands[0])}. Run: $me compact" }
             }
-            if p.has("--status") { Command.CompactStatus } else { Command.Compact(.Foreground) }
+            if p.has("--status") && p.has("--if-due") {
+                fail AppError { message: "Use --status or --if-due separately. Run: $me compact --help" }
+            }
+            if p.has("--status") {
+                Command.CompactStatus
+            } else if p.has("--if-due") {
+                Command.Compact(.IfDue)
+            } else {
+                Command.Compact(.Foreground)
+            }
         }
         _ => {
             if !p.operands.is_empty() {

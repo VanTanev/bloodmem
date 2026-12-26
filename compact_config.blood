@@ -1,0 +1,156 @@
+namespace bloodmem;
+
+/// Store policy carries no credentials. Only the process doing the work needs a key.
+pub enum Compaction {
+    Off,
+    Misconfigured(str),
+    Background,
+    Scheduled,
+}
+
+pub fn Compaction.is_on(c: Compaction) -> bool {
+    c is .Background || c is .Scheduled
+}
+
+priv fn parse_compaction(text: str) -> Compaction {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, .. } => return .Misconfigured("Invalid TOML in compact.toml at line $line, column $col.")
+    }
+    let provider = doc.get("provider")
+    if provider.is_some() && !(provider is .Some(.Str { v: "deepseek" })) {
+        return .Misconfigured("In compact.toml, provider must be the string \"deepseek\".")
+    }
+    let mode: Compaction = match doc.get("mode") {
+        .None | .Some(.Str { v: "off" }) => return .Off,
+        .Some(.Str { v: "background" }) => .Background,
+        .Some(.Str { v: "scheduled" }) => .Scheduled,
+        _ => return .Misconfigured("In compact.toml, mode must be \"off\", \"background\" or \"scheduled\"."),
+    }
+    if provider.is_none() {
+        return .Misconfigured("Add provider = \"deepseek\" to compact.toml to enable compaction.")
+    }
+    mode
+}
+
+pub fn Compaction.from_store(d: str) -> Compaction needs { std.sys.Fs } {
+    let path = std.path.join(d, "compact.toml")
+    let text = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != std.sys.FileKind.File {
+            return .Misconfigured("compact.toml must be a regular file.")
+        }
+        let data = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, st.len, mut data)?
+        data.to_str()?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Off,
+        std.sys.IoError { kind, .. } => return .Misconfigured("Cannot read compact.toml: ${kind.message()}."),
+        std.Malformed { .. } => return .Misconfigured("compact.toml must be UTF-8 text."),
+    }
+    parse_compaction(text)
+}
+
+priv fn key_location() -> str {
+    if std.path.host_flavor() == .Windows { r"%USERPROFILE%\.bloodmem\deepseek.key" } else { "~/.config/bloodmem/deepseek.key" }
+}
+
+priv fn migration_notice() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODMEM_COMPACT").is_some() || std.sys.Env.var("BLOODMEM_DEEPSEEK_API_KEY").is_some() {
+        return .Some("Unset BLOODMEM_COMPACT and BLOODMEM_DEEPSEEK_API_KEY. Use compact.toml in the memory directory and a private key file at ${key_location()}.")
+    }
+    .None
+}
+
+priv fn key_path(flavor: std.path.PathFlavor, home: str) -> str fails { AppError } {
+    if flavor == .Windows {
+        let prefix = std.path.parse_win_prefix(home)
+        if !prefix.has_root || !std.path.has_win_prefix(home) || !std.path.win_prefix_is_complete(home, prefix) {
+            fail AppError { message: "Set USERPROFILE to an absolute Windows profile path for deepseek.key." }
+        }
+        return std.path.join_in(flavor, home, r".bloodmem\deepseek.key")
+    }
+    if !std.path.is_abs_in(flavor, home) {
+        fail AppError { message: "Set HOME to an absolute path for deepseek.key." }
+    }
+    std.path.join_in(flavor, home, ".config/bloodmem/deepseek.key")
+}
+
+priv const KEY_MAX: u64 = 4096
+
+priv fn key_token(text: str) -> str fails { AppError } {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    let end = text.len()
+    if text.ends_with("\r\n") {
+        end -= 2
+    } else if text.ends_with("\n") {
+        end -= 1
+    }
+    if start == end {
+        fail AppError { message: "deepseek.key is empty. Save just the DeepSeek API key." }
+    }
+    for i in start..end {
+        if text.byte(i) < 33u8 || text.byte(i) > 126u8 {
+            fail AppError { message: "deepseek.key must contain one printable ASCII token without spaces or extra lines." }
+        }
+    }
+    text[start..end].clone()
+}
+
+priv fn read_key() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
+    // Use the native target even under Git Bash or a shell that overrides OS.
+    let flavor = std.path.host_flavor()
+    let home = std.sys.Env.var(if flavor == .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
+    let path = key_path(flavor, home)?
+    let text = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != std.sys.FileKind.File {
+            fail AppError { message: "${key_location()} must be a regular file." }
+        }
+        if flavor == .Posix && st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 {
+            fail AppError { message: "deepseek.key allows group or other access. Run chmod 600 ${key_location()}." }
+        }
+        let data = std.bytes.Bytes.new()
+        if st.len > KEY_MAX || std.sys.Fs.read_at(fd, 0, KEY_MAX + 1, mut data)? > KEY_MAX {
+            fail AppError { message: "deepseek.key exceeds $KEY_MAX bytes." }
+        }
+        data.to_str()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail AppError { message: "Cannot read ${key_location()}: ${kind.message()}. Provide a private regular file, not a link." },
+        std.Malformed { .. } => fail AppError { message: "deepseek.key must be UTF-8 text." },
+        _ => ?,
+    }
+    key_token(text)?
+}
+
+/// Reconstruct the entire URL from literals and a checked port. No caller path,
+/// userinfo, curl glob, or ambiguous hostname can reach curl.
+priv fn completions_url(base: str) -> Option<str> {
+    if base.is_empty() {
+        return .Some("https://api.deepseek.com/chat/completions")
+    }
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        let origin = "http://$host"
+        if !base.starts_with(origin) {
+            continue
+        }
+        let addr = if host == "localhost" { "127.0.0.1" } else { host }
+        if base == origin {
+            return .Some("http://$addr/chat/completions")
+        }
+        if !base.starts_with("$origin:") {
+            return .None
+        }
+        let port = std.num.parse_u64(base[origin.len() + 1..base.len()]) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if port > 0 && port <= 65535 && base == "$origin:$port" {
+            return .Some("http://$addr:$port/chat/completions")
+        }
+    }
+    .None
+}

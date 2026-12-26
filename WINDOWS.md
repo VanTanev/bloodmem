@@ -18,6 +18,38 @@ Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windo
 The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `bmem.exe`.
 [Background compaction](README.md#background-compaction) uses `%SystemRoot%\System32\curl.exe`, which Windows 10 and 11 include.
 
+## Schedule compaction
+
+Use [scheduled mode](README.md#choose-how-to-run-compaction) in the store's `compact.toml`.
+Save the key in `%USERPROFILE%\.bloodmem\deepseek.key` as one ASCII token.
+Native Windows requires an absolute `USERPROFILE`, even under Git Bash.
+WSL uses its Linux home.
+Avoid UTF-16 output from Windows PowerShell.
+Restrict the file's NTFS permissions to the task user and trusted administrators or SYSTEM.
+BloodMem rejects final reparse points but does not check the ACL.
+
+Save this script as `%USERPROFILE%\.bloodmem\compact.ps1`.
+Set `MEMORY_DIR` to the absolute path of the intended store.
+
+```powershell
+$env:MEMORY_DIR = "$env:USERPROFILE\.bloodmem\memory"
+& "$env:USERPROFILE\.bloodmem\bmem.exe" compact --if-due
+exit $LASTEXITCODE
+```
+
+Run these commands in PowerShell to register a task for the current user.
+
+```powershell
+$script = "$env:USERPROFILE\.bloodmem\compact.ps1"
+$action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -NonInteractive -File `"$script`""
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+Register-ScheduledTask -TaskName BloodMem -Action $action -Trigger $trigger
+```
+
+Check that the task user can run the script under the machine's execution policy.
+Use `bmem.exe compact --status` to check progress.
+To let an unrestricted shell start workers instead, set `mode = "background"` and keep `provider = "deepseek"`.
+
 ## Printed commands
 
 On Windows, `bmem.exe` prints every command in PowerShell syntax and pipes memory text over UTF-8 stdin so both Windows PowerShell 5.1 and PowerShell 7 preserve quotes, backslashes, and Unicode verbatim.

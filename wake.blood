@@ -301,7 +301,7 @@ pub fn wake_text(
     }
     let is_sens = req.sensitive || sensitive
     let again = wake_command(me, task, is_sens, req.bytes)
-    let compaction = Compaction.from_env()
+    let compaction = Compaction.from_store(d)
     if total == 0 {
         if k > 1 {
             fail AppError { message: "No part $k: the memory has 1 part. Run: $again" }
@@ -465,8 +465,8 @@ pub fn wake_text(
     let last = first + rows - 1
     let text = "${frame.head(k, first, last)}\n${std.text.join(parts[k - 1], "\n")}\n${frame.foot(k, first, last)}"
     if k == parts.len() {
-        if compaction.is_on() && pending > 0 && !start_worker(d) {
-            warnings.push("Background compaction could not start. ${plural(pending, "summary")} due. Run: $me compact")
+        if compaction.is_on() && pending > 0 && !compaction.on_due(d) {
+            warnings.push("Could not start or track compaction. ${plural(pending, "summary")} due. Run: $me compact")
         }
         let after: Option<str> = if notice is .Some(n) {
             .Some(n.full.clone())

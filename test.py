@@ -12,6 +12,7 @@ import datetime
 import http.server
 import json
 import os
+from pathlib import Path
 import random
 import re
 import shlex
@@ -104,6 +105,8 @@ def write_synthetic_store(path, n_records, fill_tree=True):
 
 
 d = tempfile.mkdtemp(prefix="bloodmem-test-")
+test_home = tempfile.TemporaryDirectory(prefix="bloodmem-test-home-")
+os.environ["HOME"] = os.environ["USERPROFILE"] = test_home.name
 
 
 def make_env(store=None, antigravity=False, models=None, extra=None):
@@ -1347,7 +1350,7 @@ shutil.rmtree(du)
 shutil.rmtree(ds)
 shutil.rmtree(d)
 
-COMMANDS = ("init", "wake", "note", "nap", "recall", "zoom", "forget", "config", "import")
+COMMANDS = ("init", "wake", "note", "nap", "recall", "zoom", "forget", "config", "import", "compact")
 NEED_ARGS = ("note", "recall", "zoom", "forget", "import")
 gone = os.path.join(tempfile.gettempdir(), "bloodmem-test-gone")
 for args in ((), ("-h",), ("--help",)):
@@ -2029,6 +2032,8 @@ class FakeDeepSeek(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         s = self.server
+        if self.path != "/chat/completions":
+            return self.reply(404, "wrong endpoint")
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         user = body["messages"][-1]["content"]
         with s.guard:
@@ -2084,18 +2089,40 @@ class CompactLab:
         self.server.mode, self.server.script, self.server.seen = mode, list(script), []
         self.server.guard, self.server.gate = threading.Lock(), threading.Event()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.env = {"BLOODMEM_COMPACT": "deepseek", "BLOODMEM_DEEPSEEK_API_KEY": COMPACT_KEY,
+        self.home = Path(tempfile.mkdtemp(prefix="bloodmem-key-"))
+        self.config = Path(self.store, "compact.toml")
+        self.state = Path(self.store, ".compact")
+        self.key = self.home / (".bloodmem" if os.name == "nt" else ".config/bloodmem") / "deepseek.key"
+        self.key.parent.mkdir(parents=True)
+        self.write_key()
+        self.env = {"USERPROFILE" if os.name == "nt" else "HOME": str(self.home),
+                    "XDG_CONFIG_HOME": str(self.home / "unused"),
                     "BLOODMEM_DEEPSEEK_URL": "http://127.0.0.1:%d" % self.server.server_port}
         self.facts = 0
         self.run("init")
+        self.configure("background")
 
-    def run(self, *args, on=True):
-        return run(*args, store=self.store, extra_env=self.env if on else None)
+    def configure(self, mode):
+        self.config.write_text('mode = "%s"\nprovider = "deepseek"\n' % mode, encoding="utf-8")
 
-    def note(self, on=True):
-        r = self.run("note", "fact %d%s" % (self.facts, FILLER), on=on)
+    def write_key(self, data=COMPACT_KEY.encode(), permissions=0o600):
+        self.key.write_bytes(data)
+        if os.name != "nt":
+            self.key.chmod(permissions)
+
+    def run(self, *args, **env):
+        return run(*args, store=self.store, extra_env=dict(self.env, **env))
+
+    def note(self):
+        r = self.run("note", "fact %d%s" % (self.facts, FILLER))
         self.facts += 1
         return r
+
+    def seed(self, count=2):
+        self.config.unlink()
+        for _ in range(count):
+            self.note()
+        self.configure("background")
 
     def due(self):
         total, n = os.path.getsize(os.path.join(self.store, "LOG.txt")) // LOG_REC, 0
@@ -2136,26 +2163,152 @@ class CompactLab:
         self.server.shutdown()
         self.server.server_close()
         shutil.rmtree(self.store, ignore_errors=True)
+        shutil.rmtree(self.home)
 
 
 def compact_activation():
     lab = CompactLab()
-    lab.note(on=False)
-    for extra, why in (({}, ""), ({"BLOODMEM_DEEPSEEK_API_KEY": COMPACT_KEY}, ""), ({"BLOODMEM_COMPACT": "off"}, ""),
-                       ({"BLOODMEM_COMPACT": "1"}, "Set it to deepseek"),
-                       ({"BLOODMEM_COMPACT": "deepseek"}, "BLOODMEM_DEEPSEEK_API_KEY is not set"),
-                       ({"BLOODMEM_COMPACT": "deepseek", "BLOODMEM_DEEPSEEK_API_KEY": "a b"}, "cannot have"),
-                       (dict(lab.env, BLOODMEM_DEEPSEEK_URL="http://127.0.0.1.evil.example"), "must start with https://"),
-                       (dict(lab.env, BLOODMEM_DEEPSEEK_URL="http://127.0.0.1:1@evil.example"), "must start with https://")):
-        r = run("note", "fact 1" + FILLER, store=lab.store, extra_env=extra)
-        check("1 compression pending" in r.stdout or "compressions pending" in r.stdout, "off mode must ask the agent: %r %s" % (extra, r.stdout))
-        c, st, w = (run(*a, store=lab.store, extra_env=extra) for a in (("compact",), ("compact", "--status"), ("wake",)))
-        check(c.returncode == 1 and c.stderr.startswith("Off: ") and why in c.stderr, "compact must say why it is off: %r %s" % (extra, c.stderr))
-        check(st.returncode == 0 and st.stdout.startswith("Off: ") and why in st.stdout, "status must say why it is off: " + st.stdout)
-        check(w.returncode == 0 and (why in w.stderr if why else not w.stderr) and "pending" in w.stdout, "wake must name a wrong setting: %r %s" % (extra, w.stderr))
-    check(not lab.server.seen, "an off setting sent a request")
+    lab.config.unlink()
+    lab.note()
+    for doc in (None, 'mode = "off"', 'provider = "deepseek"', 'future = true'):
+        if doc is not None:
+            lab.config.write_text(doc, encoding="utf-8")
+        check("pending" in lab.note().stdout and "pending" in lab.run("wake").stdout,
+              "manual mode must still prompt for nap")
+        c, st, tick = lab.run("compact"), lab.run("compact", "--status"), lab.run("compact", "--if-due")
+        check(c.returncode == 1 and c.stderr.startswith("Off: ") and st.stdout.startswith("Off: "), "missing off status")
+        check(tick.returncode == 0 and not tick.stdout + tick.stderr and lab.due(), "off timer ran")
+    lab.config.unlink()
+    for name in ("BLOODMEM_COMPACT", "BLOODMEM_DEEPSEEK_API_KEY"):
+        extra = {name: COMPACT_KEY}
+        for args in ((), ("--status",), ("--if-due",)):
+            r = lab.run("compact", *args, **extra)
+            check(r.returncode == (0 if args == ("--status",) else 1) and name in r.stderr
+                  and "compact.toml" in r.stderr and "deepseek.key" in r.stderr and COMPACT_KEY not in r.stdout + r.stderr,
+                  "missing or unsafe migration notice for " + name)
+        r = lab.run("note", "obsolete setting", **extra)
+        check(r.returncode == 0 and "pending" in r.stdout and not r.stderr, "obsolete setting changed manual notes")
+    for doc, why in (("mode = [", "Invalid TOML"), ("mode = 1", "mode"), ('mode = "other"', "mode"),
+                     ('mode = "scheduled"', "provider"), ("provider = false", "provider"),
+                     ('mode = "background"\nprovider = "other"', "provider")):
+        lab.config.write_text(doc, encoding="utf-8")
+        for args in ((), ("--if-due",)):
+            r = lab.run("compact", *args)
+            check(r.returncode == 1 and "compact.toml" in r.stderr and why in r.stderr, "bad config: " + r.stderr)
+        n, w = lab.note(), lab.run("wake")
+        check(n.returncode == w.returncode == 0 and "pending" in n.stdout and why in w.stderr, "bad config blocked local work")
     r = lab.run("compact", "extra")
     check(r.returncode == 1 and "takes no operands" in r.stderr, "compact took an operand: " + r.stderr)
+    lab.configure("scheduled")
+    for url in ("https://evil.example", "http://127.0.0.1.evil.example", "http://127.0.0.1:1@evil.example"):
+        r = lab.run("compact", "--if-due", BLOODMEM_DEEPSEEK_URL=url)
+        check(r.returncode == 1 and "loopback" in r.stderr, "unsafe endpoint accepted: " + r.stderr)
+    check(not lab.server.seen, "off or invalid settings sent a request")
+    lab.close()
+
+
+def compact_keys():
+    lab = CompactLab()
+    lab.configure("scheduled")
+
+    def refused(hint="deepseek.key", **env):
+        r = subprocess.run(memo + ["compact"], capture_output=True, text=True, timeout=10,
+                           env=make_env(store=lab.store, extra=dict(lab.env, **env)))
+        check(r.returncode == 1 and hint in r.stderr and COMPACT_KEY not in r.stdout + r.stderr,
+              "missing or unsafe key diagnostic for " + hint)
+
+    home = "USERPROFILE" if os.name == "nt" else "HOME"
+    for invalid in ("", "relative"):
+        refused("absolute", **{home: invalid})
+    lab.key.unlink()
+    refused()
+    lab.key.mkdir()
+    refused()
+    lab.key.rmdir()
+    if os.name != "nt":
+        os.mkfifo(lab.key, 0o600)
+        refused()
+        lab.key.unlink()
+        target = lab.home / "other"
+        target.write_bytes(COMPACT_KEY.encode())
+        target.chmod(0o600)
+        lab.key.symlink_to(target)
+        refused()
+        lab.key.unlink()
+        for permissions in (0o644, 0o640, 0o604):
+            lab.write_key(permissions=permissions)
+            refused("chmod 600", OS="Windows_NT")
+    key = COMPACT_KEY.encode()
+    for invalid in (b"", b" ", b"\n", b"\r\n", key + b" ", b"\t" + key, key + b"\r", key + b"\n\n",
+                    key + b"\nline", key + b"\x00", key + b"\xff", key + b"\x7f", COMPACT_KEY.encode("utf-16"),
+                    b"\xef\xbb\xbf" * 2 + key, b"a" * 4097, b"a" * 4096 + b"\n"):
+        lab.write_key(invalid)
+        refused()
+    check(not lab.server.seen, "an invalid key reached curl")
+    for data, token in ((key, key), (key + b"\n", key), (b"\xef\xbb\xbf" + key + b"\r\n", key),
+                        (b"a" * 4096, b"a" * 4096), (b'quotes"and\\slashes', b'quotes"and\\slashes')):
+        lab.write_key(data, 0o400)
+        r = lab.run("compact")
+        check(r.returncode == 0 and lab.server.seen[-1][0] == "Bearer " + token.decode(), "valid key refused or altered")
+        lab.key.unlink()
+    lab.close()
+
+
+def compact_scheduled():
+    lab = CompactLab("gate")
+    lab.config.write_text('mode = "scheduled"\nprovider = "deepseek"\nurl = "https://evil.example"\n[future]\nx = 1\n',
+                          encoding="utf-8")
+    lab.key.unlink()
+    shutil.rmtree(Path(lab.store, "TREE"))
+    tick = lab.run("compact", "--if-due")
+    check(tick.returncode == 0 and not tick.stdout + tick.stderr and not lab.server.seen
+          and not Path(lab.store, "TREE").exists(), "idle timer touched the store or required a key")
+    lab.note()
+    n, w = lab.note(), lab.run("wake")
+    check(n.stdout == "Saved as #1.\n" and not n.stderr and "You are awake." in w.stdout and " nap " not in w.stdout
+          and not w.stderr and not (lab.state / "log").exists() and not (lab.state / "failed").exists(),
+          "scheduled mode launched a worker or asked the agent for a key or nap")
+    marker = lab.state / "pending"
+    check(marker.exists() and "no progress" not in w.stdout, "fresh pending work reported stalled")
+    old = time.time() - 3600
+    os.utime(marker, (old, old))
+    lab.note()
+    w = lab.run("wake")
+    check(w.returncode == 0 and "no progress" in w.stdout and marker.stat().st_mtime < time.time() - 3500
+          and not (lab.state / "failed").exists(), "silent stall was missed or a note reset it")
+    r = lab.run("compact", "--if-due")
+    st = lab.run("compact", "--status")
+    check(r.returncode == 1 and "deepseek.key" in r.stderr and st.returncode == 0 and "scheduled" in st.stdout
+          and "deepseek.key" in st.stdout and "Not running: 1 summary due." in st.stdout, "missing key or failure status")
+    lab.note()
+    lab.write_key()
+    shutil.rmtree(Path(lab.store, "TREE"))
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        active = pool.submit(lab.run, "compact", "--if-due")
+        end = time.time() + 10
+        while not lab.server.seen and time.time() < end:
+            time.sleep(0.02)
+        lab.key.unlink()
+        check("Working:" in lab.run("compact", "--status").stdout, "status needed worker credentials")
+        tick = lab.run("compact", "--if-due")
+        check(tick.returncode == 0 and not tick.stdout + tick.stderr and len(lab.server.seen) == 1,
+              "competing timer waited or read credentials")
+        lab.server.gate.set()
+        r = active.result()
+    check(r.returncode == 0 and lab.due() == 0 and not lab.wrong() and len(lab.server.seen) == 3
+          and not marker.exists() and not (lab.state / "failed").exists(), "timer did not drain with a single key read")
+    r = lab.run("forget", "0-1")
+    source = Path(lab.store, "facts.txt")
+    source.write_text("2030-01-01 fact 4" + FILLER + "\n", encoding="utf-8")
+    i = lab.run("import", str(source))
+    check(all(out.returncode == 0 and "scheduled" in out.stdout and " nap" not in out.stdout for out in (r, i))
+          and not (lab.state / "log").exists() and not (lab.state / "failed").exists(), "scheduled forget or import started work")
+    lab.write_key(b"rotated")
+    lab.server.mode = "401"
+    tick = lab.run("compact", "--if-due")
+    check(tick.returncode == 1 and "401" in tick.stderr and lab.server.seen[-1][0] == "Bearer rotated",
+          "timer missed rotation or masked provider failure")
+    check(COMPACT_KEY.encode() not in lab.disk() and b"rotated" not in lab.disk(), "key leaked to store")
     lab.close()
 
 
@@ -2171,6 +2324,9 @@ def compact_background():
     while not lab.server.seen and time.time() < end:
         time.sleep(0.02)
     check("Working: 1 summary due." in lab.run("compact", "--status").stdout, "status missed the worker")
+    old = time.time() - 3600
+    os.utime(lab.state / "pending", (old, old))
+    check("no progress" not in lab.run("wake").stdout, "wake reported a stall while a worker held the lock")
     if sys.platform == "linux":
         argv = b""
         for pid in filter(str.isdigit, os.listdir("/proc")):
@@ -2195,6 +2351,11 @@ def compact_background():
     check("Idle: 0 summaries due." in st.stdout, "status is not idle: " + st.stdout)
     r = lab.run("compact")
     check(r.returncode == 0 and "DeepSeek accepts the key." in r.stdout and COMPACT_KEY[-4:] not in r.stdout, "the key check failed: " + r.stdout + r.stderr)
+    lab.configure("off")
+    lab.run("forget", "0-1")
+    lab.configure("background")
+    r = lab.run("compact", "--if-due")
+    check(r.returncode == 0 and not lab.due() and not lab.wrong(), "timer could not drain in background mode")
     lab.close()
 
 
@@ -2207,7 +2368,7 @@ def compact_refused(code, why):
     asked = len(lab.server.seen)
     check(asked <= 2, "%s: %d requests for one refusal" % (code, asked))
     w = lab.run("wake")
-    check(w.returncode == 0 and "You are awake.\n\nBackground compaction has stopped since 2" in w.stdout and why in w.stdout
+    check(w.returncode == 0 and "You are awake.\n\nCompaction stopped at 2" in w.stdout and why in w.stdout
           and "Tell the user" in w.stdout and " nap " not in w.stdout, "%s: wake must report it:\n%s" % (code, w.stdout))
     small = lab.run("wake", "--bytes", "1500")
     check(small.returncode == 0 and len(small.stdout.encode()) <= 1500, "%s: the notice broke --bytes" % code)
@@ -2224,8 +2385,7 @@ def compact_refused(code, why):
 
 def compact_outage(script):
     lab = CompactLab(script=script)
-    lab.note(on=False)
-    lab.note(on=False)
+    lab.seed()
     r = lab.run("compact")
     check(r.returncode == 0 and "Trying again in 2 s." in r.stdout and not lab.wrong() and lab.due() == 0, "%r: %s%s" % (script, r.stdout, r.stderr))
     lab.close()
@@ -2233,8 +2393,8 @@ def compact_outage(script):
 
 def compact_quiet_outage():
     lab = CompactLab("503")
-    lab.note(on=False)
-    lab.note(on=False)
+    lab.seed()
+    lab.configure("scheduled")
     os.makedirs(os.path.join(lab.store, ".compact"))
     for hours, shown in ((1, False), (30, True)):
         since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2248,8 +2408,7 @@ def compact_quiet_outage():
 
 def compact_bad_lines(mode, expected, requests):
     lab = CompactLab(mode, ["long"] if mode == "ok" else ())
-    lab.note(on=False)
-    lab.note(on=False)
+    lab.seed()
     r = lab.run("compact")
     line = lab.summary(0, 2)
     check(r.returncode == 0 and re.fullmatch(expected, line) and len(line.encode()) <= 280, "%s stored %r %s" % (mode, line, r.stderr))
@@ -2279,18 +2438,19 @@ def compact_store_rules():
 
 def compact_forget_race():
     lab = CompactLab()
-    for _ in range(32):
-        lab.note(on=False)
+    lab.seed(32)
     lab.run("compact")
     m32 = [u for _, u, _ in lab.server.seen if "<merge>" in u and "#0-15:" in u and "#16-31:" in u]
     check(m32 and "<context>" in m32[0] and "#0 " in m32[0] and "#31 " in m32[0], "size-32 merge did not include raw context + halves")
-    lab.run("forget", "0-31", on=False)
+    lab.configure("scheduled")
+    lab.run("forget", "0-31")
+    lab.configure("background")
     lab.server.mode, asked = "gate", len(lab.server.seen)
     lab.note()
     end = time.time() + 10
     while len(lab.server.seen) == asked and time.time() < end:
         time.sleep(0.02)
-    lab.run("forget", "0-15", on=False)
+    lab.run("forget", "0-15")
     lab.server.mode = "ok"
     lab.server.gate.set()
     check(lab.settle() and not lab.wrong(), "forget during a request: due %d %r" % (lab.due(), lab.wrong()))
@@ -2313,7 +2473,7 @@ def compact_kills():
                 except OSError:
                     pass
         if rnd.random() < 0.2:
-            lab.run("nap", on=True)
+            lab.run("nap")
     r = lab.run("compact")
     check(kills > 0 or sys.platform != "linux", "no worker was killed")
     check(r.returncode == 0 and lab.due() == 0 and not lab.wrong(), "kills broke the tree: %r %s" % (lab.wrong(), r.stderr))
@@ -2352,7 +2512,8 @@ def compact_import():
 with concurrent.futures.ThreadPoolExecutor(8) as pool:
     cases = [
         pool.submit(compact_activation), pool.submit(compact_background),
-        pool.submit(compact_refused, "401", "does not accept BLOODMEM_DEEPSEEK_API_KEY"),
+        pool.submit(compact_keys), pool.submit(compact_scheduled),
+        pool.submit(compact_refused, "401", "does not accept deepseek.key"),
         pool.submit(compact_refused, "402", "no credit left"), pool.submit(compact_refused, "422", "HTTP 422"),
         pool.submit(compact_outage, ["429"]), pool.submit(compact_outage, ["cut"]), pool.submit(compact_outage, ["503"]),
         pool.submit(compact_quiet_outage),

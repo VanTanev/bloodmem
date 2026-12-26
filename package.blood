@@ -5,6 +5,7 @@ Package {
     entry: "bloodmem.main"
     deps: [
         Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/regex" } }
+        Dep { name: "toml", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "0d07ddcf89721ce27cff19f8a346029fc0f28937", path: "pkg/toml" } }
     ]
     ffi: Ffi {
         symbols: ["bm_sqlite_*"]

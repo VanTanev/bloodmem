@@ -55,7 +55,9 @@ For native Windows, see [WINDOWS.md](WINDOWS.md).
 | `bmem recall --since 2026-12-01 <words>` | only memories dated that day or later, in both modes |
 | `bmem zoom <lo>-<hi>` | open a tree node into its two halves |
 | `bmem forget <lo>-<hi>` | drop a bad summary so the next nap rebuilds it; `--dry-run` previews it |
-| `bmem compact` | write the due summaries with DeepSeek; `--status` says what it is doing |
+| `bmem compact` | write due summaries with DeepSeek or check the key when idle |
+| `bmem compact --if-due` | drain due summaries for a host timer |
+| `bmem compact --status` | show progress without the key |
 
 Run any command with `--help` for its arguments, an example, and its exit status.
 `note --check` and `nap --check` report the bytes used and allowed, and save nothing.
@@ -65,45 +67,151 @@ Nothing runs in the background, unless you turn on [background compaction](#back
 
 ## Background compaction
 
-By default the agent stops to write each summary that comes due.
-With a DeepSeek key, `bmem` writes them itself, and the agent only writes notes.
+By default, the agent writes summaries with `bmem nap`.
+If you enable automatic compaction, BloodMem sends memory text to DeepSeek, including older memories with missing summaries.
+Review DeepSeek's privacy terms and costs first.
+BloodMem redacts text that looks like a credential, but the scanner can miss secrets.
 
-This sends the text of your memories to DeepSeek, also the old ones whose summaries are missing.
-Read DeepSeek's privacy terms before you turn it on.
-A memory that looks like a credential is sent as `[redacted]`.
+### Choose how to run compaction
 
-1. Set both variables where your agent's shell reads them, such as `~/.zshenv` or the `env` setting of Claude Code.
-   Agents run shells that skip `~/.zshrc`.
+Create `compact.toml` in the memory directory that `bmem init` reports.
+Keep the existing `config` file for sizes.
 
-   ```sh
-   export BLOODMEM_COMPACT=deepseek
-   export BLOODMEM_DEEPSEEK_API_KEY=...
-   ```
+For sandboxed agents, use a host job outside the sandbox.
+With this file, `note`, `wake`, `import`, and `forget` leave the work for the job.
+They never prompt for a summary, launch a worker, or need access to the key.
 
-2. Run `bmem compact`.
-   It checks the key, and writes the summaries that are due.
-3. Ask your agent to run `bmem compact --status`.
-   It prints `On:` when the agent's shell has both variables.
+```toml
+mode = "scheduled"
+provider = "deepseek"
+```
 
-From then on, `note` and `wake` start a worker when a summary is due, and do not wait for it.
-The worker exits when nothing is due, and only one runs per memory.
-If it is killed, the next `note` or `wake` goes on where it stopped.
+On an unrestricted host, those commands can start a detached worker whenever work is due.
+Use this file if the worker can reach DeepSeek and survive the end of the shell session.
 
-DeepSeek thinks before it writes, which takes about 5,000 output tokens for each summary.
-Without thinking, about 1 line in 6 never fit the size limit.
+```toml
+mode = "background"
+provider = "deepseek"
+```
 
-`note` never reports a problem with DeepSeek.
-`wake` does, after `You are awake.`: a wrong key or an empty account at once, and an outage after 24 hours.
-Until the summaries are written, `wake` shows the smaller summaries and the memories that they would cover, so it prints more lines.
+To resume manual summaries and pause future runs, remove the file or set `mode = "off"`.
+A missing `mode` also means off, even with a provider or key.
+BloodMem ignores unknown fields.
+Invalid TOML, invalid values for either field, and a missing provider in either active mode stop automatic compaction.
+You can still save notes.
 
-| Variable | Meaning |
-|---|---|
-| `BLOODMEM_COMPACT` | `deepseek` turns it on; unset or `off` turns it off |
-| `BLOODMEM_DEEPSEEK_API_KEY` | the key; without `BLOODMEM_COMPACT`, `bmem` ignores it |
-| `BLOODMEM_DEEPSEEK_URL` | another address for the API, such as a proxy; `https://`, or `http://` on this machine |
+### Install the key on the host
 
-`bmem` sends its requests with the `curl` of your system.
-It passes the key on stdin, so the key is in no argument list and no file.
+On Linux and macOS, use an absolute `HOME`.
+BloodMem ignores `XDG_CONFIG_HOME`.
+Keep the key outside the store and version control.
+Create a private directory and save the key with a trusted editor or secret manager.
+
+```sh
+mkdir -p "$HOME/.config/bloodmem"
+chmod 700 "$HOME/.config/bloodmem"
+# Save the key in ~/.config/bloodmem/deepseek.key with owner-only access.
+chmod 600 "$HOME/.config/bloodmem/deepseek.key"
+```
+
+BloodMem also accepts mode `0400` and refuses group or other permissions.
+On native Windows, use [a private file under `%USERPROFILE%\.bloodmem`](WINDOWS.md#schedule-compaction).
+
+Use a regular file of at most 4,096 bytes.
+Save only the key, in printable ASCII without spaces.
+An initial UTF-8 BOM and one final LF or CRLF are optional.
+BloodMem rejects symbolic links.
+Replace the file atomically to rotate the key.
+Each new worker reads it once per drain.
+
+Remove the obsolete `BLOODMEM_COMPACT` and `BLOODMEM_DEEPSEEK_API_KEY` variables from the shell and job environment.
+Run `bmem compact` on the host to write all due summaries.
+When none are due, this command sends a small request to check the key.
+
+### Schedule a host job
+
+Run `bmem compact --if-due` every five minutes under the profile that owns the key.
+The command waits for its own work to finish.
+It exits quietly with status 0 when compaction is off, no work is due, or another worker holds the lock.
+None of those cases reads the key or sends a request.
+Configuration and worker failures exit with status 1.
+
+Use absolute paths to the binary and the intended store.
+Replace the example paths below, especially if your store is under `~/.optmem`.
+Use a trusted working directory, `PATH`, proxy, and CA settings.
+Protect the job and the binary.
+An unrestricted agent with the same user account can read private files and change user jobs.
+
+On Linux, save `~/.config/systemd/user/bloodmem.service`.
+
+```ini
+[Service]
+Type=oneshot
+Environment=MEMORY_DIR=%h/.bloodmem/memory
+ExecStart=%h/.bloodmem/bmem compact --if-due
+```
+
+Save `~/.config/systemd/user/bloodmem.timer`.
+
+```ini
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target
+```
+
+Run `systemctl --user daemon-reload` and then `systemctl --user enable --now bloodmem.timer`.
+The user manager must stay active for the timer to run after logout.
+
+On macOS, save `~/Library/LaunchAgents/local.bloodmem.plist` with your own paths.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.bloodmem</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/me/.bloodmem/bmem</string>
+    <string>compact</string><string>--if-due</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict><key>MEMORY_DIR</key><string>/Users/me/.bloodmem/memory</string></dict>
+  <key>StartInterval</key><integer>300</integer>
+</dict>
+</plist>
+```
+
+Load the agent with `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.bloodmem.plist"`.
+The agent runs while you are logged in.
+On Windows, [use Task Scheduler](WINDOWS.md#schedule-compaction).
+
+### Check progress
+
+Run `bmem compact --status` from the host or sandbox.
+It shows the mode, due count, worker state, and last recorded failure without reading the key.
+Only one worker at a time holds `.compact/lock`.
+If a worker dies, the next run finds the remaining work in `LOG.txt` and `TREE/`.
+
+While work is pending, `wake` uses smaller summaries or the original memories.
+It reports a rejected key or an empty account immediately and an outage after 24 hours.
+If no worker holds the lock and no failure was recorded, `wake` warns after 30 minutes without progress.
+The modification time of the empty `.compact/pending` file records the first observation of work since the last progress.
+New notes and repeated launches leave that time unchanged.
+
+### Network access
+
+BloodMem passes the key to the system's `curl -q --config -` on stdin.
+The endpoint is `https://api.deepseek.com/chat/completions`.
+A `url` field in `compact.toml` has no effect.
+
+For a trusted local proxy or a test server, `BLOODMEM_DEEPSEEK_URL` accepts only `http://127.0.0.1`, `http://localhost`, or `http://[::1]` with an optional decimal port from 1 to 65535.
+Use no leading zeros, path, trailing slash, credentials, query, or fragment.
+BloodMem maps `localhost` to `127.0.0.1`, bypasses proxies, and appends `/chat/completions`.
+The local server receives the key and memory text.
+Leave this variable unset in host jobs.
 
 ## Files
 
@@ -114,7 +222,8 @@ It passes the key on stdin, so the key is in no argument list and no file.
     LOG.txt     every memory, one per line, append-only, never edited
     TREE/       the summaries: a cache, rebuildable from the log alone
     .search/    the search index: a cache, rebuilt from the log when it differs
-    .compact/   the lock, the log, and the last failure of background compaction
+    .compact/   worker lock, log, pending marker, and last failure
+    compact.toml  optional settings for automatic compaction
     config      the sizes, written by `bmem config`
   models/       optional: mdbr-leaf-ir weights and tokenizer for hybrid search
 ```
