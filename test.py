@@ -2309,6 +2309,16 @@ def compact_markers():
     os.utime(marker, (future, future))
     lab.run("wake")
     check(abs(marker.stat().st_mtime - time.time()) < 60, "future pending time suppressed stall warnings")
+    failed.write_text("2099-01-01T00:00:00Z\toutage\tfuture outage\n", encoding="utf-8")
+    w = lab.run("wake")
+    check("Compaction stopped at" in w.stdout and "future outage" in w.stdout,
+          "future outage timestamp silenced wake warning: " + w.stdout)
+    failed.write_text("2099-01-01T00:00:00Z\tperson\tfuture person\n", encoding="utf-8")
+    lab.server.mode = "401"
+    r = lab.run("compact", "--if-due")
+    check(r.returncode == 1, "expected 401 failure")
+    check(not failed.read_text(encoding="utf-8").startswith("2099-"),
+          "subsequent failure kept future timestamp: " + failed.read_text(encoding="utf-8"))
     lab.close()
 
 

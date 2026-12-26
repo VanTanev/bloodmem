@@ -126,16 +126,21 @@ priv fn key_token(text: str) -> str fails { AppError } {
 priv fn read_key() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
     // Use the native target even under Git Bash or a shell that overrides OS.
     let flavor = std.path.host_flavor()
+    let shown = if flavor == .Windows && std.sys.Env.var_non_empty("USERPROFILE").is_none() {
+        r"%HOMEDRIVE%%HOMEPATH%\.bloodmem\deepseek.key"
+    } else {
+        key_location()
+    }
     let path = key_path(flavor, native_home(flavor))?
     let text = try {
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer { std.sys.Fs.close_quiet(move fd) }
         let st = std.sys.Fs.stat_fd(fd)?
         if st.kind != std.sys.FileKind.File {
-            fail AppError { message: "${key_location()} must be a regular file." }
+            fail AppError { message: "$shown must be a regular file." }
         }
         if flavor == .Posix && (st.mode & 0o077u16) != 0u16 {
-            fail AppError { message: "deepseek.key allows group or other access. Run chmod 600 ${key_location()}." }
+            fail AppError { message: "deepseek.key allows group or other access. Run chmod 600 $shown." }
         }
         let data = std.bytes.Bytes.new()
         if st.len > KEY_MAX || std.sys.Fs.read_at(fd, 0, KEY_MAX + 1, mut data)? > KEY_MAX {
@@ -143,7 +148,7 @@ priv fn read_key() -> str needs { std.sys.Env, std.sys.Fs } fails { AppError } {
         }
         data.to_str()?
     } catch {
-        std.sys.IoError { kind, .. } => fail AppError { message: "Cannot read ${key_location()}: ${kind.message()}. Provide a private regular file, not a link." },
+        std.sys.IoError { kind, .. } => fail AppError { message: "Cannot read $shown: ${kind.message()}. Provide a private regular file, not a link." },
         std.Malformed { .. } => fail AppError { message: "deepseek.key must be UTF-8 text." },
         _ => ?,
     }
