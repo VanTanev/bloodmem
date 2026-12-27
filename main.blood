@@ -3,7 +3,7 @@ namespace bloodmem;
 priv fn setup_template(me: str, data: str, cfg: Config) -> str {
     let words = cfg.target_words()
     let chars = cfg.entry_chars
-    let note = handover(me, "note", "<1 line, at most $words words: bmem refuses more than $chars bytes>")
+    let note = handover(me, "note", "<1 line, at most $words words: memo refuses more than $chars bytes>")
     let fence = if host_shell() == Shell.PowerShell { "powershell" } else { "sh" }
     """
     ## Memory
@@ -28,7 +28,7 @@ priv fn setup_template(me: str, data: str, cfg: Config) -> str {
 
     Parallel sessions on this machine are all you, and may all write memories.
     A subagent is not: it cannot judge what is already known, and its notes would arrive duplicated and incorrectly.
-    When you spawn one, write: `You are a subagent. Don't run bmem.`
+    When you spawn one, write: `You are a subagent. Don't run memo.`
 
     ### At startup: activating BloodMem
 

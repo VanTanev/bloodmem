@@ -1,6 +1,6 @@
 #!/bin/sh
 # BloodMem installer. Run it again to update: it only replaces the binary, and
-# `bmem init` never touches memories that already exist.
+# `memo init` never touches memories that already exist.
 #
 #   curl -fsSL https://raw.githubusercontent.com/VanTanev/bloodmem/main/install.sh | sh
 #
@@ -97,18 +97,22 @@ curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
 )
 
 tar -xzf "$tmp/$archive" -C "$tmp"
-if [ ! -f "$tmp/bmem" ]; then
-  echo "Archive $archive did not contain bmem." >&2
+if [ -f "$tmp/memo" ]; then
+  bin="$tmp/memo"
+elif [ -f "$tmp/bmem" ]; then
+  bin="$tmp/bmem"
+else
+  echo "Archive $archive did not contain memo." >&2
   exit 1
 fi
 
 mkdir -p "$DIR"
-cp "$tmp/bmem" "$DIR/bmem.new"
-chmod +x "$DIR/bmem.new"
-mv "$DIR/bmem.new" "$DIR/bmem"
+cp "$bin" "$DIR/memo.new"
+chmod +x "$DIR/memo.new"
+mv "$DIR/memo.new" "$DIR/memo"
 
 # Clean up before exec because exec replaces the shell and skips EXIT traps.
 cleanup
 trap - EXIT
 
-exec "$DIR/bmem" init
+exec "$DIR/memo" init

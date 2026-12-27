@@ -426,7 +426,7 @@ priv fn read_reply(json: str) -> Answer {
             _ => .Failed(.Outage("The compaction endpoint broke off its reply.")),
         }
     } catch {
-        std.json.Bad { .. } => .Failed(.Outage("The compaction endpoint sent a reply that bmem cannot read."))
+        std.json.Bad { .. } => .Failed(.Outage("The compaction endpoint sent a reply that memo cannot read."))
     }
 }
 
@@ -877,7 +877,7 @@ priv fn drain_local_joins(
 
 priv fn drain(d: str, me: str, cfg: Config, c: Compactor) -> Option<Trouble> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { AppError } {
     let .Some(curl) = curl_program() else {
-        return .Some(.NeedsPerson("bmem needs curl to reach the compaction endpoint, and found none. Install curl."))
+        return .Some(.NeedsPerson("memo needs curl to reach the compaction endpoint, and found none. Install curl."))
     }
     std.sys.Fs.make_dir_all(tree_dir(d)) catch {
         std.sys.IoError { kind, path } => fail io_app_error(std.sys.IoError { kind: kind, path: path }, tree_dir(d))

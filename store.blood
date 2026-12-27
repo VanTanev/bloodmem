@@ -242,7 +242,7 @@ pub fn self_tool_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process 
         }
     }
     let self_p = std.sys.Process.self_path() catch {
-        std.sys.IoError { .. } => return "bmem"
+        std.sys.IoError { .. } => return "memo"
     }
     as_invocation(self_p)
 }
@@ -1182,7 +1182,7 @@ pub fn nap_prompt(d: str, me: str, config: Config, blk: Block, pending: u64, bri
     let sep = if brief { ", " } else { ".\n" }
     let sub = "nap $lo-${hi - 1}"
     let order = handover(me, sub, LINE_PLACEHOLDER)
-    "${plural(pending, "compression")} pending. This one is $lo-${hi - 1}.\nDistill memories #$lo-${hi - 1} (${hi - lo} memories) into one line of at most ${config.target_words()} words (bmem refuses more than ${config.entry_chars} bytes)$sep$rules\n$body\n\nRun: $order"
+    "${plural(pending, "compression")} pending. This one is $lo-${hi - 1}.\nDistill memories #$lo-${hi - 1} (${hi - lo} memories) into one line of at most ${config.target_words()} words (memo refuses more than ${config.entry_chars} bytes)$sep$rules\n$body\n\nRun: $order"
 }
 
 pub fn next_nap(d: str, me: str, config: Config, total: u64, brief: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { AppError } {

@@ -308,26 +308,26 @@ test "tree reads distinguish missing, partial, blank and written summaries durin
         let _ = log_append(d, entries.view_of())?
         let blk = Block { lo: 0, hi: 2 }
         let cfg = Config { wake_lines: 1 }
-        assert(tree_get(d, "bmem", 0, 2)? is .Missing)
+        assert(tree_get(d, "memo", 0, 2)? is .Missing)
         std.sys.write_text(tree_path(d, 2), "partial")?
-        assert(tree_get(d, "bmem", 0, 2)? is .Missing)
-        let missing = try { build_body(d, "bmem", cfg, .Off, 2, .None, false, 0, "bmem wake")? }
+        assert(tree_get(d, "memo", 0, 2)? is .Missing)
+        let missing = try { build_body(d, "memo", cfg, .Off, 2, .None, false, 0, "memo wake")? }
         let .Err(AppError { message }) = missing else {
             fail AppError { message: "wake accepted a partial summary" }
         }
         assert(message.starts_with("Cannot wake: the memory context needs #0-1, which is not compressed yet."))
         assert(tree_put(d, 0, 2, " \t ")?)
-        assert(tree_get(d, "bmem", 0, 2)? is .Blank)
-        let pending = try { recheck_concurrent_nap(d, "bmem", cfg, 4, blk, "bmem wake")? }
+        assert(tree_get(d, "memo", 0, 2)? is .Blank)
+        let pending = try { recheck_concurrent_nap(d, "memo", cfg, 4, blk, "memo wake")? }
         let .Err(AppError { message: prompt }) = pending else {
             fail AppError { message: "a blank summary hid pending compressions" }
         }
         assert(prompt.starts_with("Cannot wake: the memory context needs #0-1, which is not compressed yet."))
-        let blank = try { build_body(d, "bmem", cfg, .Off, 2, .None, false, 0, "bmem wake")? }
-        assert(blank is .Err(AppError { message: "The summary of #0-1 is blank. Run: bmem forget --dry-run 0-1\nThen run: bmem forget 0-1" }))
+        let blank = try { build_body(d, "memo", cfg, .Off, 2, .None, false, 0, "memo wake")? }
+        assert(blank is .Err(AppError { message: "The summary of #0-1 is blank. Run: memo forget --dry-run 0-1\nThen run: memo forget 0-1" }))
         std.sys.Fs.write(tree_path(d, 2), pad_record("café", TREE_REC)?)?
-        assert(tree_get(d, "bmem", 0, 2)? == .Present("café"))
-        assert(recheck_concurrent_nap(d, "bmem", cfg, 2, blk, "bmem wake")? == "café")
+        assert(tree_get(d, "memo", 0, 2)? == .Present("café"))
+        assert(recheck_concurrent_nap(d, "memo", cfg, 2, blk, "memo wake")? == "café")
     }
 }
 
@@ -739,7 +739,7 @@ priv fn listing_fixture(mode: RecallMode, n: u64, limit: Option<u64>) -> Listing
     let digest = listing_digest("/store", n, "last", req, ids.view_of())
     Listing {
         req: req,
-        me: "bmem",
+        me: "memo",
         store_label: "~/store",
         ids: ids,
         total: n,
@@ -864,12 +864,12 @@ test "a byte budget covers headers and newlines, and a refusal names a size that
     assert(least.len() + 1 <= need)
 
     let row = "#7 2026-12-24 ${std.text.repeat("é", 130)}"
-    let .Some(cut) = cut_row(row, 7, "bmem", 160) else {
+    let .Some(cut) = cut_row(row, 7, "memo", 160) else {
         fail AppError { message: "the row was not cut" }
     }
-    assert(cut.len() <= 160 && cut.contains("... (cut, ${row.len()} bytes). Full row. Run: bmem recall --regex --full '^#7 '"))
-    assert(cut_row(row, 7, "bmem", 60) is .None)
-    assert(cut_row(row, 7, "bmem", row.len()) == .Some(row))
+    assert(cut.len() <= 160 && cut.contains("... (cut, ${row.len()} bytes). Full row. Run: memo recall --regex --full '^#7 '"))
+    assert(cut_row(row, 7, "memo", 60) is .None)
+    assert(cut_row(row, 7, "memo", row.len()) == .Some(row))
 }
 
 test "minimum recall bytes admit a cut even when the prefix ends inside a UTF-8 character" {
@@ -890,46 +890,46 @@ test "minimum recall bytes admit a cut even when the prefix ends inside a UTF-8 
 }
 
 test "printed commands quote for POSIX shells and for PowerShell" {
-    assert(Shell.Posix.command("~/.bloodmem/bmem", ["recall", "it's $$HOME"]) == "~/.bloodmem/bmem recall 'it'\"'\"'s $$HOME'")
-    assert(posix_tool("~/my tools/bmem") == "~/'my tools/bmem'")
-    assert(Shell.Posix.handover("bmem", "nap 0-1", "a line") == "bmem nap 0-1 - <<'MEMO'\na line\nMEMO")
+    assert(Shell.Posix.command("~/.bloodmem/memo", ["recall", "it's $$HOME"]) == "~/.bloodmem/memo recall 'it'\"'\"'s $$HOME'")
+    assert(posix_tool("~/my tools/memo") == "~/'my tools/memo'")
+    assert(Shell.Posix.handover("memo", "nap 0-1", "a line") == "memo nap 0-1 - <<'MEMO'\na line\nMEMO")
 
-    let me = powershell_tool("C:/Users/Ivan/.bloodmem/bmem.exe", "C:\\Users\\ivan")
-    assert(me == "& \"$$env:USERPROFILE\\.bloodmem\\bmem.exe\"")
-    assert(powershell_tool("D:/it's/bmem.exe", "C:\\Users\\ivan") == "& 'D:\\it''s\\bmem.exe'")
-    assert(powershell_tool("C:/Users/ivanka/bmem.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivanka\\bmem.exe'")
+    let me = powershell_tool("C:/Users/Ivan/.bloodmem/memo.exe", "C:\\Users\\ivan")
+    assert(me == "& \"$$env:USERPROFILE\\.bloodmem\\memo.exe\"")
+    assert(powershell_tool("D:/it's/memo.exe", "C:\\Users\\ivan") == "& 'D:\\it''s\\memo.exe'")
+    assert(powershell_tool("C:/Users/ivanka/memo.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivanka\\memo.exe'")
     for quote in ["\"", "\u{201C}", "\u{201D}", "\u{201E}"] {
-        assert(powershell_tool("C:/Users/ivan/a${quote}b/bmem.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivan\\a${quote}b\\bmem.exe'")
+        assert(powershell_tool("C:/Users/ivan/a${quote}b/memo.exe", "C:\\Users\\ivan") == "& 'C:\\Users\\ivan\\a${quote}b\\memo.exe'")
     }
-    assert(powershell_tool("C:/Users/ivan/it’s/bmem.exe", "C:\\Users\\ivan") == "& \"$$env:USERPROFILE\\it’s\\bmem.exe\"")
+    assert(powershell_tool("C:/Users/ivan/it’s/memo.exe", "C:\\Users\\ivan") == "& \"$$env:USERPROFILE\\it’s\\memo.exe\"")
     assert(Shell.PowerShell.command(me, ["recall", "--regex", "deepseek|opencode"]) == "$me recall --regex 'deepseek|opencode'")
     assert(Shell.PowerShell.handover(me, "note", "Keep the proxy's $$id `x` ’q’.") == "& { $$OutputEncoding = [Text.UTF8Encoding]::new($$false); 'Keep the proxy''s $$id `x` ’’q’’.' | $me note - }")
     assert(Shell.PowerShell.command(me, ["nap", "16-31", ""]) == "$me nap 16-31 ''")
 }
 
 test "commands decode stdin and named flags while parsing" {
-    let note = parse_command(["note", "--check", "-"], "bmem")?
+    let note = parse_command(["note", "--check", "-"], "memo")?
     assert(note is .Note { text: .Stdin, check_only: true })
     assert(note.reads_stdin())
-    let nap = parse_command(["nap", "0-1", "summary"], "bmem")?
+    let nap = parse_command(["nap", "0-1", "summary"], "memo")?
     assert(nap is .Nap { block: Block { lo: 0, hi: 2 }, text: .Inline("summary"), check_only: false })
     assert(!nap.reads_stdin())
-    assert(parse_command(["nap", "--check", "0-1", "-"], "bmem")?.reads_stdin())
-    assert(parse_command(["forget", "--dry-run", "0-1"], "bmem")? is .Forget { block: Block { lo: 0, hi: 2 }, dry_run: true })
-    assert(parse_command(["wake", "--for=-"], "bmem")?.reads_stdin())
-    assert(!parse_command(["wake"], "bmem")?.reads_stdin())
-    let .Wake(req) = parse_command(["wake", "--for", "-2days"], "bmem")? else {
+    assert(parse_command(["nap", "--check", "0-1", "-"], "memo")?.reads_stdin())
+    assert(parse_command(["forget", "--dry-run", "0-1"], "memo")? is .Forget { block: Block { lo: 0, hi: 2 }, dry_run: true })
+    assert(parse_command(["wake", "--for=-"], "memo")?.reads_stdin())
+    assert(!parse_command(["wake"], "memo")?.reads_stdin())
+    let .Wake(req) = parse_command(["wake", "--for", "-2days"], "memo")? else {
         fail AppError { message: "expected wake" }
     }
     assert(req.task == .Some(.Inline("-2days")))
     provide { std.sys.Host } {
         assert(read_text_operand(.Inline("-"), Config {})? == "-")
-        assert(read_task(.Inline("-"), "bmem")? == ("-", false))
+        assert(read_task(.Inline("-"), "memo")? == ("-", false))
     }
 }
 
 test "config distinguishes an explicit default value from a reset" {
-    let .Config(changes) = parse_command(["config", "WAKE_LINES=160", "ENTRY_CHARS="], "bmem")? else {
+    let .Config(changes) = parse_command(["config", "WAKE_LINES=160", "ENTRY_CHARS="], "memo")? else {
         fail AppError { message: "expected config" }
     }
     assert(changes.len() == 2)
@@ -942,11 +942,11 @@ test "the command table lists ten commands, and each parses its own examples" {
     assert(table.len() == 10)
     for spec in table {
         for args in spec.examples {
-            let parsed = try { parse_command(args.view_of(), "bmem")? }
+            let parsed = try { parse_command(args.view_of(), "memo")? }
             assert(parsed.is_ok())
         }
         for opt in spec.options {
-            assert(spec.help("bmem").contains(opt.flag))
+            assert(spec.help("memo").contains(opt.flag))
         }
     }
     assert(is_calendar_date("2024-02-29"))
@@ -1030,11 +1030,11 @@ test "only an enabled compact table with explicit URL and model permits uploads"
     for bad in ["false", "{}", "''", "'  '", "'\u{a0}'"] {
         assert(parse_compaction("${doc}reasoning_effort=$bad") is .Misconfigured(_))
     }
-    assert(parse_command(["compact"], "bmem")? is .Compact(.Drain))
-    assert(parse_command(["compact", "--check"], "bmem")? is .Compact(.Check))
-    assert(parse_command(["compact", "--status"], "bmem")? is .Compact(.Status))
-    assert((try parse_command(["compact", "--status", "--check"], "bmem")).is_err())
-    assert((try parse_command(["compact", "extra"], "bmem")).is_err())
+    assert(parse_command(["compact"], "memo")? is .Compact(.Drain))
+    assert(parse_command(["compact", "--check"], "memo")? is .Compact(.Check))
+    assert(parse_command(["compact", "--status"], "memo")? is .Compact(.Status))
+    assert((try parse_command(["compact", "--status", "--check"], "memo")).is_err())
+    assert((try parse_command(["compact", "extra"], "memo")).is_err())
 }
 
 test "Windows key lookup ignores HOME and falls back to both native home components" {
@@ -1074,7 +1074,7 @@ test "a drain that finds work already settled clears both markers before reading
         std.sys.write_text(pending_path(d), "")?
         std.sys.write_text(failed_path(d), "stale")?
         let endpoint = Endpoint { url: "https://example.org/chat/completions", model: "test", reasoning_effort: .None }
-        assert(drain_and_record(d, "bmem", Config {}, endpoint).is_none())
+        assert(drain_and_record(d, "memo", Config {}, endpoint).is_none())
         assert(!std.sys.Fs.exists(pending_path(d))?)
         assert(!std.sys.Fs.exists(failed_path(d))?)
     }
@@ -1185,14 +1185,14 @@ test "merge compaction jobs attach bounded ground-truth context alongside the tw
         assert(tree_put(d, 0, 256, "first 256 $pad")?)
         assert(tree_put(d, 256, 512, "second 256 $pad")?)
 
-        let .Ready(j16) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 16 })? else { assert(false); return }
+        let .Ready(j16) = job_from_block(d, "memo", cfg, Block { lo: 0, hi: 16 })? else { assert(false); return }
         let t16 = format_task(j16, cfg)
         assert(t16.contains("<input>") && !t16.contains("<context>") && !t16.contains("<merge>"))
         let close16 = t16.find("\n</input>")?
         let prev_prefix = t16[0..close16 + 1].clone()
 
         for hi in [32u64, 64u64, 256u64] {
-            let .Ready(job) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
+            let .Ready(job) = job_from_block(d, "memo", cfg, Block { lo: 0, hi: hi })? else { assert(false); return }
             let task = format_task(job, cfg)
             assert(task.contains("<input>\n- item 0") && !task.contains("<context>") && !task.contains("#0 2026-01-01") && task.contains("<merge>"))
             assert(task.starts_with(prev_prefix))
@@ -1200,7 +1200,7 @@ test "merge compaction jobs attach bounded ground-truth context alongside the tw
             prev_prefix = task[0..close + 1].clone()
         }
 
-        let .Ready(j512) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        let .Ready(j512) = job_from_block(d, "memo", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(j512.context.len() == 256)
         let t512 = format_task(j512, cfg)
         assert(t512.starts_with("<context>\n#0-1: pair 0") && t512.contains("#510-511: pair 255"))
@@ -1213,17 +1213,17 @@ test "merge compaction jobs attach bounded ground-truth context alongside the tw
             blank2[bi] = 32u8
         }
         std.sys.Fs.write(p2, blank2)?
-        let .Bad(message) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        let .Bad(message) = job_from_block(d, "memo", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(message.contains("blank") && message.contains("forget"))
 
         let corrupt2 = raw2.clone()
         corrupt2[0] = 0xffu8
         std.sys.Fs.write(p2, corrupt2)?
-        let .Bad(cmsg) = job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
+        let .Bad(cmsg) = job_from_block(d, "memo", cfg, Block { lo: 0, hi: 512 })? else { assert(false); return }
         assert(cmsg.contains("corrupt") && cmsg.contains("forget"))
 
         std.sys.Fs.write(p2, raw2[0..raw2.len() - TREE_REC].to_vec())?
-        assert(job_from_block(d, "bmem", cfg, Block { lo: 0, hi: 512 })? is .Missing)
+        assert(job_from_block(d, "memo", cfg, Block { lo: 0, hi: 512 })? is .Missing)
     }
 }
 
@@ -1324,10 +1324,10 @@ test "tree_put_from guards raw parent writes against missing children" {
         defer { let _ = try { std.r#test.TempDir.close(move tmp)? } }
         let d = tmp.path()
         std.sys.Fs.make_dir_all(tree_dir(d))?
-        assert(!tree_put_from(d, "bmem", Block { lo: 0, hi: 4 }, "parent", [], true)?)
-        assert(tree_put_from(d, "bmem", Block { lo: 0, hi: 2 }, "left", [], true)?)
-        assert(!tree_put_from(d, "bmem", Block { lo: 0, hi: 4 }, "parent", [], true)?)
-        assert(tree_put_from(d, "bmem", Block { lo: 2, hi: 4 }, "right", [], true)?)
-        assert(tree_put_from(d, "bmem", Block { lo: 0, hi: 4 }, "parent", [], true)?)
+        assert(!tree_put_from(d, "memo", Block { lo: 0, hi: 4 }, "parent", [], true)?)
+        assert(tree_put_from(d, "memo", Block { lo: 0, hi: 2 }, "left", [], true)?)
+        assert(!tree_put_from(d, "memo", Block { lo: 0, hi: 4 }, "parent", [], true)?)
+        assert(tree_put_from(d, "memo", Block { lo: 2, hi: 4 }, "right", [], true)?)
+        assert(tree_put_from(d, "memo", Block { lo: 0, hi: 4 }, "parent", [], true)?)
     }
 }
