@@ -3,5 +3,5 @@
 target/
 dist/
 __pycache__/
-bmem.exe
+memo.exe
 *.o

@@ -3,7 +3,7 @@
 
 Runs every command, invariant, error message, locking race, crash recovery,
 credential guard, Antigravity handoff, and search path against the compiled
-`bmem` binary (`python3 test.py --bin target/bmem`).
+`memo` binary (`python3 test.py --bin target/memo`).
 """
 
 import argparse
@@ -33,14 +33,14 @@ if os.name == "nt" and not sys.flags.utf8_mode:
     sys.exit(subprocess.call([sys.executable, "-X", "utf8"] + sys.argv))
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-DEFAULT_BIN = os.path.join(HERE, "target", "bmem.exe" if os.name == "nt" else "bmem")
+DEFAULT_BIN = os.path.join(HERE, "target", "memo.exe" if os.name == "nt" else "memo")
 
 ap = argparse.ArgumentParser(description="BloodMem black-box CLI verification suite")
-ap.add_argument("--bin", default=DEFAULT_BIN, help="path to compiled bmem binary")
+ap.add_argument("--bin", default=DEFAULT_BIN, help="path to compiled memo binary")
 ARGS = ap.parse_args()
 MEMO_BIN = os.path.abspath(ARGS.bin)
 if not os.path.isfile(MEMO_BIN):
-    sys.exit("bmem binary not found at %s; run `blood build --release -o target/bmem` first" % MEMO_BIN)
+    sys.exit("memo binary not found at %s; run `blood build --release -o target/memo` first" % MEMO_BIN)
 memo = [MEMO_BIN]
 
 MODELS_ENV = os.environ.get("BLOODMEM_MODELS") or os.environ.get("OPTMEM_MODELS")
@@ -223,7 +223,7 @@ check(sub_help.returncode == 0 and sub_help.stdout.startswith("usage: ")
       "subcommand --help failed or touched store: " + sub_help.stdout + sub_help.stderr)
 smoke = run("wake")
 check(smoke.returncode == 0 and "No memories yet" in smoke.stdout,
-      "the bmem CLI does not run: " + smoke.stdout + smoke.stderr)
+      "the memo CLI does not run: " + smoke.stdout + smoke.stderr)
 
 # a typo in MEMORY_DIR must not silently open a second, empty identity
 ghost = run("wake", store=d + "-typo")
@@ -268,8 +268,6 @@ woke = subprocess.run(memo + ["wake"], capture_output=True, text=True, encoding=
 check(woke.returncode == 0 and "You are awake." in woke.stdout,
       "after init, wake must work with zero configuration")
 
-# OptMem coexistence: if only ~/.optmem/memory exists, bmem uses it automatically;
-# if both ~/.bloodmem/memory and ~/.optmem/memory exist, ~/.bloodmem/memory wins.
 coex_home = tempfile.mkdtemp(prefix="bloodmem-coex-")
 coex_env = {k: v for k, v in os.environ.items() if k not in ("MEMORY_DIR", "ANTIGRAVITY_AGENT", "OPTMEM_MODELS")}
 coex_env["HOME"] = coex_home
@@ -278,11 +276,11 @@ optmem_store = os.path.join(coex_home, ".optmem", "memory")
 write_synthetic_store(optmem_store, 1, fill_tree=False)
 r_coex1 = subprocess.run(memo + ["init"], capture_output=True, text=True, encoding="utf-8", env=coex_env)
 check(r_coex1.returncode == 0 and "Found ~/.optmem/memory: 1 memory." in r_coex1.stdout,
-      "bmem should reuse existing ~/.optmem/memory when ~/.bloodmem/memory is absent:\n" + r_coex1.stdout + r_coex1.stderr)
+      "memo should reuse existing ~/.optmem/memory when ~/.bloodmem/memory is absent:\n" + r_coex1.stdout + r_coex1.stderr)
 r_coex_w1 = subprocess.run(memo + ["wake"], capture_output=True, text=True, encoding="utf-8", env=coex_env)
 check(r_coex_w1.returncode == 0 and "memory number 0" in r_coex_w1.stdout
       and not os.path.exists(os.path.join(coex_home, ".bloodmem", "memory")),
-      "bmem wake should read ~/.optmem/memory without creating ~/.bloodmem/memory:\n" + r_coex_w1.stdout)
+      "memo wake should read ~/.optmem/memory without creating ~/.bloodmem/memory:\n" + r_coex_w1.stdout)
 bloodmem_store = os.path.join(coex_home, ".bloodmem", "memory")
 os.makedirs(os.path.join(bloodmem_store, "TREE"))
 open(os.path.join(bloodmem_store, "LOG.txt"), "wb").close()
@@ -1298,20 +1296,20 @@ if os.name != "nt":
         check(r_full.returncode == 1, "wake to /dev/full must exit 1, got %d" % r_full.returncode)
     sym_root = tempfile.mkdtemp(prefix="bloodmem-sym-")
     decoy_dir_parent = os.path.join(sym_root, "p1")
-    os.makedirs(os.path.join(decoy_dir_parent, "bmem"))
+    os.makedirs(os.path.join(decoy_dir_parent, "memo"))
     decoy_file_parent = os.path.join(sym_root, "p2")
     os.makedirs(decoy_file_parent)
-    decoy_file = os.path.join(decoy_file_parent, "bmem")
+    decoy_file = os.path.join(decoy_file_parent, "memo")
     with open(decoy_file, "w", encoding="utf-8") as f:
         f.write("not executable\n")
     os.chmod(decoy_file, 0o644)
     sym_dir = os.path.join(sym_root, "p3")
     os.makedirs(sym_dir)
-    sym_bin = os.path.join(sym_dir, "bmem")
+    sym_bin = os.path.join(sym_dir, "memo")
     os.symlink(MEMO_BIN, sym_bin)
     sym_env = make_env(store=dreg)
     sym_env["PATH"] = os.pathsep.join([decoy_dir_parent, decoy_file_parent, sym_dir, sym_env.get("PATH", "")])
-    r_sym = subprocess.run(["bmem", "init"], capture_output=True, text=True, encoding="utf-8", env=sym_env)
+    r_sym = subprocess.run(["memo", "init"], capture_output=True, text=True, encoding="utf-8", env=sym_env)
     expected_sym = expected_pretty(sym_bin)
     check(r_sym.returncode == 0 and expected_sym in r_sym.stdout,
           "PATH symlink did not keep symlink spelling (%s) in init:\n%s" % (expected_sym, r_sym.stdout))
@@ -1969,8 +1967,8 @@ def setup_block(text):
 home = tempfile.mkdtemp(prefix="bloodmem-readme-")
 os.makedirs(os.path.join(home, ".bloodmem"))
 if os.name != "nt":
-    os.symlink(MEMO_BIN, os.path.join(home, ".bloodmem", "bmem"))
-    r = subprocess.run([os.path.join(home, ".bloodmem", "bmem"), "init"], capture_output=True, text=True, encoding="utf-8",
+    os.symlink(MEMO_BIN, os.path.join(home, ".bloodmem", "memo"))
+    r = subprocess.run([os.path.join(home, ".bloodmem", "memo"), "init"], capture_output=True, text=True, encoding="utf-8",
                        env={"HOME": home, "PATH": os.environ["PATH"], "BLOODMEM_MODELS": NO_MODELS})
     readme = open(os.path.join(HERE, "README.md"), encoding="utf-8").read()
     check(setup_block(r.stdout) == setup_block(readme.split("## The prompt")[1]), "the README prompt differs from init")
@@ -2548,7 +2546,7 @@ def compact_refused(code, why):
     lab.note()
     lab.note()
     r = lab.run("compact")
-    check(r.returncode == 1 and why in r.stderr and re.search(r"1 summary due\. To try again, run: .*bmem.* compact$", r.stderr.rstrip()), "%s: %s" % (code, r.stderr))
+    check(r.returncode == 1 and why in r.stderr and re.search(r"1 summary due\. To try again, run: .*memo.* compact$", r.stderr.rstrip()), "%s: %s" % (code, r.stderr))
     asked = len(lab.server.seen)
     check(asked == 1, "%s: %d requests for one refusal" % (code, asked))
     w = lab.run("wake")
@@ -3039,7 +3037,7 @@ for want, bad in (
         ("real date", [{"id": "a", "query": "q", "gold": [], "since": "2023-02-29"}])):
     refused_compare(want, *record_args, "--cases", write_lines(os.path.join(cs, "bad.jsonl"), bad))
 refused_compare("No such file", *record_args, "--cases", os.path.join(cs, "missing.jsonl"))
-refused_compare("is not a bmem binary", *record_args, "--cases", cases_path, "--bin", os.path.join(cs, "no-bmem"))
+refused_compare("is not a memo binary", *record_args, "--cases", cases_path, "--bin", os.path.join(cs, "no-memo"))
 refused_compare("No memories in", *record_args, "--cases", cases_path, "--store", cs)
 refused_compare("points inside --store", "record", "--bin", MEMO_BIN, "--store", cstore,
                 "--out", os.path.join(cstore, "LOG.txt"), "--mode", "keyword", "--cases", cases_path)
@@ -3049,7 +3047,7 @@ refused_compare("needs a model directory", *record_args, "--cases", cases_path, 
 refused_compare("Only 0 of 128 memories got a vector", *record_args, "--cases", write_lines(
     os.path.join(cs, "one.jsonl"), CASES[:1]), "--mode", "hybrid", "--models", cs)
 if os.name != "nt":
-    fake = write_lines(os.path.join(cs, "fake-bmem"), [
+    fake = write_lines(os.path.join(cs, "fake-memo"), [
         "#!/bin/sh", "echo '1 of 1 candidate, no score floor. Partial hybrid search, best first. Searched 1 memory in x, all dates.'"])
     os.chmod(fake, 0o755)
     refused_compare("used partial hybrid search for case paged", *record_args, "--cases", cases_path, "--bin", fake)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the search results of two bmem builds, query by query.
+"""Compare the search results of two memo builds, query by query.
 
 Searches run on temporary copies of the store with an empty home directory, so
 the store stays unchanged and compaction stays off. Run files hold memory IDs,
@@ -46,8 +46,8 @@ Cases file, one JSON object per line:
   since   optional YYYY-MM-DD, recall only
 
 Examples:
-  {SELF} compare --before ./bmem-old --after target/bmem --store ~/.bloodmem/memory --cases cases.jsonl --mode keyword
-  {SELF} record --bin target/bmem --store ~/.bloodmem/memory --cases cases.jsonl --out after.json --mode hybrid --models ~/.bloodmem/models
+  {SELF} compare --before ./memo-old --after target/memo --store ~/.bloodmem/memory --cases cases.jsonl --mode keyword
+  {SELF} record --bin target/memo --store ~/.bloodmem/memory --cases cases.jsonl --out after.json --mode hybrid --models ~/.bloodmem/models
   {SELF} diff before.json after.json --cases cases.jsonl
 
 Exit status: 0 when the work is done, also when results got worse. 1 for invalid input or failed work, with the fix on stderr."""
@@ -188,7 +188,7 @@ class Recorder:
         self.models = models or os.path.join(tmp, "no-models")
         self.stores = {}
 
-    def bmem(self, prefix, what, *argv):
+    def memo(self, prefix, what, *argv):
         env = dict(os.environ, HOME=self.tmp, USERPROFILE=self.tmp, MEMORY_DIR=self.stores[prefix],
                    BLOODMEM_MODELS=self.models, OPTMEM_MODELS=self.models)
         env.pop("ANTIGRAVITY_AGENT", None)
@@ -201,14 +201,14 @@ class Recorder:
             raise Problem(f"{self.args.bin} did not run for {what}: {e}") from None
         if r.returncode:
             why = r.stderr.decode("utf-8", "replace").strip() or f"exit status {r.returncode}"
-            hint = " Run bmem compact or bmem nap on --store first." if "not compressed yet" in why else ""
+            hint = " Run memo compact or memo nap on --store first." if "not compressed yet" in why else ""
             raise Problem(f"{self.args.bin} failed for {what}: {why.splitlines()[0]}{hint}")
         return r.stdout.decode("utf-8", "replace").split("\n")
 
     def embed_all(self, prefix, store):
         vectors = stalls = 0
         while vectors < prefix:
-            self.bmem(prefix, f"the warmup of {prefix} memories", "recall", "--search", "--limit", "1", "warmup")
+            self.memo(prefix, f"the warmup of {prefix} memories", "recall", "--search", "--limit", "1", "warmup")
             try:
                 with closing(sqlite3.connect(os.path.join(store, ".search", "index.sqlite"))) as db:
                     count = db.execute("SELECT COUNT(*) FROM vec").fetchone()[0]
@@ -254,7 +254,7 @@ class Recorder:
         argv += ["--since", case["since"]] if "since" in case else []
         first, ranked, cursor, seen_cursors, cov = None, [], [], set(), None
         while first is None or cursor:
-            lines = self.bmem(case["prefix"], what, *argv, *cursor, "--", case["query"])
+            lines = self.memo(case["prefix"], what, *argv, *cursor, "--", case["query"])
             engine_label, nothing_to_search = self.parse_recall_header(lines[0])
             page_cov = {"engine": None, "full_dense": False} if nothing_to_search else self.coverage(engine_label, what)
             cov = cov or page_cov
@@ -276,7 +276,7 @@ class Recorder:
     def wake(self, case, what):
         all_lines, part_args, seen_parts = [], [], set()
         while True:
-            lines = self.bmem(case["prefix"], what, "wake", f"--for={case['query']}", *part_args)
+            lines = self.memo(case["prefix"], what, "wake", f"--for={case['query']}", *part_args)
             all_lines += lines
             if "You are awake." in lines:
                 break
@@ -325,7 +325,7 @@ def check_out_path(out_path, args, extra_protected=()):
 
 def check_record(args, extra_protected=()):
     if not os.path.isfile(args.bin) or not os.access(args.bin, os.X_OK):
-        raise Problem(f"{args.bin} is not a bmem binary. To build one, run: blood build --release -o target/bmem")
+        raise Problem(f"{args.bin} is not a memo binary. To build one, run: blood build --release -o target/memo")
     log = os.path.join(args.store, "LOG.txt")
     store_len = os.path.getsize(log) // LOG_REC if os.path.isfile(log) else 0
     if not store_len:
@@ -342,7 +342,7 @@ def check_record(args, extra_protected=()):
 
 def record_checked(args, cases, store_len, store_sha256, models):
     results = []
-    with tempfile.TemporaryDirectory(prefix="bmem-compare-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="memo-compare-") as tmp:
         recorder = Recorder(args, models, tmp)
         for case in cases.values():
             if case["prefix"] not in recorder.stores:
@@ -519,7 +519,7 @@ def cmd_record(args):
 
 
 def cmd_compare(args):
-    with tempfile.TemporaryDirectory(prefix="bmem-compare-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="memo-compare-") as tmp:
         out_dir = args.out_dir or tmp
         os.makedirs(out_dir, exist_ok=True)
         runs = [argparse.Namespace(**{**vars(args), "bin": binary, "out": os.path.join(out_dir, f"{name}.json")})
@@ -548,20 +548,20 @@ def main(argv):
     commands = root.add_subparsers(dest="command", required=True, metavar="{record,diff,compare}")
     subs = {}
     for name, action, about in (
-            ("record", cmd_record, "run every case on one bmem binary and save the IDs it returns"),
+            ("record", cmd_record, "run every case on one memo binary and save the IDs it returns"),
             ("diff", diff, "report what changed between two saved runs"),
-            ("compare", cmd_compare, "record two bmem binaries, then diff them")):
+            ("compare", cmd_compare, "record two memo binaries, then diff them")):
         sub = subs[name] = commands.add_parser(name, prog=f"{SELF} {name}", help=about, description=about, **shape)
         sub.set_defaults(action=action)
         if name == "record":
-            sub.add_argument("--bin", required=True, metavar="BMEM", help="the bmem binary to run")
+            sub.add_argument("--bin", required=True, metavar="MEMO", help="the memo binary to run")
             sub.add_argument("--out", required=True, metavar="RUN.json", help="the run file to write; replaced if it exists")
         elif name == "diff":
             sub.add_argument("before", metavar="BEFORE.json")
             sub.add_argument("after", metavar="AFTER.json")
         else:
-            sub.add_argument("--before", required=True, metavar="BMEM", help="the bmem binary to compare against")
-            sub.add_argument("--after", required=True, metavar="BMEM", help="the bmem binary to judge")
+            sub.add_argument("--before", required=True, metavar="MEMO", help="the memo binary to compare against")
+            sub.add_argument("--after", required=True, metavar="MEMO", help="the memo binary to judge")
             sub.add_argument("--out-dir", metavar="DIR", help="keep before.json and after.json in this directory")
         sub.add_argument("--cases", required=True, metavar="CASES.jsonl", help="the queries and their answers, as below")
         if name != "record":
@@ -570,7 +570,7 @@ def main(argv):
             sub.add_argument("--store", required=True, metavar="DIR", help="the memory directory; it is copied, never changed")
             sub.add_argument("--mode", required=True, choices=("keyword", "hybrid"), help="keyword uses no model")
             sub.add_argument("--models", metavar="DIR", help="hybrid only: holds mdbr-leaf-ir; default $BLOODMEM_MODELS")
-            sub.add_argument("--limit", type=positive, default=None, metavar="N", help="rows per recall page, from 1; default bmem's own")
+            sub.add_argument("--limit", type=positive, default=None, metavar="N", help="rows per recall page, from 1; default memo's own")
     parser = subs.get(argv[0], root) if argv else root
     if len(argv) < 2 and (not argv or parser is not root):
         parser.print_help()

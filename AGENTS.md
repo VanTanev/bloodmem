@@ -8,7 +8,7 @@
 - Use the control-plane Blood install (`blood` on PATH, pinned to `f3fc22cb0beab5bef698feaf274a7d472deb61af` reporting `blood 0.0.23`).
   Update `rev` pins in `package.blood` and rerun `blood pkg lock` only when the control plane bumps the Blood toolchain.
 - Keep `LOG.txt` and `TREE/` byte-format compatible with existing OptMem and BloodMem stores: fixed-width `LOG_REC = 320`, `TREE_REC = 288`, UTF-8, append-only under `.lock`.
-- Treat `.search/index.sqlite` as a disposable cache that rebuilds from `LOG.txt` and falls back to `:memory:` on I/O errors; search failures must never block `bmem wake`.
+- Treat `.search/index.sqlite` as a disposable cache that rebuilds from `LOG.txt` and falls back to `:memory:` on I/O errors; search failures must never block `memo wake`.
 - Keep the credential scanner fail-closed: any PCRE budget exhaustion or compile error refuses the write rather than silently accepting a secret.
 
 ## Verification
@@ -19,8 +19,8 @@ Run the full check gate before pushing:
 blood check --all-errors
 blood lint
 blood test
-blood build --release -o target/bmem
-python3 test.py --bin target/bmem
+blood build --release -o target/memo
+python3 test.py --bin target/memo
 ```
 
 When changing credential rules or Unicode tokenizer tables, also verify `python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`.

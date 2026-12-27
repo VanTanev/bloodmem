@@ -56,12 +56,12 @@ jobs:
       - name: Build release binary and run black-box CLI suite
         run: |
           mkdir -p target
-          blood build --release -o target/bmem
-          python3 test.py --bin target/bmem
+          blood build --release -o target/memo
+          python3 test.py --bin target/memo
 
       - name: Verify static musl build
         run: |
           mkdir -p target/musl
-          blood build --release --target x86_64-unknown-linux-musl -o target/musl/bmem
-          file target/musl/bmem
-          python3 test.py --bin target/musl/bmem
+          blood build --release --target x86_64-unknown-linux-musl -o target/musl/memo
+          file target/musl/memo
+          python3 test.py --bin target/musl/memo

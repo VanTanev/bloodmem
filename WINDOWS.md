@@ -2,20 +2,23 @@
 
 The prebuilt Windows `x86_64` binary is unsigned and requires an `x86-64-v3` CPU.
 AVX2 alone is insufficient.
-You can run `bmem.exe` without Python or ONNX Runtime.
+You can run `memo.exe` without Python or ONNX Runtime.
 
 ## Install and usage
 
-Download `bloodmem-windows-x86_64.zip` from GitHub Releases, verify its SHA-256 against `SHA256SUMS.txt`, extract `bmem.exe` to `%USERPROFILE%\.bloodmem\bmem.exe`, and run:
+Download `bloodmem-windows-x86_64.zip` from GitHub Releases, verify its SHA-256 against `SHA256SUMS.txt`, extract `memo.exe` to `%USERPROFILE%\.bloodmem\memo.exe`, and run:
 
 ```bat
-%USERPROFILE%\.bloodmem\bmem.exe init
+%USERPROFILE%\.bloodmem\memo.exe init
 ```
+
+Upgrades from releases that shipped `bmem.exe` do not remove the old binary.
+Replace the `## Memory` block from `memo.exe init`, update `compact.ps1` to call `memo.exe`, and delete `%USERPROFILE%\.bloodmem\bmem.exe`.
 
 If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe).
 
 Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windows).
-The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `bmem.exe`.
+The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `memo.exe`.
 [Compaction](README.md#compaction) uses `%SystemRoot%\System32\curl.exe`, which Windows 10 and 11 include.
 
 ## Schedule compaction
@@ -47,8 +50,8 @@ Avoid UTF-16 output from Windows PowerShell.
 Restrict both files' NTFS permissions to the task user and trusted administrators or SYSTEM.
 BloodMem rejects final reparse points but does not check the ACL.
 
-Run `bmem.exe compact --check` to test the connection without sending memories.
-Run `bmem.exe compact` directly or schedule it under the same user profile.
+Run `memo.exe compact --check` to test the connection without sending memories.
+Run `memo.exe compact` directly or schedule it under the same user profile.
 It exits successfully when disabled, idle or already running.
 
 Save this script as `%USERPROFILE%\.bloodmem\compact.ps1`.
@@ -56,7 +59,7 @@ Set `MEMORY_DIR` to the absolute path of the intended store.
 
 ```powershell
 $env:MEMORY_DIR = "$env:USERPROFILE\.bloodmem\memory"
-& "$env:USERPROFILE\.bloodmem\bmem.exe" compact
+& "$env:USERPROFILE\.bloodmem\memo.exe" compact
 exit $LASTEXITCODE
 ```
 
@@ -71,22 +74,22 @@ Register-ScheduledTask -TaskName BloodMem -Action $action -Trigger $trigger
 
 The execution policy override applies only to the scheduled PowerShell process.
 Keep the script writable only by trusted users.
-Use `bmem.exe compact --status` to check progress.
+Use `memo.exe compact --status` to check progress.
 Set `enabled = false` to pause the task’s work and resume manual summaries.
 
 ## Printed commands
 
-On Windows, `bmem.exe` prints every command in PowerShell syntax and pipes memory text over UTF-8 stdin so both Windows PowerShell 5.1 and PowerShell 7 preserve quotes, backslashes, and Unicode verbatim.
+On Windows, `memo.exe` prints every command in PowerShell syntax and pipes memory text over UTF-8 stdin so both Windows PowerShell 5.1 and PowerShell 7 preserve quotes, backslashes, and Unicode verbatim.
 Double each apostrophe inside the text:
 
 ```powershell
-& "$env:USERPROFILE\.bloodmem\bmem.exe" wake
-& "$env:USERPROFILE\.bloodmem\bmem.exe" recall --regex 'deepseek|opencode'
-& "$env:USERPROFILE\.bloodmem\bmem.exe" note 'Keep the proxy''s managed identity.'
-& "$env:USERPROFILE\.bloodmem\bmem.exe" nap 16-31 'The proxy uses managed identity.'
+& "$env:USERPROFILE\.bloodmem\memo.exe" wake
+& "$env:USERPROFILE\.bloodmem\memo.exe" recall --regex 'deepseek|opencode'
+& "$env:USERPROFILE\.bloodmem\memo.exe" note 'Keep the proxy''s managed identity.'
+& "$env:USERPROFILE\.bloodmem\memo.exe" nap 16-31 'The proxy uses managed identity.'
 ```
 
-To pipe text in PowerShell 5.1, first set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`, then run `'one memory line' | & "$env:USERPROFILE\.bloodmem\bmem.exe" note -`.
+To pipe text in PowerShell 5.1, first set `$OutputEncoding = [System.Text.UTF8Encoding]::new($false)`, then run `'one memory line' | & "$env:USERPROFILE\.bloodmem\memo.exe" note -`.
 
 ## Build and test on Windows
 
@@ -95,8 +98,8 @@ Requires Blood 0.0.23, Clang 16+, `lld-link`, Visual Studio Build Tools, and the
 ```powershell
 blood pkg fetch
 blood load .
-blood build --release -o target\bmem.exe
-python test.py --bin target\bmem.exe
+blood build --release -o target\memo.exe
+python test.py --bin target\memo.exe
 ```
 
 In `test.py`, POSIX permission checks (`chmod 0` / read-only directories) are skipped on Windows because `chmod` only sets the read-only attribute.

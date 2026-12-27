@@ -8,10 +8,10 @@ Use this guide when changing storage, locking, credential detection, query parsi
    `LOG.txt` uses `LOG_REC = 320` bytes per record (`#<id> YYYY-MM-DD <text>` padded with spaces plus `\n`), and `TREE/<size>` uses `TREE_REC = 288` bytes per record.
    Multi-byte UTF-8 characters are counted in bytes.
    Records are sliced as raw bytes before UTF-8 decoding.
-   Stores written by Python OptMem (`memo`) and BloodMem (`bmem`) are interchangeable byte for byte, and `bmem` automatically reuses `~/.optmem/memory` when `~/.bloodmem/memory` does not exist.
+   Stores written by Python OptMem and BloodMem are interchangeable byte for byte, and `memo` automatically reuses `~/.optmem/memory` when `~/.bloodmem/memory` does not exist.
 2. **Crash-safe append and cross-process locking.**
    Every write (`log_append`, `tree_put`, `tree_drop`) acquires an exclusive lock on `<memory>/.lock` via `std.sys.Fs.with_lock`, measures target lengths through symlinks (`stat_follow_os` and `stat_fd` on the opened descriptor before truncating), truncates any partial trailing record (`len % rec != 0`), writes complete records, and calls `sync`.
-   Concurrent `bmem note` processes assign contiguous, unique IDs with zero lost or interleaved records.
+   Concurrent `memo note` processes assign contiguous, unique IDs with zero lost or interleaved records.
 3. **Fail-closed credential refusal.**
    `check_memory_text` rejects empty inputs, multi-line inputs (including Unicode line separators matching Python `str.splitlines()`), inputs over `ENTRY_CHARS` bytes, and any text matching the 300 generated scanner rules or 6 extra rules.
    The 3 PCRE extra rules use fallible `regex.compile_pcre_with` and `try_captures_at` APIs.
@@ -22,7 +22,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Corrupt cache files, including negative FTS/vector rowids, out-of-range vector IDs, or wrong-length vector blobs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
    Read-only or locked cache directories fall back to `:memory:`.
    While vectors are missing, `credit_matches_without_vector` gives each keyword match without a vector the best similarity of the scan, so that the missing vector costs it no points.
-   Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `bmem wake` from waking a session: the cover is delivered, and a warning goes to stderr.
+   Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `memo wake` from waking a session: the cover is delivered, and a warning goes to stderr.
    `recall --page` never embeds new vectors, because they would change the ranks that the cursor covers.
 5. **WordPiece and BERT numerical parity.**
    Pure-Blood WordPiece tokenization (`wordpiece.blood` + `wordpiece_unicode.blood`) preserves `added_tokens`, applies Unicode 16.0.0 NFD accent stripping (including algorithmic Hangul Jamo decomposition), strips `Cc` and `Cf` controls, splits on Unicode `P*` punctuation, and truncates at 126 content tokens.
@@ -55,7 +55,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
 
 - **Contracts (`requires` and `ensures`)** guard dyadic cover bounds and record padding alignment.
 - **Native Blood tests (`bloodmem_tests.blood`, run via `blood test`)** verify cover tiling, compiling all 352 generated credential regexes in `pkg/regex`, URL credential password filtering (including anchored `true|false|null` placeholders), multibyte query parsing, `WordPiece` normalization/added-tokens/NFD/Hangul/truncation, ONNX protobuf `u64.MAX` overflow rejection, `dyn_quantize_u8`, `layer_norm_inplace`, `matmul_q8` SIMD vs scalar reference, `dot_i8_simd` SIMD vs scalar reference, partial-record repair, SQLite FTS5 sync/rebuild, typo correction, identifier, recency and score-floor ranking, `:memory:` fallback, and corrupt FTS/vector rowid rejection and cache deletion.
-- **Black-box CLI suite (`python3 test.py --bin target/bmem`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, `~/.bloodmem` and `~/.optmem` fallback precedence, symlinked `PATH` tool path (skipping directories and non-executable files), stdout write failure exit status, multibyte stdin truncation, Unicode/spaces paths, synchronous compaction against a loopback Chat Completions server (isolated profiles, optional keys, base paths, request fields, probes, contention, refusals, outages, clock skew, bad replies, process death and a `forget` during a request), and real-model hybrid search when `BLOODMEM_MODELS` or `OPTMEM_MODELS` is set.
+- **Black-box CLI suite (`python3 test.py --bin target/memo`)** drives the compiled executable across every subcommand, error message, config knob, paging boundary, Antigravity handoff, concurrent 16-process locking stress, corrupt/read-only cache, `~/.bloodmem` and `~/.optmem` fallback precedence, symlinked `PATH` tool path (skipping directories and non-executable files), stdout write failure exit status, multibyte stdin truncation, Unicode/spaces paths, synchronous compaction against a loopback Chat Completions server (isolated profiles, optional keys, base paths, request fields, probes, contention, refusals, outages, clock skew, bad replies, process death and a `forget` during a request), and real-model hybrid search when `BLOODMEM_MODELS` or `OPTMEM_MODELS` is set.
 - **Generator checks** (`python3 tools/gen_credentials.py --check` and `python3 tools/gen_unicode_bert.py --check`) verify both generated Blood files match their pinned upstream definitions (`gen_unicode_bert.py` pins Unicode `16.0.0`, requiring Python 3.14+).
 
 ## Running checks
@@ -64,8 +64,8 @@ Use this guide when changing storage, locking, credential detection, query parsi
 blood check --all-errors
 blood lint
 blood test --show-output
-blood build --release -o target/bmem
-python3 test.py --bin target/bmem
+blood build --release -o target/memo
+python3 test.py --bin target/memo
 python3 tools/gen_credentials.py --check
 python3 tools/gen_unicode_bert.py --check
 ```
