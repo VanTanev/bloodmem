@@ -531,38 +531,38 @@ pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], scope: IdScope) -> V
     run_fts_keywords(idx.db, expr, scope.total)?
 }
 
-/// Sums standard BM25 IDF across `words` within `scope`.
-pub fn SearchIndex.query_idf_sum(
+/// Distinct-term IDF mass and term count matched by one memory.
+@derive(Copy, std.Eq, std.Show)
+pub struct DocIdfMatch {
+    pub idf: f64,
+    pub terms: u64,
+}
+
+/// Per-query IDF denominator and per-candidate distinct-term IDF coverage.
+pub struct QueryIdfStats {
+    pub total_idf: f64,
+    pub term_count: u64,
+    pub by_id: Map<u64, DocIdfMatch>,
+}
+
+/// Computes BM25 IDF across `words` within `scope` and distinct-term IDF coverage
+/// for each candidate ID in `candidates`, skipping `unmatched_ident_words` for hits
+/// while keeping them in `total_idf` and `term_count`.
+pub fn SearchIndex.query_idf_stats(
     idx: SearchIndex,
     words: [str],
+    unmatched_ident_words: Set<str>,
     scope: IdScope,
-) -> f64 needs { SqliteNative } fails { SqliteError } {
+    candidates: Map<u64, f64>,
+) -> QueryIdfStats needs { SqliteNative } fails { SqliteError } {
     let n = scope.len()
+    let by_id: Map<u64, DocIdfMatch> = Map.new()
     if words.len() == 0 || n == 0 {
-        return 0.0
+        return QueryIdfStats { total_idf: 0.0, term_count: 0, by_id: by_id }
     }
     let nf = n.to_f64()
     let total_idf: f64 = 0.0
-    if !scope.is_filtered() {
-        let st = idx.db.prepare("SELECT count(*) FROM fts WHERE fts MATCH ? AND rowid<?")?
-        defer { SqliteStmt.finalize(move st) }
-        for word in words {
-            if word.is_empty() {
-                continue
-            }
-            let _ = st.reset()
-            st.bind_str(1, fts_quote(word))?
-            st.bind_i64(2, scope.total.to_i64())?
-            let rc = st.step()
-            if rc != SQLITE_ROW {
-                fail db_errmsg(idx.db.raw, rc)
-            }
-            let raw = st.col_i64(0)
-            let df = if raw < 0 { 0.0 } else { std.num.min(raw.to_u64(), n).to_f64() }
-            total_idf += std.f64.ln((nf - df + 0.5) / (df + 0.5) + 1.0)
-        }
-        return total_idf
-    }
+    let term_count: u64 = 0
     let st = idx.db.prepare("SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<?")?
     defer { SqliteStmt.finalize(move st) }
     for word in words {
@@ -572,6 +572,8 @@ pub fn SearchIndex.query_idf_sum(
         let _ = st.reset()
         st.bind_str(1, fts_quote(word))?
         st.bind_i64(2, scope.total.to_i64())?
+        let skip_hits = unmatched_ident_words.contains(word)
+        let matched: Vec<u64> = []
         let df_u: u64 = 0
         while true {
             let rc = st.step()
@@ -581,14 +583,24 @@ pub fn SearchIndex.query_idf_sum(
             if rc != SQLITE_ROW {
                 fail db_errmsg(idx.db.raw, rc)
             }
-            if scope.contains(checked_rowid(st.col_i64(0), scope.total)?) {
+            let id = checked_rowid(st.col_i64(0), scope.total)?
+            if scope.contains(id) {
                 df_u += 1
+                if !skip_hits && candidates.contains(id) {
+                    matched.push(id)
+                }
             }
         }
         let df = std.num.min(df_u, n).to_f64()
-        total_idf += std.f64.ln((nf - df + 0.5) / (df + 0.5) + 1.0)
+        let idf = std.f64.ln((nf - df + 0.5) / (df + 0.5) + 1.0)
+        total_idf += idf
+        term_count += 1
+        for id in matched {
+            let prev = by_id.lookup(id) ?? DocIdfMatch { idf: 0.0, terms: 0 }
+            by_id.insert(id, DocIdfMatch { idf: prev.idf + idf, terms: prev.terms + 1 })
+        }
     }
-    total_idf
+    QueryIdfStats { total_idf: total_idf, term_count: term_count, by_id: by_id }
 }
 
 pub fn SearchIndex.literal(idx: SearchIndex, needle: str, scope: IdScope) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {

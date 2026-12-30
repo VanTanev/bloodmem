@@ -18,6 +18,7 @@ priv const UPDATE_WINDOW: u64 = 8
 priv const UPDATE_NEAR_TIE: f64 = 0.90
 priv const HYBRID_WEAK_SCORE: f64 = 0.41
 priv const HYBRID_BM_COV_WEIGHT: f64 = 0.45
+priv const HYBRID_SINGLE_TERM_CAP: f64 = 0.12
 priv const HYBRID_JOINT_FLOOR: f64 = 0.28
 priv const HYBRID_BG_PRIOR_MEAN: f64 = 0.20
 priv const HYBRID_BG_PRIOR_WEIGHT: f64 = 20.0
@@ -368,31 +369,35 @@ priv enum DenseCoverage {
 
 priv fn has_calibrated_evidence(
     scores: Map<u64, f64>,
-    kw_hits: [ScoredHit],
-    q_idf: f64,
+    idf_stats: QueryIdfStats,
     dense: DenseEvidence,
     skip: Set<u64>,
     searched: u64,
 ) -> bool {
-    let kw_bm: Map<u64, f64> = Map.new()
-    for h in kw_hits {
-        kw_bm.insert(h.id, h.score)
-    }
     let best_cal: f64 = 0.0
     let best_joint: f64 = 0.0
     for id in scores.keys_view() {
         if skip.contains(id) {
             continue
         }
-        let bm = kw_bm.lookup(id) ?? 0.0
-        let bm_cov = if q_idf > 0.0 { std.num.min(1.0, bm / q_idf) } else { 0.0 }
+        let m = idf_stats.by_id.lookup(id) ?? DocIdfMatch { idf: 0.0, terms: 0 }
+        let raw_cov = if idf_stats.total_idf > 0.0 {
+            std.num.min(1.0, m.idf / idf_stats.total_idf)
+        } else {
+            0.0
+        }
+        let lex_cov = if idf_stats.term_count >= 2 && m.terms == 1 {
+            std.num.min(raw_cov, HYBRID_SINGLE_TERM_CAP)
+        } else {
+            raw_cov
+        }
         let cos = dense.top_cos.lookup(id) ?? 0.0
-        let cal = HYBRID_BM_COV_WEIGHT * bm_cov + cos
+        let cal = HYBRID_BM_COV_WEIGHT * lex_cov + cos
         if cal > best_cal {
             best_cal = cal
         }
         let excess = if cos > dense.bg_cos { cos - dense.bg_cos } else { 0.0 }
-        let joint = HYBRID_BM_COV_WEIGHT * bm_cov + excess
+        let joint = HYBRID_BM_COV_WEIGHT * lex_cov + excess
         if joint > best_joint {
             best_joint = joint
         }
@@ -629,25 +634,8 @@ priv fn run_search_on_index(
             }
             if coverage is .Complete(dense) {
                 if full_kw_winner is .None {
-                    let q_idf = idx.query_idf_sum(idf_words.view_of(), scope)?
-                    let evidence_hits = if unmatched_ident_words.is_empty() {
-                        kw_hits.clone()
-                    } else {
-                        let valid_words: Vec<str> = Vec.with_capacity(idf_words.len())
-                        for w in idf_words {
-                            if !unmatched_ident_words.contains(w) {
-                                valid_words.push(w.clone())
-                            }
-                        }
-                        if valid_words.len() == idf_words.len() {
-                            kw_hits.clone()
-                        } else if valid_words.is_empty() {
-                            []
-                        } else {
-                            idx.keywords(valid_words.view_of(), scope)?
-                        }
-                    }
-                    if !has_calibrated_evidence(scores, evidence_hits.view_of(), q_idf, dense, skip, searched) {
+                    let idf_stats = idx.query_idf_stats(idf_words.view_of(), unmatched_ident_words, scope, scores)?
+                    if !has_calibrated_evidence(scores, idf_stats, dense, skip, searched) {
                         scores = Map.new()
                     }
                 }
