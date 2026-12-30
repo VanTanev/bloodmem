@@ -467,6 +467,7 @@ priv fn has_calibrated_evidence(
     scores: Map<u64, f64>,
     idf_stats: QueryIdfStats,
     rare_ident_ids: Set<u64>,
+    rare_ident_idf: Map<u64, f64>,
     exact_phrase_ids: Set<u64>,
     dense: DenseEvidence,
     skip: Set<u64>,
@@ -479,8 +480,9 @@ priv fn has_calibrated_evidence(
             continue
         }
         let m = idf_stats.by_id.lookup(id) ?? DocIdfMatch { idf: 0.0, terms: 0 }
+        let extra_idf = rare_ident_idf.lookup(id) ?? 0.0
         let raw_cov = if idf_stats.total_idf > 0.0 {
-            std.num.min(1.0, m.idf / idf_stats.total_idf)
+            std.num.min(1.0, (m.idf + extra_idf) / idf_stats.total_idf)
         } else {
             0.0
         }
@@ -781,13 +783,35 @@ priv fn run_search_on_index(
 
     let literal_count: u64 = 0
     let rare_ident_ids: Set<u64> = Set.new()
-    for hits in ident_hits {
+    let rare_ident_idf: Map<u64, f64> = Map.new()
+    let credited_lit_toks: Set<str> = Set.new()
+    let zero_df_idf = if scope.len() > 0 {
+        std.f64.ln((scope.len().to_f64() + 0.5) / 0.5 + 1.0)
+    } else {
+        0.0
+    }
+    for i in 0..ident_hits.len() {
+        let hits = ident_hits[i]
+        let ident = terms.idents[i]
         let bonus = ident_bonus(hits.len())
         let is_exact_rare = hits.len() > 0 && hits.len() <= HYBRID_EXACT_IDENT_MAX_DF
+        let missing_fts_toks: u64 = 0
+        if is_exact_rare && ident.len() >= 4 {
+            for tok in move find_words(ident) {
+                if idf_words.contains(tok) && !credited_lit_toks.contains(tok) && !idx.has_keyword(tok, scope)? {
+                    let _ = credited_lit_toks.insert(move tok)
+                    missing_fts_toks += 1
+                }
+            }
+        }
+        let extra = zero_df_idf * missing_fts_toks.to_f64()
         for id in hits {
             add_score(mut scores, id, bonus)
             if is_exact_rare {
                 let _ = rare_ident_ids.insert(id)
+                if extra > 0.0 {
+                    add_score(mut rare_ident_idf, id, extra)
+                }
             }
         }
     }
@@ -863,6 +887,7 @@ priv fn run_search_on_index(
                     scores,
                     idf_stats,
                     rare_ident_ids,
+                    rare_ident_idf,
                     exact_phrase_ids,
                     dense,
                     skip,
