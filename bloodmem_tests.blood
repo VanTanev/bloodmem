@@ -769,16 +769,17 @@ test "has_calibrated_evidence rejects sparse noise and keeps strong joint hits" 
     let single_map: Map<u64, DocIdfMatch> = Map.new()
     single_map.insert(1, DocIdfMatch { idf: 8.0, terms: 1 })
     let single = QueryIdfStats { total_idf: 10.0, term_count: 2, by_id: single_map }
-    assert(!has_calibrated_evidence(scores, single, dense, Set.new(), 2000))
-    // 2-of-4 co-occurring match (idf=20/45) -> 0.45*(20/45) + 0.15 = 0.35 >= 0.28
+    assert(!has_calibrated_evidence(scores, single, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
+    // 2-of-4 co-occurring match (idf=20/45) -> 0.45*(20/45) + 0.15 = 0.35 >= 0.28, but < 0.43 with unmatched anchor
     let strong_map: Map<u64, DocIdfMatch> = Map.new()
     strong_map.insert(1, DocIdfMatch { idf: 20.0, terms: 2 })
     let strong = QueryIdfStats { total_idf: 45.0, term_count: 4, by_id: strong_map }
-    assert(has_calibrated_evidence(scores, strong, dense, Set.new(), 2000))
+    assert(has_calibrated_evidence(scores, strong, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
+    assert(!has_calibrated_evidence(scores, strong, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR + HYBRID_UNMATCHED_ANCHOR_PENALTY))
     // Covered hit in skip must not qualify unrelated rows
     let skip: Set<u64> = Set.new()
     let _ = skip.insert(1)
-    assert(!has_calibrated_evidence(scores, strong, dense, skip, 2000))
+    assert(!has_calibrated_evidence(scores, strong, dense, skip, 2000, HYBRID_JOINT_FLOOR))
 }
 
 test "covers_multiword_query requires at least two distinct query words" {
