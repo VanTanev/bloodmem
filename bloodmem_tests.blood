@@ -764,27 +764,34 @@ test "has_calibrated_evidence rejects sparse noise and keeps strong joint hits" 
     scores.insert(1, 0.70)
     let top_cos: Map<u64, f64> = Map.new()
     top_cos.insert(1, 0.40)
-    let dense = DenseEvidence { bg_cos: 0.25, top_cos: top_cos }
+    let dense = DenseEvidence { bg_cos: 0.25, std_deb: 0.05, top_cos: top_cos }
     let no_rare: Set<u64> = Set.new()
     // 1-of-2 non-co-occurring match (idf=8/10) is capped at HYBRID_SINGLE_TERM_CAP (0.12)
     let single_map: Map<u64, DocIdfMatch> = Map.new()
     single_map.insert(1, DocIdfMatch { idf: 8.0, terms: 1 })
     let single = QueryIdfStats { total_idf: 10.0, term_count: 2, by_id: single_map }
-    assert(!has_calibrated_evidence(scores, single, no_rare, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
+    assert(!has_calibrated_evidence(scores, single, no_rare, dense, Set.new(), 2000, false))
     // Same single-term hit survives when it holds an exact rare literal identifier
     let rare_one: Set<u64> = Set.new()
     let _ = rare_one.insert(1)
-    assert(has_calibrated_evidence(scores, single, rare_one, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
-    // 2-of-4 co-occurring match (idf=20/45) -> 0.45*(20/45) + 0.15 = 0.35 >= 0.28, but < 0.43 with unmatched anchor
+    assert(has_calibrated_evidence(scores, single, rare_one, dense, Set.new(), 2000, false))
+    // 2-of-4 co-occurring match (idf=20/45) -> 0.45*(20/45) + 0.15 = 0.35 >= 0.29, but < 0.44 with unmatched anchor
     let strong_map: Map<u64, DocIdfMatch> = Map.new()
     strong_map.insert(1, DocIdfMatch { idf: 20.0, terms: 2 })
     let strong = QueryIdfStats { total_idf: 45.0, term_count: 4, by_id: strong_map }
-    assert(has_calibrated_evidence(scores, strong, no_rare, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
-    assert(!has_calibrated_evidence(scores, strong, no_rare, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR + HYBRID_UNMATCHED_ANCHOR_PENALTY))
+    assert(has_calibrated_evidence(scores, strong, no_rare, dense, Set.new(), 2000, false))
+    assert(!has_calibrated_evidence(scores, strong, no_rare, dense, Set.new(), 2000, true))
+    // Strong semantic outlier (cdeb=0.48 >= 0.47, excess=0.23 >= 4.2*0.05) rescues pure paraphrase
+    let out_cos: Map<u64, f64> = Map.new()
+    out_cos.insert(1, 0.48)
+    let out_dense = DenseEvidence { bg_cos: 0.25, std_deb: 0.05, top_cos: out_cos }
+    let empty_lex = QueryIdfStats { total_idf: 40.0, term_count: 8, by_id: Map.new() }
+    assert(has_calibrated_evidence(scores, empty_lex, no_rare, out_dense, Set.new(), 2000, false))
+    assert(!has_calibrated_evidence(scores, empty_lex, no_rare, out_dense, Set.new(), 2000, true))
     // Covered hit in skip must not qualify unrelated rows
     let skip: Set<u64> = Set.new()
     let _ = skip.insert(1)
-    assert(!has_calibrated_evidence(scores, strong, no_rare, dense, skip, 2000, HYBRID_JOINT_FLOOR))
+    assert(!has_calibrated_evidence(scores, strong, no_rare, dense, skip, 2000, false))
 }
 
 test "has_unmatched_anchor handles multi-symbol, calendar years, and URLs" {
