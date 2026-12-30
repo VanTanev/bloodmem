@@ -1171,7 +1171,7 @@ if MODELS_ENV:
           and r.stdout.count("1 weak suggestion, 0 above floor") == 2 and "Weak match." in r.stdout
           and "recall --regex '%s'" % paraphrase in r.stdout,
           "real pure-Blood BERT hybrid search weak suggestion failed:\n" + r.stdout + r.stderr)
-    for absent in ("xylophone quasar marmalade", "quasar marmalade xylophone 135923"):
+    for absent in ("xylophone quasar marmalade", "quasar marmalade xylophone night 135923"):
         r = run("recall", "--search", absent, store=dh, models=MODELS_ENV)
         check(r.returncode == 0 and r.stdout.startswith("0 matches in 6 memories") and "Hybrid search" in r.stdout
               and not row_ids(r.stdout) and "weak suggestion" not in r.stdout and "Next page" not in r.stdout

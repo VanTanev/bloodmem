@@ -759,6 +759,24 @@ priv fn fixture_rows(l: Listing, offset: u64) -> Vec<str> {
     ["#$id 2026-12-24 row ${id % 10}" for id in l.ids.slice(offset, l.ids.len())]
 }
 
+test "has_calibrated_evidence rejects sparse noise and keeps strong joint hits" {
+    let scores: Map<u64, f64> = Map.new()
+    scores.insert(1, 0.70)
+    let top_cos: Map<u64, f64> = Map.new()
+    top_cos.insert(1, 0.40)
+    let dense = DenseEvidence { bg_cos: 0.25, top_cos: top_cos }
+    let sparse_kw: Vec<ScoredHit> = [ScoredHit { id: 1, score: 8.0 }]
+    // 1-of-8 match (bm=8, q_idf=45) -> 0.45*(8/45) + (0.40 - 0.25) = 0.23 < 0.28
+    assert(!has_calibrated_evidence(scores, sparse_kw.view_of(), 45.0, dense, Set.new(), 2000))
+    // Strong coverage (bm=20, q_idf=45) -> 0.45*(20/45) + 0.15 = 0.35 >= 0.28
+    let strong_kw: Vec<ScoredHit> = [ScoredHit { id: 1, score: 20.0 }]
+    assert(has_calibrated_evidence(scores, strong_kw.view_of(), 45.0, dense, Set.new(), 2000))
+    // Covered hit in skip must not qualify unrelated rows
+    let skip: Set<u64> = Set.new()
+    let _ = skip.insert(1)
+    assert(!has_calibrated_evidence(scores, strong_kw.view_of(), 45.0, dense, skip, 2000))
+}
+
 test "covers_multiword_query requires at least two distinct query words" {
     let single = search_terms("uncomfortable")
     assert(!covers_multiword_query(single, "uncomfortable cost"))

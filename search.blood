@@ -17,6 +17,11 @@ priv const RECENCY_BONUS: f64 = 0.10
 priv const UPDATE_WINDOW: u64 = 8
 priv const UPDATE_NEAR_TIE: f64 = 0.90
 priv const HYBRID_WEAK_SCORE: f64 = 0.41
+priv const HYBRID_BM_COV_WEIGHT: f64 = 0.45
+priv const HYBRID_JOINT_FLOOR: f64 = 0.28
+priv const HYBRID_BG_PRIOR_MEAN: f64 = 0.20
+priv const HYBRID_BG_PRIOR_WEIGHT: f64 = 20.0
+priv const HYBRID_BG_MIN_DOCS: u64 = 20
 priv const HYBRID_FLOOR_SCORE: f64 = 0.55
 priv const HYBRID_FLOOR_OF_BEST: f64 = 0.60
 
@@ -350,10 +355,52 @@ priv fn embed_backlog(
     }
 }
 
-@derive(Copy)
-priv struct DenseCoverage {
-    scored_any: bool,
-    complete: bool,
+priv struct DenseEvidence {
+    bg_cos: f64,
+    top_cos: Map<u64, f64>,
+}
+
+priv enum DenseCoverage {
+    Unavailable,
+    Partial,
+    Complete(DenseEvidence),
+}
+
+priv fn has_calibrated_evidence(
+    scores: Map<u64, f64>,
+    kw_hits: [ScoredHit],
+    q_idf: f64,
+    dense: DenseEvidence,
+    skip: Set<u64>,
+    searched: u64,
+) -> bool {
+    let kw_bm: Map<u64, f64> = Map.new()
+    for h in kw_hits {
+        kw_bm.insert(h.id, h.score)
+    }
+    let best_cal: f64 = 0.0
+    let best_joint: f64 = 0.0
+    for id in scores.keys_view() {
+        if skip.contains(id) {
+            continue
+        }
+        let bm = kw_bm.lookup(id) ?? 0.0
+        let bm_cov = if q_idf > 0.0 { std.num.min(1.0, bm / q_idf) } else { 0.0 }
+        let cos = dense.top_cos.lookup(id) ?? 0.0
+        let cal = HYBRID_BM_COV_WEIGHT * bm_cov + cos
+        if cal > best_cal {
+            best_cal = cal
+        }
+        let excess = if cos > dense.bg_cos { cos - dense.bg_cos } else { 0.0 }
+        let joint = HYBRID_BM_COV_WEIGHT * bm_cov + excess
+        if joint > best_joint {
+            best_joint = joint
+        }
+    }
+    if best_cal < HYBRID_WEAK_SCORE {
+        return false
+    }
+    searched < HYBRID_BG_MIN_DOCS || best_joint >= HYBRID_JOINT_FLOOR
 }
 
 priv fn credit_matches_without_vector(vector_ids: [u64], similarity: f64, mut scores: Map<u64, f64>) {
@@ -388,7 +435,7 @@ priv fn dense_scan(
         false
     }
     if !has_eligible {
-        return DenseCoverage { scored_any: false, complete: false }
+        return DenseCoverage.Unavailable
     }
     let q_vec = enc.embed_one("${QUERY_PROMPT}${query}")
     let qv = q_vec.view_of()
@@ -396,6 +443,8 @@ priv fn dense_scan(
     let inv_denom: f64 = 1.0 / (127.0 * 127.0)
 
     let with_vector: u64 = 0
+    let eligible: u64 = 0
+    let sum_cos: f64 = 0.0
     let cand: Vec<ScoredHit> = Vec.with_capacity(n)
     for row in 0..n {
         let id = table.ids[row]
@@ -407,29 +456,45 @@ priv fn dense_scan(
             continue
         }
         let dot = dot_i8_simd(mat, row * BERT_DIMS, qv, BERT_DIMS)
+        let cos = dot.to_f64() * inv_denom
+        eligible += 1
+        sum_cos += cos
         if dot > 0 {
-            let cos = dot.to_f64() * inv_denom
             cand.push(ScoredHit { id: id, score: cos })
         }
     }
     cand.sort_by { a, b => hit_order(a, b) }
-    if with_vector < scope.len() && cand.len() > 0 {
+    let complete = with_vector == scope.len()
+    if !complete && cand.len() > 0 {
         credit_matches_without_vector(table.ids.view_of(), cand[0].score, mut scores)
     }
     let top_n = std.num.min(cand.len(), 100)
+    let top_cos: Map<u64, f64> = Map.new()
     for rank in 0..top_n {
         let c = cand[rank]
         add_score(mut scores, c.id, c.score + 0.05 / (11.0 + rank.to_f64()))
+        if complete {
+            top_cos.insert(c.id, c.score)
+        }
     }
-    if full_kw_winner is .Some(win_id) {
+    if complete || full_kw_winner is .Some(_) {
         for rank in top_n..cand.len() {
-            if cand[rank].id == win_id {
-                add_score(mut scores, win_id, cand[rank].score)
-                break
+            let c = cand[rank]
+            if full_kw_winner == .Some(c.id) {
+                add_score(mut scores, c.id, c.score)
+            }
+            if complete && scores.contains(c.id) {
+                top_cos.insert(c.id, c.score)
             }
         }
     }
-    DenseCoverage { scored_any: true, complete: with_vector == scope.len() }
+    if complete {
+        let bg_cos = (sum_cos + HYBRID_BG_PRIOR_WEIGHT * HYBRID_BG_PRIOR_MEAN)
+            / (eligible.to_f64() + HYBRID_BG_PRIOR_WEIGHT)
+        DenseCoverage.Complete(DenseEvidence { bg_cos: bg_cos, top_cos: top_cos })
+    } else {
+        DenseCoverage.Partial
+    }
 }
 
 priv fn phrase_if_usable(cleaned: str) -> Option<str> {
@@ -481,10 +546,18 @@ priv fn run_search_on_index(
     }
     let bm25_weight = if has_rare_ident { BM25_WEIGHT_RARE_IDENT } else { BM25_WEIGHT }
     let kw_words = terms.words.clone()
+    let replaced_camel: Set<str> = Set.new()
     for split in terms.camel_splits {
         let has_lit = literal_checked.lookup(split.ident) ?? !idx.literal(split.ident, scope)?.is_empty()
         if !has_lit && !idx.has_keyword(split.ident, scope)? && !kw_words.contains(split.phrase) {
             kw_words.push(split.phrase.clone())
+            let _ = replaced_camel.insert(split.ident.clone())
+        }
+    }
+    let idf_words: Vec<str> = Vec.with_capacity(kw_words.len())
+    for w in kw_words {
+        if !replaced_camel.contains(w) {
+            idf_words.push(w.clone())
         }
     }
     let kw_hits = idx.keywords(kw_words.view_of(), scope)?
@@ -522,41 +595,49 @@ priv fn run_search_on_index(
         .None
     }
 
-    let engine = SearchEngine.Keyword
-    let full_dense = false
+    let searched = scope.len()
+    for id in skip.items_view() {
+        if scope.contains(id) {
+            searched -= 1
+        }
+    }
+
+    let coverage = DenseCoverage.Unavailable
     if scope.len() > 0 {
         if load_encoder() is .Some(enc) {
-            let cov = try {
+            coverage = try {
                 if backfill && idx.persistent {
                     embed_backlog(idx, enc, EMBED_BUDGET_NS)?
                 }
                 dense_scan(idx, enc, terms.cleaned, scope, skip, full_kw_winner, mut scores)?
             } catch {
-                AppError { .. } => DenseCoverage { scored_any: false, complete: false },
+                AppError { .. } => DenseCoverage.Unavailable,
                 SqliteError { code, message } => {
                     if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
                         fail SqliteError { code: code, message: message }
                     }
-                    DenseCoverage { scored_any: false, complete: false }
+                    DenseCoverage.Unavailable
                 }
             }
-            if cov.scored_any {
-                engine = SearchEngine.Hybrid
-                full_dense = cov.complete
+            if coverage is .Complete(dense) {
+                if full_kw_winner is .None {
+                    let q_idf = idx.query_idf_sum(idf_words.view_of(), scope)?
+                    if !has_calibrated_evidence(scores, kw_hits.view_of(), q_idf, dense, skip, searched) {
+                        scores = Map.new()
+                    }
+                }
             }
         }
     }
 
+    let engine = if coverage is .Unavailable { SearchEngine.Keyword } else { SearchEngine.Hybrid }
+    let full_dense = coverage is .Complete(_)
     let ranked: Vec<ScoredHit> = Vec.with_capacity(scores.len())
-    let best_relevance: f64 = 0.0
     for k in scores.keys_view() {
         if skip.contains(k) {
             continue
         }
         let s = scores.get(k) catch { NotFound { .. } => 0.0 }
-        if s > best_relevance {
-            best_relevance = s
-        }
         let score = s + recency_bonus(k, scope.total)
         if full_dense && score < HYBRID_FLOOR_SCORE && full_kw_winner == .Some(k) {
             score = HYBRID_FLOOR_SCORE
@@ -564,20 +645,10 @@ priv fn run_search_on_index(
         ranked.push(ScoredHit { id: k, score: score })
     }
     ranked.sort_by { a, b => hit_order(a, b) }
-    let kept = if engine == SearchEngine.Hybrid && full_dense {
-        if full_kw_winner is .None && best_relevance < HYBRID_WEAK_SCORE {
-            0
-        } else {
-            count_above_hybrid_floor(ranked.view_of())
-        }
+    let kept = if full_dense {
+        count_above_hybrid_floor(ranked.view_of())
     } else {
         ranked.len()
-    }
-    let searched = scope.len()
-    for id in skip.items_view() {
-        if scope.contains(id) {
-            searched -= 1
-        }
     }
     let best_score: Option<f64> = if kept == 0 { .None } else { .Some(ranked[0].score) }
     if full_dense {

@@ -531,6 +531,66 @@ pub fn SearchIndex.keywords(idx: SearchIndex, words: [str], scope: IdScope) -> V
     run_fts_keywords(idx.db, expr, scope.total)?
 }
 
+/// Sums standard BM25 IDF across `words` within `scope`.
+pub fn SearchIndex.query_idf_sum(
+    idx: SearchIndex,
+    words: [str],
+    scope: IdScope,
+) -> f64 needs { SqliteNative } fails { SqliteError } {
+    let n = scope.len()
+    if words.len() == 0 || n == 0 {
+        return 0.0
+    }
+    let nf = n.to_f64()
+    let total_idf: f64 = 0.0
+    if !scope.is_filtered() {
+        let st = idx.db.prepare("SELECT count(*) FROM fts WHERE fts MATCH ? AND rowid<?")?
+        defer { SqliteStmt.finalize(move st) }
+        for word in words {
+            if word.is_empty() {
+                continue
+            }
+            let _ = st.reset()
+            st.bind_str(1, fts_quote(word))?
+            st.bind_i64(2, scope.total.to_i64())?
+            let rc = st.step()
+            if rc != SQLITE_ROW {
+                fail db_errmsg(idx.db.raw, rc)
+            }
+            let raw = st.col_i64(0)
+            let df = if raw < 0 { 0.0 } else { std.num.min(raw.to_u64(), n).to_f64() }
+            total_idf += std.f64.ln((nf - df + 0.5) / (df + 0.5) + 1.0)
+        }
+        return total_idf
+    }
+    let st = idx.db.prepare("SELECT rowid FROM fts WHERE fts MATCH ? AND rowid<?")?
+    defer { SqliteStmt.finalize(move st) }
+    for word in words {
+        if word.is_empty() {
+            continue
+        }
+        let _ = st.reset()
+        st.bind_str(1, fts_quote(word))?
+        st.bind_i64(2, scope.total.to_i64())?
+        let df_u: u64 = 0
+        while true {
+            let rc = st.step()
+            if rc == SQLITE_DONE {
+                break
+            }
+            if rc != SQLITE_ROW {
+                fail db_errmsg(idx.db.raw, rc)
+            }
+            if scope.contains(checked_rowid(st.col_i64(0), scope.total)?) {
+                df_u += 1
+            }
+        }
+        let df = std.num.min(df_u, n).to_f64()
+        total_idf += std.f64.ln((nf - df + 0.5) / (df + 0.5) + 1.0)
+    }
+    total_idf
+}
+
 pub fn SearchIndex.literal(idx: SearchIndex, needle: str, scope: IdScope) -> Vec<u64> needs { SqliteNative } fails { SqliteError } {
     let out: Vec<u64> = []
     if needle.is_empty() || scope.len() == 0 {
