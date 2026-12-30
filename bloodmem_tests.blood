@@ -759,6 +759,14 @@ priv fn fixture_rows(l: Listing, offset: u64) -> Vec<str> {
     ["#$id 2026-12-24 row ${id % 10}" for id in l.ids.slice(offset, l.ids.len())]
 }
 
+test "covers_multiword_query requires at least two distinct query words" {
+    let single = search_terms("uncomfortable")
+    assert(!covers_multiword_query(single, "uncomfortable cost"))
+    let multi = search_terms("sometimes uncomfortable come")
+    assert(covers_multiword_query(multi, "Sometimes active; uncomfortable with the cost; may come up"))
+    assert(!covers_multiword_query(multi, "left Patreon uncomfortable"))
+}
+
 test "only a complete hybrid search below the floor is weak" {
     let cases: [(f64, bool, bool); 6] = [
         (0.0, true, true),

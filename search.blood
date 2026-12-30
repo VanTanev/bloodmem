@@ -170,6 +170,14 @@ priv fn hit_order(a: ScoredHit, b: ScoredHit) -> Ordering {
     }
 }
 
+priv fn covers_multiword_query(terms: SearchTerms, text: str) -> bool {
+    if terms.words.len() < 2 {
+        return false
+    }
+    let words = find_words(std.text.lower(text))
+    terms.words.all { word => words.contains(word) }
+}
+
 priv fn count_above_hybrid_floor(ranked: [ScoredHit]) -> u64 {
     if ranked.len() == 0 {
         return 0
@@ -366,6 +374,7 @@ priv fn dense_scan(
     query: str,
     scope: IdScope,
     skip: Set<u64>,
+    full_kw_winner: Option<u64>,
     mut scores: Map<u64, f64>,
 ) -> DenseCoverage needs { SqliteNative } fails { SqliteError } {
     let table = idx.load_vectors(scope.total, BERT_DIMS)?
@@ -410,6 +419,14 @@ priv fn dense_scan(
     for rank in 0..top_n {
         let c = cand[rank]
         add_score(mut scores, c.id, c.score + 0.05 / (11.0 + rank.to_f64()))
+    }
+    if full_kw_winner is .Some(win_id) {
+        for rank in top_n..cand.len() {
+            if cand[rank].id == win_id {
+                add_score(mut scores, win_id, cand[rank].score)
+                break
+            }
+        }
     }
     DenseCoverage { scored_any: true, complete: with_vector == scope.len() }
 }
@@ -494,6 +511,16 @@ priv fn run_search_on_index(
         }
     }
 
+    let full_kw_winner: Option<u64> = if !kw_hits.is_empty() && terms.words.len() >= 2 && !skip.contains(kw_hits[0].id) {
+        if covers_multiword_query(terms, log_get(idx.dir, kw_hits[0].id)?.text) {
+            .Some(kw_hits[0].id)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
     let engine = SearchEngine.Keyword
     let full_dense = false
     if scope.len() > 0 {
@@ -502,7 +529,7 @@ priv fn run_search_on_index(
                 if backfill && idx.persistent {
                     embed_backlog(idx, enc, EMBED_BUDGET_NS)?
                 }
-                dense_scan(idx, enc, terms.cleaned, scope, skip, mut scores)?
+                dense_scan(idx, enc, terms.cleaned, scope, skip, full_kw_winner, mut scores)?
             } catch {
                 AppError { .. } => DenseCoverage { scored_any: false, complete: false },
                 SqliteError { code, message } => {
@@ -525,7 +552,11 @@ priv fn run_search_on_index(
             continue
         }
         let s = scores.get(k) catch { NotFound { .. } => 0.0 }
-        ranked.push(ScoredHit { id: k, score: s + recency_bonus(k, scope.total) })
+        let score = s + recency_bonus(k, scope.total)
+        if full_dense && score < HYBRID_FLOOR_SCORE && full_kw_winner == .Some(k) {
+            score = HYBRID_FLOOR_SCORE
+        }
+        ranked.push(ScoredHit { id: k, score: score })
     }
     ranked.sort_by { a, b => hit_order(a, b) }
     let kept = if engine == SearchEngine.Hybrid && full_dense {
