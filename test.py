@@ -1184,6 +1184,25 @@ if MODELS_ENV:
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))
     shutil.rmtree(dh)
 
+    # Hybrid typo guard: known English words are not mutated into 1-edit store words, while real typos still match
+    dt = tempfile.mkdtemp(prefix="optmem-hybrid-typo-")
+    for text in (
+        "launch checklist verifies the pgbouncer pool limits",
+        "launch script restarts pgbouncer after config edits",
+        "launch dry run caught a stale pgbouncer socket",
+        "parts catalog tracks spare server fans and cables",
+        "parts order arrived for the replacement rack mount",
+    ):
+        run("note", text, store=dt)
+    rt_bad = run("recall", "--search", "paris lunch", store=dt, models=MODELS_ENV)
+    check(rt_bad.returncode == 0 and rt_bad.stdout.startswith("0 matches in 5 memories")
+          and "Hybrid search" in rt_bad.stdout and not row_ids(rt_bad.stdout),
+          "hybrid typo guard must not rewrite valid English words:\n" + rt_bad.stdout + rt_bad.stderr)
+    rt_ok = run("recall", "--search", "pgbuoncer", store=dt, models=MODELS_ENV)
+    check(rt_ok.returncode == 0 and "Hybrid search" in rt_ok.stdout and set(row_ids(rt_ok.stdout)) == {0, 1, 2},
+          "hybrid typo correction must still fix real misspellings:\n" + rt_ok.stdout + rt_ok.stderr)
+    shutil.rmtree(dt)
+
     # Partial-backfill regression: unembedded older keyword matches survive while newest rows embed
     dp = tempfile.mkdtemp(prefix="optmem-partial-hybrid-")
     with open(os.path.join(dp, "seed.txt"), "w", encoding="utf-8") as f:

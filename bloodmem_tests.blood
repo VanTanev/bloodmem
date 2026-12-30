@@ -808,6 +808,15 @@ test "has_unmatched_anchor handles multi-symbol, calendar years, and URLs" {
     assert(!has_unmatched_anchor(multi_sym, sym_hits.view_of(), rescued))
 }
 
+test "WordPiece.contains_token distinguishes known English words from typos" {
+    let raw = "{\"added_tokens\":[],\"model\":{\"vocab\":{\"[UNK]\":100,\"[CLS]\":101,\"[SEP]\":102,\"lunch\":200,\"paris\":201,\"##ing\":202}}}"
+    let wp = WordPiece.from_bytes(std.bytes.of_str(raw).view_of())?
+    assert(wp.contains_token("lunch"))
+    assert(wp.contains_token("paris"))
+    assert(!wp.contains_token("pgbuoncer"))
+    assert(!wp.contains_token("cloudflre"))
+}
+
 test "covers_multiword_query requires at least two distinct query words" {
     let single = search_terms("uncomfortable")
     assert(!covers_multiword_query(single, "uncomfortable cost"))

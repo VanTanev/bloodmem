@@ -689,9 +689,21 @@ priv fn run_search_on_index(
     backfill: bool,
 ) -> SearchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError, SqliteError } {
     let _ = idx.sync()?
+    let encoder: Option<BertEncoder> = if scope.len() > 0 { load_encoder() } else { .None }
     let typed = search_terms(query)
     let orig_cleaned = typed.cleaned.clone()
-    let correctable = typed.correctable_words()
+    let raw_correctable = typed.correctable_words()
+    let correctable: Vec<str> = if encoder is .Some(enc) {
+        let kept: Vec<str> = Vec.with_capacity(raw_correctable.len())
+        for w in raw_correctable {
+            if !enc.is_known_word(w) {
+                kept.push(w.clone())
+            }
+        }
+        kept
+    } else {
+        raw_correctable
+    }
     let fixes = find_typo_fixes(idx, correctable.view_of(), scope)?
     let query_rewritten = !fixes.is_empty()
     let terms = if query_rewritten { typed.corrected(fixes) } else { typed }
@@ -790,28 +802,26 @@ priv fn run_search_on_index(
     let unmatched_anchor = has_unmatched_anchor(terms, ident_hits.view_of(), rescued_camel)
 
     let coverage = DenseCoverage.Unavailable
-    if scope.len() > 0 {
-        if load_encoder() is .Some(enc) {
-            coverage = try {
-                if backfill && idx.persistent {
-                    embed_backlog(idx, enc, EMBED_BUDGET_NS)?
-                }
-                dense_scan(idx, enc, terms.cleaned, scope, skip, full_kw_winner, mut scores)?
-            } catch {
-                AppError { .. } => DenseCoverage.Unavailable,
-                SqliteError { code, message } => {
-                    if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
-                        fail SqliteError { code: code, message: message }
-                    }
-                    DenseCoverage.Unavailable
-                }
+    if encoder is .Some(enc) {
+        coverage = try {
+            if backfill && idx.persistent {
+                embed_backlog(idx, enc, EMBED_BUDGET_NS)?
             }
-            if coverage is .Complete(dense) {
-                if full_kw_winner is .None {
-                    let idf_stats = idx.query_idf_stats(idf_words.view_of(), unmatched_ident_words, scope, scores)?
-                    if !has_calibrated_evidence(scores, idf_stats, rare_ident_ids, dense, skip, searched, unmatched_anchor) {
-                        scores = Map.new()
-                    }
+            dense_scan(idx, enc, terms.cleaned, scope, skip, full_kw_winner, mut scores)?
+        } catch {
+            AppError { .. } => DenseCoverage.Unavailable,
+            SqliteError { code, message } => {
+                if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
+                    fail SqliteError { code: code, message: message }
+                }
+                DenseCoverage.Unavailable
+            }
+        }
+        if coverage is .Complete(dense) {
+            if full_kw_winner is .None {
+                let idf_stats = idx.query_idf_stats(idf_words.view_of(), unmatched_ident_words, scope, scores)?
+                if !has_calibrated_evidence(scores, idf_stats, rare_ident_ids, dense, skip, searched, unmatched_anchor) {
+                    scores = Map.new()
                 }
             }
         }
