@@ -1184,7 +1184,6 @@ if MODELS_ENV:
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))
     shutil.rmtree(dh)
 
-    # Hybrid typo guard: known English words are not mutated into 1-edit store words, while real typos still match
     dt = tempfile.mkdtemp(prefix="optmem-hybrid-typo-")
     for text in (
         "launch checklist verifies the pgbouncer pool limits",

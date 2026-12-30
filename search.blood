@@ -521,25 +521,28 @@ priv fn has_calibrated_evidence(
     false
 }
 
-/// Removes corpus-centroid anisotropy `(c_d / c_bar - 1) * mu` from candidate cosines
-/// in `top_cos` and returns the empirical standard deviation of debiased cosines.
-priv fn debias_dense_evidence(
+priv fn build_dense_evidence(
     mat: [i8],
-    el_rows: [u64],
-    el_ids: [u64],
-    el_cos: [f64],
+    bg_rows: [u64],
+    bg_ids: [u64],
+    bg_cos_vec: [f64],
     sum_cos: f64,
-    mut top_cos: Map<u64, f64>,
-) -> f64 {
-    let m = el_rows.len()
+    move top_cos: Map<u64, f64>,
+) -> DenseEvidence {
+    let m = bg_rows.len()
+    let bg_cos = if m > 0 { sum_cos / m.to_f64() } else { 0.0 }
     if m < HYBRID_BG_MIN_DOCS {
-        return HYBRID_STD_FLOOR
+        return DenseEvidence {
+            bg_docs: m,
+            bg_cos: bg_cos,
+            std_deb: HYBRID_STD_FLOOR,
+            top_cos: top_cos,
+        }
     }
     let mf = m.to_f64()
-    let mu = sum_cos / mf
     let sum_v: Vec<i64> = Vec.filled(BERT_DIMS, 0i64)
     for k in 0..m {
-        let base = el_rows[k] * BERT_DIMS
+        let base = bg_rows[k] * BERT_DIMS
         for d in 0..BERT_DIMS {
             sum_v[d] += mat[base + d].to_i64()
         }
@@ -560,26 +563,32 @@ priv fn debias_dense_evidence(
             u_scaled.push(mean_v[d] / denom)
         }
         for k in 0..m {
-            let base = el_rows[k] * BERT_DIMS
+            let base = bg_rows[k] * BERT_DIMS
             let c_ratio: f64 = 0.0
             for d in 0..BERT_DIMS {
                 c_ratio += mat[base + d].to_f64() * u_scaled[d]
             }
-            let cdeb = el_cos[k] - (c_ratio - 1.0) * mu
-            let diff = cdeb - mu
+            let cdeb = bg_cos_vec[k] - (c_ratio - 1.0) * bg_cos
+            let diff = cdeb - bg_cos
             sum_diff_sq += diff * diff
-            let id = el_ids[k]
+            let id = bg_ids[k]
             if top_cos.contains(id) {
                 top_cos.insert(id, cdeb)
             }
         }
     } else {
         for k in 0..m {
-            let diff = el_cos[k] - mu
+            let diff = bg_cos_vec[k] - bg_cos
             sum_diff_sq += diff * diff
         }
     }
-    std.num.max(HYBRID_STD_FLOOR, std.f64.sqrt(sum_diff_sq / mf))
+    let std_deb = std.num.max(HYBRID_STD_FLOOR, std.f64.sqrt(sum_diff_sq / mf))
+    DenseEvidence {
+        bg_docs: m,
+        bg_cos: bg_cos,
+        std_deb: std_deb,
+        top_cos: top_cos,
+    }
 }
 
 priv fn credit_matches_without_vector(vector_ids: [u64], similarity: f64, mut scores: Map<u64, f64>) {
@@ -669,21 +678,14 @@ priv fn dense_scan(
         }
     }
     if complete {
-        let bg_cos = if with_vector > 0 { sum_cos / with_vector.to_f64() } else { 0.0 }
-        let std_deb = debias_dense_evidence(
+        DenseCoverage.Complete(build_dense_evidence(
             mat,
             bg_rows.view_of(),
             bg_ids.view_of(),
             bg_cos_vec.view_of(),
             sum_cos,
-            mut top_cos,
-        )
-        DenseCoverage.Complete(DenseEvidence {
-            bg_docs: with_vector,
-            bg_cos: bg_cos,
-            std_deb: std_deb,
-            top_cos: top_cos,
-        })
+            move top_cos,
+        ))
     } else {
         DenseCoverage.Partial
     }
