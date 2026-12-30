@@ -21,6 +21,7 @@ priv const HYBRID_BM_COV_WEIGHT: f64 = 0.45
 priv const HYBRID_SINGLE_TERM_CAP: f64 = 0.12
 priv const HYBRID_JOINT_FLOOR: f64 = 0.28
 priv const HYBRID_UNMATCHED_ANCHOR_PENALTY: f64 = 0.15
+priv const HYBRID_EXACT_IDENT_MAX_DF: u64 = 5
 priv const HYBRID_BG_PRIOR_MEAN: f64 = 0.20
 priv const HYBRID_BG_PRIOR_WEIGHT: f64 = 20.0
 priv const HYBRID_BG_MIN_DOCS: u64 = 20
@@ -215,6 +216,72 @@ priv fn promote_adjacent_newer_ties(mut ranked: Vec<ScoredHit>, count: u64) {
     }
 }
 
+priv fn is_calendar_year(ident: str) -> bool {
+    if ident.len() != 4 {
+        return false
+    }
+    for i in 0..4 {
+        let b = ident.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    let b0 = ident.byte(0)
+    let b1 = ident.byte(1)
+    (b0 == 49u8 && b1 == 57u8) || (b0 == 50u8 && (b1 == 48u8 || b1 == 49u8))
+}
+
+priv fn is_url_host_path(ident: str) -> bool {
+    let slash = ident.find("/") catch {
+        NotFound { .. } => return false
+    }
+    if slash == 0 {
+        return false
+    }
+    ident[0..slash].contains(".")
+}
+
+priv fn has_unmatched_anchor(
+    terms: SearchTerms,
+    ident_hits: [Vec<u64>],
+    rescued_camel: Set<str>,
+) -> bool {
+    let has_num_anchor = false
+    let any_num_matched = false
+    let has_matched_ident = false
+    for i in 0..terms.idents.len() {
+        let ident = terms.idents[i]
+        let matched = !ident_hits[i].is_empty()
+        if matched {
+            has_matched_ident = true
+        }
+        if is_numbered(ident) && !is_calendar_year(ident) && !is_url_host_path(ident) {
+            has_num_anchor = true
+            if matched {
+                any_num_matched = true
+            }
+        }
+    }
+    if has_num_anchor && !any_num_matched {
+        return true
+    }
+    if terms.code_symbols.is_empty() || has_matched_ident {
+        return false
+    }
+    for sym in terms.code_symbols {
+        let low = std.text.lower(sym)
+        if rescued_camel.contains(low) {
+            return false
+        }
+        for i in 0..terms.idents.len() {
+            if terms.idents[i] == low && !ident_hits[i].is_empty() {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn is_numbered(ident: str) -> bool {
     if is_calendar_date(ident) {
         return false
@@ -371,13 +438,12 @@ priv enum DenseCoverage {
 priv fn has_calibrated_evidence(
     scores: Map<u64, f64>,
     idf_stats: QueryIdfStats,
+    rare_ident_ids: Set<u64>,
     dense: DenseEvidence,
     skip: Set<u64>,
     searched: u64,
     joint_floor: f64,
 ) -> bool {
-    let best_cal: f64 = 0.0
-    let best_joint: f64 = 0.0
     for id in scores.keys_view() {
         if skip.contains(id) {
             continue
@@ -388,26 +454,32 @@ priv fn has_calibrated_evidence(
         } else {
             0.0
         }
-        let lex_cov = if idf_stats.term_count >= 2 && m.terms == 1 {
+        let has_exact_rare = rare_ident_ids.contains(id)
+        let lex_cov = if has_exact_rare {
+            if raw_cov > 0.0 {
+                raw_cov
+            } else if idf_stats.term_count > 0 {
+                1.0 / idf_stats.term_count.to_f64()
+            } else {
+                0.0
+            }
+        } else if idf_stats.term_count >= 2 && m.terms == 1 {
             std.num.min(raw_cov, HYBRID_SINGLE_TERM_CAP)
         } else {
             raw_cov
         }
         let cos = dense.top_cos.lookup(id) ?? 0.0
         let cal = HYBRID_BM_COV_WEIGHT * lex_cov + cos
-        if cal > best_cal {
-            best_cal = cal
+        if cal < HYBRID_WEAK_SCORE {
+            continue
         }
         let excess = if cos > dense.bg_cos { cos - dense.bg_cos } else { 0.0 }
         let joint = HYBRID_BM_COV_WEIGHT * lex_cov + excess
-        if joint > best_joint {
-            best_joint = joint
+        if searched < HYBRID_BG_MIN_DOCS || joint >= joint_floor {
+            return true
         }
     }
-    if best_cal < HYBRID_WEAK_SCORE {
-        return false
-    }
-    searched < HYBRID_BG_MIN_DOCS || best_joint >= joint_floor
+    false
 }
 
 priv fn credit_matches_without_vector(vector_ids: [u64], similarity: f64, mut scores: Map<u64, f64>) {
@@ -553,24 +625,30 @@ priv fn run_search_on_index(
     }
     let bm25_weight = if has_rare_ident { BM25_WEIGHT_RARE_IDENT } else { BM25_WEIGHT }
     let kw_words = terms.words.clone()
-    let replaced_camel: Set<str> = Set.new()
+    let rescued_camel: Set<str> = Set.new()
+    let dead_camel_phrases: Set<str> = Set.new()
     for split in terms.camel_splits {
         let has_lit = literal_checked.lookup(split.ident) ?? !idx.literal(split.ident, scope)?.is_empty()
         if !has_lit && !idx.has_keyword(split.ident, scope)? && !kw_words.contains(split.phrase) {
             kw_words.push(split.phrase.clone())
-            let _ = replaced_camel.insert(split.ident.clone())
+            if idx.has_keyword(split.phrase, scope)? {
+                let _ = rescued_camel.insert(split.ident.clone())
+            } else {
+                let _ = dead_camel_phrases.insert(split.phrase.clone())
+            }
         }
     }
     let idf_words: Vec<str> = Vec.with_capacity(kw_words.len())
     for w in kw_words {
-        if !replaced_camel.contains(w) {
+        if !rescued_camel.contains(w) && !dead_camel_phrases.contains(w) {
             idf_words.push(w.clone())
         }
     }
     let unmatched_ident_words: Set<str> = Set.new()
     for i in 0..terms.idents.len() {
-        if ident_hits[i].is_empty() && !replaced_camel.contains(terms.idents[i]) {
-            for tok in move find_words(terms.idents[i]) {
+        let ident = terms.idents[i]
+        if ident_hits[i].is_empty() && !rescued_camel.contains(ident) && !is_url_host_path(ident) {
+            for tok in move find_words(ident) {
                 let _ = unmatched_ident_words.insert(move tok)
             }
         }
@@ -579,10 +657,15 @@ priv fn run_search_on_index(
     apply_ranked(kw_hits.view_of(), bm25_weight, 0.15, mut scores)
 
     let literal_count: u64 = 0
+    let rare_ident_ids: Set<u64> = Set.new()
     for hits in ident_hits {
         let bonus = ident_bonus(hits.len())
+        let is_exact_rare = hits.len() > 0 && hits.len() <= HYBRID_EXACT_IDENT_MAX_DF
         for id in hits {
             add_score(mut scores, id, bonus)
+            if is_exact_rare {
+                let _ = rare_ident_ids.insert(id)
+            }
         }
     }
     if phrase_if_usable(orig_cleaned) is .Some(orig_phrase) {
@@ -619,14 +702,8 @@ priv fn run_search_on_index(
 
     let (missing_nums, all_nums_missing) = unmatched_numbers(terms.idents.view_of(), ident_hits.view_of())
     let unmatched_sym = unmatched_symbol(terms.code_symbols.view_of(), terms.idents.view_of(), ident_hits.view_of())
-    let has_matched_ident = ident_hits.any { h => !h.is_empty() }
-    let unrescued_sym = if unmatched_sym is .Some(sym) {
-        !has_matched_ident && !replaced_camel.contains(std.text.lower(sym))
-    } else {
-        false
-    }
     let joint_floor = HYBRID_JOINT_FLOOR
-        + if all_nums_missing || unrescued_sym { HYBRID_UNMATCHED_ANCHOR_PENALTY } else { 0.0 }
+        + if has_unmatched_anchor(terms, ident_hits.view_of(), rescued_camel) { HYBRID_UNMATCHED_ANCHOR_PENALTY } else { 0.0 }
 
     let coverage = DenseCoverage.Unavailable
     if scope.len() > 0 {
@@ -648,7 +725,7 @@ priv fn run_search_on_index(
             if coverage is .Complete(dense) {
                 if full_kw_winner is .None {
                     let idf_stats = idx.query_idf_stats(idf_words.view_of(), unmatched_ident_words, scope, scores)?
-                    if !has_calibrated_evidence(scores, idf_stats, dense, skip, searched, joint_floor) {
+                    if !has_calibrated_evidence(scores, idf_stats, rare_ident_ids, dense, skip, searched, joint_floor) {
                         scores = Map.new()
                     }
                 }

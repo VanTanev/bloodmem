@@ -765,21 +765,40 @@ test "has_calibrated_evidence rejects sparse noise and keeps strong joint hits" 
     let top_cos: Map<u64, f64> = Map.new()
     top_cos.insert(1, 0.40)
     let dense = DenseEvidence { bg_cos: 0.25, top_cos: top_cos }
+    let no_rare: Set<u64> = Set.new()
     // 1-of-2 non-co-occurring match (idf=8/10) is capped at HYBRID_SINGLE_TERM_CAP (0.12)
     let single_map: Map<u64, DocIdfMatch> = Map.new()
     single_map.insert(1, DocIdfMatch { idf: 8.0, terms: 1 })
     let single = QueryIdfStats { total_idf: 10.0, term_count: 2, by_id: single_map }
-    assert(!has_calibrated_evidence(scores, single, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
+    assert(!has_calibrated_evidence(scores, single, no_rare, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
+    // Same single-term hit survives when it holds an exact rare literal identifier
+    let rare_one: Set<u64> = Set.new()
+    let _ = rare_one.insert(1)
+    assert(has_calibrated_evidence(scores, single, rare_one, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
     // 2-of-4 co-occurring match (idf=20/45) -> 0.45*(20/45) + 0.15 = 0.35 >= 0.28, but < 0.43 with unmatched anchor
     let strong_map: Map<u64, DocIdfMatch> = Map.new()
     strong_map.insert(1, DocIdfMatch { idf: 20.0, terms: 2 })
     let strong = QueryIdfStats { total_idf: 45.0, term_count: 4, by_id: strong_map }
-    assert(has_calibrated_evidence(scores, strong, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
-    assert(!has_calibrated_evidence(scores, strong, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR + HYBRID_UNMATCHED_ANCHOR_PENALTY))
+    assert(has_calibrated_evidence(scores, strong, no_rare, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR))
+    assert(!has_calibrated_evidence(scores, strong, no_rare, dense, Set.new(), 2000, HYBRID_JOINT_FLOOR + HYBRID_UNMATCHED_ANCHOR_PENALTY))
     // Covered hit in skip must not qualify unrelated rows
     let skip: Set<u64> = Set.new()
     let _ = skip.insert(1)
-    assert(!has_calibrated_evidence(scores, strong, dense, skip, 2000, HYBRID_JOINT_FLOOR))
+    assert(!has_calibrated_evidence(scores, strong, no_rare, dense, skip, 2000, HYBRID_JOINT_FLOOR))
+}
+
+test "has_unmatched_anchor handles multi-symbol, calendar years, and URLs" {
+    let year_terms = search_terms("tax filing 2026")
+    assert(!has_unmatched_anchor(year_terms, [[]], Set.new()))
+    let url_terms = search_terms("https://docs.stripe.com/v2/webhooks retry")
+    let url_hits: Vec<Vec<u64>> = [[] for _ in url_terms.idents]
+    assert(!has_unmatched_anchor(url_terms, url_hits.view_of(), Set.new()))
+    let multi_sym = search_terms("migrate fooBar to bazQux")
+    let sym_hits: Vec<Vec<u64>> = [[] for _ in multi_sym.idents]
+    assert(has_unmatched_anchor(multi_sym, sym_hits.view_of(), Set.new()))
+    let rescued: Set<str> = Set.new()
+    let _ = rescued.insert("foobar")
+    assert(!has_unmatched_anchor(multi_sym, sym_hits.view_of(), rescued))
 }
 
 test "covers_multiword_query requires at least two distinct query words" {
