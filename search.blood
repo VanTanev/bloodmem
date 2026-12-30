@@ -605,15 +605,14 @@ priv fn credit_matches_without_vector(vector_ids: [u64], similarity: f64, mut sc
 }
 
 priv fn dense_scan(
-    idx: SearchIndex,
+    table: VectorTable,
     enc: BertEncoder,
     query: str,
     scope: IdScope,
     skip: Set<u64>,
     full_kw_winner: Option<u64>,
     mut scores: Map<u64, f64>,
-) -> DenseCoverage needs { SqliteNative } fails { SqliteError } {
-    let table = idx.load_vectors(scope.total, BERT_DIMS)?
+) -> DenseCoverage {
     let n = table.ids.len()
     let has_eligible = for row in 0..n {
         if scope.contains(table.ids[row]) && !skip.contains(table.ids[row]) {
@@ -666,18 +665,16 @@ priv fn dense_scan(
             top_cos.insert(c.id, c.score)
         }
     }
-    if complete || full_kw_winner is .Some(_) {
+    if complete {
         for rank in top_n..cand.len() {
             let c = cand[rank]
             if full_kw_winner == .Some(c.id) {
                 add_score(mut scores, c.id, c.score)
             }
-            if complete && scores.contains(c.id) {
+            if scores.contains(c.id) {
                 top_cos.insert(c.id, c.score)
             }
         }
-    }
-    if complete {
         DenseCoverage.Complete(build_dense_evidence(
             mat,
             bg_rows.view_of(),
@@ -720,17 +717,54 @@ priv fn run_search_on_index(
 ) -> SearchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError, SqliteError } {
     let _ = idx.sync()?
     let encoder: Option<BertEncoder> = if scope.len() > 0 { load_encoder() } else { .None }
+    let vector_table: Option<VectorTable> = if encoder is .Some(enc) {
+        try {
+            if backfill && idx.persistent {
+                embed_backlog(idx, enc, EMBED_BUDGET_NS)?
+            }
+            .Some(idx.load_vectors(scope.total, BERT_DIMS)?)
+        } catch {
+            AppError { .. } => .None,
+            SqliteError { code, message } => {
+                if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
+                    fail SqliteError { code: code, message: message }
+                }
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let complete_vectors = if vector_table is .Some(tbl) {
+        let in_scope: u64 = 0
+        let has_eligible = false
+        for id in tbl.ids {
+            if scope.contains(id) {
+                in_scope += 1
+                if !skip.contains(id) {
+                    has_eligible = true
+                }
+            }
+        }
+        has_eligible && in_scope == scope.len()
+    } else {
+        false
+    }
     let typed = search_terms(query)
     let orig_cleaned = typed.cleaned.clone()
     let raw_correctable = typed.correctable_words()
-    let correctable: Vec<str> = if encoder is .Some(enc) {
-        let kept: Vec<str> = Vec.with_capacity(raw_correctable.len())
-        for w in raw_correctable {
-            if !enc.is_known_word(w) {
-                kept.push(w.clone())
+    let correctable: Vec<str> = if complete_vectors {
+        if encoder is .Some(enc) {
+            let kept: Vec<str> = Vec.with_capacity(raw_correctable.len())
+            for w in raw_correctable {
+                if !enc.is_known_word(w) {
+                    kept.push(w.clone())
+                }
             }
+            kept
+        } else {
+            raw_correctable
         }
-        kept
     } else {
         raw_correctable
     }
@@ -786,7 +820,7 @@ priv fn run_search_on_index(
     let literal_count: u64 = 0
     let rare_ident_ids: Set<u64> = Set.new()
     let rare_ident_idf: Map<u64, f64> = Map.new()
-    let credited_lit_toks: Set<str> = Set.new()
+    let credited_by_doc: Map<u64, Set<str>> = Map.new()
     let zero_df_idf = if scope.len() > 0 {
         std.f64.ln((scope.len().to_f64() + 0.5) / 0.5 + 1.0)
     } else {
@@ -797,22 +831,32 @@ priv fn run_search_on_index(
         let ident = terms.idents[i]
         let bonus = ident_bonus(hits.len())
         let is_exact_rare = hits.len() > 0 && hits.len() <= HYBRID_EXACT_IDENT_MAX_DF
-        let missing_fts_toks: u64 = 0
-        if is_exact_rare && ident.len() >= 4 {
+        let missing_toks: Vec<str> = []
+        if complete_vectors && is_exact_rare && ident.len() >= 4 {
             for tok in move find_words(ident) {
-                if idf_words.contains(tok) && !credited_lit_toks.contains(tok) && !idx.has_keyword(tok, scope)? {
-                    let _ = credited_lit_toks.insert(move tok)
-                    missing_fts_toks += 1
+                if idf_words.contains(tok) && !missing_toks.contains(tok) && !idx.has_keyword(tok, scope)? {
+                    missing_toks.push(move tok)
                 }
             }
         }
-        let extra = zero_df_idf * missing_fts_toks.to_f64()
         for id in hits {
             add_score(mut scores, id, bonus)
             if is_exact_rare {
                 let _ = rare_ident_ids.insert(id)
-                if extra > 0.0 {
-                    add_score(mut rare_ident_idf, id, extra)
+                if !missing_toks.is_empty() {
+                    let seen = credited_by_doc.get(id) catch {
+                        NotFound { .. } => Set.new()
+                    }
+                    let added: u64 = 0
+                    for tok in missing_toks {
+                        if seen.insert(tok.clone()) {
+                            added += 1
+                        }
+                    }
+                    credited_by_doc.insert(id, move seen)
+                    if added > 0 {
+                        add_score(mut rare_ident_idf, id, zero_df_idf * added.to_f64())
+                    }
                 }
             }
         }
@@ -838,7 +882,7 @@ priv fn run_search_on_index(
     }
 
     let full_kw_winner: Option<u64> = .None
-    if terms.words.len() >= 2 {
+    if complete_vectors && terms.words.len() >= 2 {
         let checked: u64 = 0
         for h in kw_hits {
             if skip.contains(h.id) {
@@ -868,19 +912,8 @@ priv fn run_search_on_index(
 
     let coverage = DenseCoverage.Unavailable
     if encoder is .Some(enc) {
-        coverage = try {
-            if backfill && idx.persistent {
-                embed_backlog(idx, enc, EMBED_BUDGET_NS)?
-            }
-            dense_scan(idx, enc, terms.cleaned, scope, skip, full_kw_winner, mut scores)?
-        } catch {
-            AppError { .. } => DenseCoverage.Unavailable,
-            SqliteError { code, message } => {
-                if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
-                    fail SqliteError { code: code, message: message }
-                }
-                DenseCoverage.Unavailable
-            }
+        if vector_table is .Some(table) {
+            coverage = dense_scan(table, enc, terms.cleaned, scope, skip, full_kw_winner, mut scores)
         }
         if coverage is .Complete(dense) {
             if full_kw_winner is .None || unmatched_anchor {
