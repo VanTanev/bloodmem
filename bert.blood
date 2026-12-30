@@ -774,6 +774,11 @@ priv fn multi_head_attention(
     }
 }
 
+/// Whether a lowercase word is a known standalone token in the encoder's WordPiece vocabulary.
+pub fn BertEncoder.is_known_word(enc: BertEncoder, word: str) -> bool {
+    enc.tokenizer.contains_token(word)
+}
+
 /// Encodes one text into a normalized 384-dim `int8` embedding (`value * 127`).
 pub fn BertEncoder.embed_one(enc: BertEncoder, text: str) -> Vec<i8> {
     let ids = enc.tokenizer.encode_bert(text)

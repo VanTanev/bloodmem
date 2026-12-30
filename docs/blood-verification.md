@@ -22,6 +22,7 @@ Use this guide when changing storage, locking, credential detection, query parsi
    Corrupt cache files, including negative FTS/vector rowids, out-of-range vector IDs, or wrong-length vector blobs, fail with `SQLITE_CORRUPT`, trigger deletion of `.search/index.sqlite`, and fall back to `:memory:` for the current call so the next call rebuilds cleanly.
    Read-only or locked cache directories fall back to `:memory:`.
    While vectors are missing, `credit_matches_without_vector` gives each keyword match without a vector the best similarity of the scan, so that the missing vector costs it no points.
+   Once every memory in scope has a vector, `has_calibrated_evidence` combines single-pass FTS5 IDF coverage (`query_idf_stats`), corpus-centroid debiased dense similarity (`build_dense_evidence`), and unmatched anchor penalties (`has_unmatched_anchor`) to return zero matches on unsupported queries while protecting full-word rare-term winners (`full_kw_winner`) and semantic outlier paraphrases.
    Missing or malformed ONNX model files fall back cleanly to SQLite FTS5 keyword search, and search errors never prevent `memo wake` from waking a session: the cover is delivered, and a warning goes to stderr.
    `recall --page` never embeds new vectors, because they would change the ranks that the cursor covers.
 5. **WordPiece and BERT numerical parity.**

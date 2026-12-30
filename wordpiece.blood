@@ -349,6 +349,11 @@ priv fn starts_with_bytes_at(hay: str, at: u64, needle: str) -> bool {
     true
 }
 
+/// Whether `word` (already lowercase) is a standalone whole-word token in the WordPiece vocabulary.
+pub fn WordPiece.contains_token(wp: WordPiece, word: str) -> bool {
+    wp.vocab.lookup(word) is .Some(_)
+}
+
 /// Encodes `text` into content WordPiece token IDs (without `[CLS]` / `[SEP]`),
 /// preserving `added_tokens` verbatim before normalizing non-special spans.
 pub fn WordPiece.encode_ids(wp: WordPiece, text: str) -> Vec<u32> {

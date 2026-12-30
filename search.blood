@@ -16,6 +16,16 @@ priv const IDENT_IDF_SMOOTH: f64 = 7.5
 priv const RECENCY_BONUS: f64 = 0.10
 priv const UPDATE_WINDOW: u64 = 8
 priv const UPDATE_NEAR_TIE: f64 = 0.90
+priv const HYBRID_WEAK_SCORE: f64 = 0.41
+priv const HYBRID_BM_COV_WEIGHT: f64 = 0.45
+priv const HYBRID_SINGLE_TERM_CAP: f64 = 0.12
+priv const HYBRID_JOINT_FLOOR: f64 = 0.29
+priv const HYBRID_SEMANTIC_OUTLIER_COS: f64 = 0.47
+priv const HYBRID_SEMANTIC_OUTLIER_Z: f64 = 4.2
+priv const HYBRID_STD_FLOOR: f64 = 0.04
+priv const HYBRID_UNMATCHED_ANCHOR_PENALTY: f64 = 0.15
+priv const HYBRID_EXACT_IDENT_MAX_DF: u64 = 5
+priv const HYBRID_BG_MIN_DOCS: u64 = 20
 priv const HYBRID_FLOOR_SCORE: f64 = 0.55
 priv const HYBRID_FLOOR_OF_BEST: f64 = 0.60
 
@@ -46,7 +56,7 @@ pub struct SearchResult {
 }
 
 pub fn SearchResult.is_weak(res: SearchResult) -> bool {
-    if !res.full_dense {
+    if !res.full_dense || res.hits.is_empty() {
         return false
     }
     if res.best_score is .Some(best) {
@@ -170,6 +180,14 @@ priv fn hit_order(a: ScoredHit, b: ScoredHit) -> Ordering {
     }
 }
 
+priv fn covers_multiword_query(terms: SearchTerms, text: str) -> bool {
+    if terms.words.len() < 2 {
+        return false
+    }
+    let words = find_words(std.text.lower(text))
+    terms.words.all { word => words.contains(word) }
+}
+
 priv fn count_above_hybrid_floor(ranked: [ScoredHit]) -> u64 {
     if ranked.len() == 0 {
         return 0
@@ -197,6 +215,97 @@ priv fn promote_adjacent_newer_ties(mut ranked: Vec<ScoredHit>, count: u64) {
             at -= 1
         }
     }
+}
+
+priv fn is_calendar_year(ident: str) -> bool {
+    if ident.len() != 4 {
+        return false
+    }
+    for i in 0..4 {
+        let b = ident.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    let b0 = ident.byte(0)
+    let b1 = ident.byte(1)
+    (b0 == 49u8 && b1 == 57u8) || (b0 == 50u8 && (b1 == 48u8 || b1 == 49u8))
+}
+
+priv fn is_url_host_path(ident: str) -> bool {
+    let slash = ident.find("/") catch {
+        NotFound { .. } => return false
+    }
+    if slash == 0 {
+        return false
+    }
+    ident[0..slash].contains(".")
+}
+
+priv fn should_suppress_ident_subwords(ident: str) -> bool {
+    if is_url_host_path(ident) {
+        return false
+    }
+    if is_numbered(ident) && !is_calendar_year(ident) {
+        return true
+    }
+    let hyphens: u64 = 0
+    for i in 0..ident.len() {
+        let b = ident.byte(i)
+        if b == 95u8 {
+            return true
+        }
+        if b == 45u8 {
+            hyphens += 1
+        }
+    }
+    hyphens >= 2
+}
+
+priv fn has_non_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_unmatched_anchor(
+    terms: SearchTerms,
+    ident_hits: [Vec<u64>],
+    rescued_camel: Set<str>,
+) -> bool {
+    let has_num_anchor = false
+    let any_num_matched = false
+    let has_matched_ident = false
+    for i in 0..terms.idents.len() {
+        let ident = terms.idents[i]
+        let matched = !ident_hits[i].is_empty()
+        let is_year = is_calendar_year(ident)
+        let is_url = is_url_host_path(ident)
+        if matched && !is_year && !is_url {
+            has_matched_ident = true
+        }
+        if is_numbered(ident) && !is_year && !is_url {
+            has_num_anchor = true
+            if matched {
+                any_num_matched = true
+            }
+        }
+    }
+    if has_num_anchor && !any_num_matched {
+        return true
+    }
+    if terms.code_symbols.is_empty() || has_matched_ident {
+        return false
+    }
+    for sym in terms.code_symbols {
+        if rescued_camel.contains(std.text.lower(sym)) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn is_numbered(ident: str) -> bool {
@@ -341,10 +450,145 @@ priv fn embed_backlog(
     }
 }
 
-@derive(Copy)
-priv struct DenseCoverage {
-    scored_any: bool,
-    complete: bool,
+priv struct DenseEvidence {
+    bg_docs: u64,
+    bg_cos: f64,
+    std_deb: f64,
+    top_cos: Map<u64, f64>,
+}
+
+priv enum DenseCoverage {
+    Unavailable,
+    Partial,
+    Complete(DenseEvidence),
+}
+
+priv fn has_calibrated_evidence(
+    scores: Map<u64, f64>,
+    idf_stats: QueryIdfStats,
+    rare_ident_ids: Set<u64>,
+    rare_ident_idf: Map<u64, f64>,
+    exact_phrase_ids: Set<u64>,
+    dense: DenseEvidence,
+    skip: Set<u64>,
+    unmatched_anchor: bool,
+) -> bool {
+    let joint_floor = HYBRID_JOINT_FLOOR
+        + if unmatched_anchor { HYBRID_UNMATCHED_ANCHOR_PENALTY } else { 0.0 }
+    for id in scores.keys_view() {
+        if skip.contains(id) {
+            continue
+        }
+        let m = idf_stats.by_id.lookup(id) ?? DocIdfMatch { idf: 0.0, terms: 0 }
+        let extra_idf = rare_ident_idf.lookup(id) ?? 0.0
+        let raw_cov = if idf_stats.total_idf > 0.0 {
+            std.num.min(1.0, (m.idf + extra_idf) / idf_stats.total_idf)
+        } else {
+            0.0
+        }
+        let has_exact_phrase = exact_phrase_ids.contains(id)
+        let has_exact_rare = rare_ident_ids.contains(id)
+        let lex_cov = if has_exact_phrase {
+            1.0
+        } else if has_exact_rare {
+            if raw_cov > 0.0 {
+                raw_cov
+            } else if idf_stats.term_count > 0 {
+                1.0 / idf_stats.term_count.to_f64()
+            } else {
+                1.0
+            }
+        } else if idf_stats.term_count >= 2 && m.terms == 1 {
+            std.num.min(raw_cov, HYBRID_SINGLE_TERM_CAP)
+        } else {
+            raw_cov
+        }
+        let cdeb = dense.top_cos.lookup(id) ?? 0.0
+        let pos_cdeb = if cdeb > 0.0 { cdeb } else { 0.0 }
+        let cal = HYBRID_BM_COV_WEIGHT * lex_cov + pos_cdeb
+        if cal < HYBRID_WEAK_SCORE {
+            continue
+        }
+        let excess = if cdeb > dense.bg_cos { cdeb - dense.bg_cos } else { 0.0 }
+        let joint = HYBRID_BM_COV_WEIGHT * lex_cov + excess
+        let semantic_outlier = !unmatched_anchor
+            && cdeb >= HYBRID_SEMANTIC_OUTLIER_COS
+            && excess >= HYBRID_SEMANTIC_OUTLIER_Z * dense.std_deb
+        if dense.bg_docs < HYBRID_BG_MIN_DOCS || joint >= joint_floor || semantic_outlier {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_dense_evidence(
+    mat: [i8],
+    bg_rows: [u64],
+    bg_ids: [u64],
+    bg_cos_vec: [f64],
+    sum_cos: f64,
+    move top_cos: Map<u64, f64>,
+) -> DenseEvidence {
+    let m = bg_rows.len()
+    let bg_cos = if m > 0 { sum_cos / m.to_f64() } else { 0.0 }
+    if m < HYBRID_BG_MIN_DOCS {
+        return DenseEvidence {
+            bg_docs: m,
+            bg_cos: bg_cos,
+            std_deb: HYBRID_STD_FLOOR,
+            top_cos: top_cos,
+        }
+    }
+    let mf = m.to_f64()
+    let sum_v: Vec<i64> = Vec.filled(BERT_DIMS, 0i64)
+    for k in 0..m {
+        let base = bg_rows[k] * BERT_DIMS
+        for d in 0..BERT_DIMS {
+            sum_v[d] += mat[base + d].to_i64()
+        }
+    }
+    let inv_scale = 1.0 / (mf * 127.0)
+    let mean_v: Vec<f64> = Vec.with_capacity(BERT_DIMS)
+    let c_bar_sq: f64 = 0.0
+    for d in 0..BERT_DIMS {
+        let v = sum_v[d].to_f64() * inv_scale
+        c_bar_sq += v * v
+        mean_v.push(v)
+    }
+    let sum_diff_sq: f64 = 0.0
+    if c_bar_sq > 0.000001 {
+        let u_scaled: Vec<f64> = Vec.with_capacity(BERT_DIMS)
+        let denom = c_bar_sq * 127.0
+        for d in 0..BERT_DIMS {
+            u_scaled.push(mean_v[d] / denom)
+        }
+        for k in 0..m {
+            let base = bg_rows[k] * BERT_DIMS
+            let c_ratio: f64 = 0.0
+            for d in 0..BERT_DIMS {
+                c_ratio += mat[base + d].to_f64() * u_scaled[d]
+            }
+            let cdeb = bg_cos_vec[k] - (c_ratio - 1.0) * bg_cos
+            let diff = cdeb - bg_cos
+            sum_diff_sq += diff * diff
+            let id = bg_ids[k]
+            if top_cos.contains(id) {
+                top_cos.insert(id, cdeb)
+            }
+        }
+    } else {
+        for k in 0..m {
+            let diff = bg_cos_vec[k] - bg_cos
+            sum_diff_sq += diff * diff
+        }
+    }
+    let std_deb = std.num.max(HYBRID_STD_FLOOR, std.f64.sqrt(sum_diff_sq / mf))
+    DenseEvidence {
+        bg_docs: m,
+        bg_cos: bg_cos,
+        std_deb: std_deb,
+        top_cos: top_cos,
+    }
 }
 
 priv fn credit_matches_without_vector(vector_ids: [u64], similarity: f64, mut scores: Map<u64, f64>) {
@@ -361,14 +605,14 @@ priv fn credit_matches_without_vector(vector_ids: [u64], similarity: f64, mut sc
 }
 
 priv fn dense_scan(
-    idx: SearchIndex,
+    table: VectorTable,
     enc: BertEncoder,
     query: str,
     scope: IdScope,
     skip: Set<u64>,
+    full_kw_winner: Option<u64>,
     mut scores: Map<u64, f64>,
-) -> DenseCoverage needs { SqliteNative } fails { SqliteError } {
-    let table = idx.load_vectors(scope.total, BERT_DIMS)?
+) -> DenseCoverage {
     let n = table.ids.len()
     let has_eligible = for row in 0..n {
         if scope.contains(table.ids[row]) && !skip.contains(table.ids[row]) {
@@ -378,7 +622,7 @@ priv fn dense_scan(
         false
     }
     if !has_eligible {
-        return DenseCoverage { scored_any: false, complete: false }
+        return DenseCoverage.Unavailable
     }
     let q_vec = enc.embed_one("${QUERY_PROMPT}${query}")
     let qv = q_vec.view_of()
@@ -386,6 +630,10 @@ priv fn dense_scan(
     let inv_denom: f64 = 1.0 / (127.0 * 127.0)
 
     let with_vector: u64 = 0
+    let sum_cos: f64 = 0.0
+    let bg_rows: Vec<u64> = Vec.with_capacity(n)
+    let bg_ids: Vec<u64> = Vec.with_capacity(n)
+    let bg_cos_vec: Vec<f64> = Vec.with_capacity(n)
     let cand: Vec<ScoredHit> = Vec.with_capacity(n)
     for row in 0..n {
         let id = table.ids[row]
@@ -393,25 +641,51 @@ priv fn dense_scan(
             continue
         }
         with_vector += 1
-        if skip.contains(id) {
-            continue
-        }
         let dot = dot_i8_simd(mat, row * BERT_DIMS, qv, BERT_DIMS)
-        if dot > 0 {
-            let cos = dot.to_f64() * inv_denom
+        let cos = dot.to_f64() * inv_denom
+        sum_cos += cos
+        bg_rows.push(row)
+        bg_ids.push(id)
+        bg_cos_vec.push(cos)
+        if !skip.contains(id) && dot > 0 {
             cand.push(ScoredHit { id: id, score: cos })
         }
     }
     cand.sort_by { a, b => hit_order(a, b) }
-    if with_vector < scope.len() && cand.len() > 0 {
+    let complete = with_vector == scope.len()
+    if !complete && cand.len() > 0 {
         credit_matches_without_vector(table.ids.view_of(), cand[0].score, mut scores)
     }
     let top_n = std.num.min(cand.len(), 100)
+    let top_cos: Map<u64, f64> = Map.new()
     for rank in 0..top_n {
         let c = cand[rank]
         add_score(mut scores, c.id, c.score + 0.05 / (11.0 + rank.to_f64()))
+        if complete {
+            top_cos.insert(c.id, c.score)
+        }
     }
-    DenseCoverage { scored_any: true, complete: with_vector == scope.len() }
+    if complete {
+        for rank in top_n..cand.len() {
+            let c = cand[rank]
+            if full_kw_winner == .Some(c.id) {
+                add_score(mut scores, c.id, c.score)
+            }
+            if scores.contains(c.id) {
+                top_cos.insert(c.id, c.score)
+            }
+        }
+        DenseCoverage.Complete(build_dense_evidence(
+            mat,
+            bg_rows.view_of(),
+            bg_ids.view_of(),
+            bg_cos_vec.view_of(),
+            sum_cos,
+            move top_cos,
+        ))
+    } else {
+        DenseCoverage.Partial
+    }
 }
 
 priv fn phrase_if_usable(cleaned: str) -> Option<str> {
@@ -442,9 +716,58 @@ priv fn run_search_on_index(
     backfill: bool,
 ) -> SearchResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, SqliteNative } fails { AppError, SqliteError } {
     let _ = idx.sync()?
+    let encoder: Option<BertEncoder> = if scope.len() > 0 { load_encoder() } else { .None }
+    let vector_table: Option<VectorTable> = if encoder is .Some(enc) {
+        try {
+            if backfill && idx.persistent {
+                embed_backlog(idx, enc, EMBED_BUDGET_NS)?
+            }
+            .Some(idx.load_vectors(scope.total, BERT_DIMS)?)
+        } catch {
+            AppError { .. } => .None,
+            SqliteError { code, message } => {
+                if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
+                    fail SqliteError { code: code, message: message }
+                }
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let complete_vectors = if vector_table is .Some(tbl) {
+        let in_scope: u64 = 0
+        let has_eligible = false
+        for id in tbl.ids {
+            if scope.contains(id) {
+                in_scope += 1
+                if !skip.contains(id) {
+                    has_eligible = true
+                }
+            }
+        }
+        has_eligible && in_scope == scope.len()
+    } else {
+        false
+    }
     let typed = search_terms(query)
     let orig_cleaned = typed.cleaned.clone()
-    let correctable = typed.correctable_words()
+    let raw_correctable = typed.correctable_words()
+    let correctable: Vec<str> = if complete_vectors {
+        if encoder is .Some(enc) {
+            let kept: Vec<str> = Vec.with_capacity(raw_correctable.len())
+            for w in raw_correctable {
+                if !enc.is_known_word(w) {
+                    kept.push(w.clone())
+                }
+            }
+            kept
+        } else {
+            raw_correctable
+        }
+    } else {
+        raw_correctable
+    }
     let fixes = find_typo_fixes(idx, correctable.view_of(), scope)?
     let query_rewritten = !fixes.is_empty()
     let terms = if query_rewritten { typed.corrected(fixes) } else { typed }
@@ -463,27 +786,91 @@ priv fn run_search_on_index(
     }
     let bm25_weight = if has_rare_ident { BM25_WEIGHT_RARE_IDENT } else { BM25_WEIGHT }
     let kw_words = terms.words.clone()
+    let rescued_camel: Set<str> = Set.new()
+    let dead_camel_phrases: Set<str> = Set.new()
     for split in terms.camel_splits {
         let has_lit = literal_checked.lookup(split.ident) ?? !idx.literal(split.ident, scope)?.is_empty()
         if !has_lit && !idx.has_keyword(split.ident, scope)? && !kw_words.contains(split.phrase) {
             kw_words.push(split.phrase.clone())
+            if idx.has_keyword(split.phrase, scope)? {
+                let _ = rescued_camel.insert(split.ident.clone())
+            } else {
+                let _ = dead_camel_phrases.insert(split.phrase.clone())
+            }
+        }
+    }
+    let idf_words: Vec<str> = Vec.with_capacity(kw_words.len())
+    for w in kw_words {
+        if !rescued_camel.contains(w) && !dead_camel_phrases.contains(w) {
+            idf_words.push(w.clone())
+        }
+    }
+    let unmatched_ident_words: Set<str> = Set.new()
+    for i in 0..terms.idents.len() {
+        let ident = terms.idents[i]
+        if ident_hits[i].is_empty() && !rescued_camel.contains(ident) && should_suppress_ident_subwords(ident) {
+            for tok in move find_words(ident) {
+                let _ = unmatched_ident_words.insert(move tok)
+            }
         }
     }
     let kw_hits = idx.keywords(kw_words.view_of(), scope)?
     apply_ranked(kw_hits.view_of(), bm25_weight, 0.15, mut scores)
 
     let literal_count: u64 = 0
-    for hits in ident_hits {
+    let rare_ident_ids: Set<u64> = Set.new()
+    let rare_ident_idf: Map<u64, f64> = Map.new()
+    let credited_by_doc: Map<u64, Set<str>> = Map.new()
+    let zero_df_idf = if scope.len() > 0 {
+        std.f64.ln((scope.len().to_f64() + 0.5) / 0.5 + 1.0)
+    } else {
+        0.0
+    }
+    for i in 0..ident_hits.len() {
+        let hits = ident_hits[i]
+        let ident = terms.idents[i]
         let bonus = ident_bonus(hits.len())
+        let is_exact_rare = hits.len() > 0 && hits.len() <= HYBRID_EXACT_IDENT_MAX_DF
+        let missing_toks: Vec<str> = []
+        if complete_vectors && is_exact_rare && ident.len() >= 4 {
+            for tok in move find_words(ident) {
+                if idf_words.contains(tok) && !missing_toks.contains(tok) && !idx.has_keyword(tok, scope)? {
+                    missing_toks.push(move tok)
+                }
+            }
+        }
         for id in hits {
             add_score(mut scores, id, bonus)
+            if is_exact_rare {
+                let _ = rare_ident_ids.insert(id)
+                if !missing_toks.is_empty() {
+                    let seen = credited_by_doc.get(id) catch {
+                        NotFound { .. } => Set.new()
+                    }
+                    let added: u64 = 0
+                    for tok in missing_toks {
+                        if seen.insert(tok.clone()) {
+                            added += 1
+                        }
+                    }
+                    credited_by_doc.insert(id, move seen)
+                    if added > 0 {
+                        add_score(mut rare_ident_idf, id, zero_df_idf * added.to_f64())
+                    }
+                }
+            }
         }
     }
+    let exact_phrase_ids: Set<u64> = Set.new()
     if phrase_if_usable(orig_cleaned) is .Some(orig_phrase) {
         let orig_hits = idx.literal(orig_phrase, scope)?
         literal_count = orig_hits.len()
+        let credit_phrase = terms.words.len() >= 2 || has_non_ascii(orig_phrase)
         for id in orig_hits {
             add_score(mut scores, id, 0.5)
+            if credit_phrase {
+                let _ = exact_phrase_ids.insert(id)
+            }
         }
     }
     if query_rewritten && literal_count == 0 {
@@ -494,57 +881,84 @@ priv fn run_search_on_index(
         }
     }
 
-    let engine = SearchEngine.Keyword
-    let full_dense = false
-    if scope.len() > 0 {
-        if load_encoder() is .Some(enc) {
-            let cov = try {
-                if backfill && idx.persistent {
-                    embed_backlog(idx, enc, EMBED_BUDGET_NS)?
-                }
-                dense_scan(idx, enc, terms.cleaned, scope, skip, mut scores)?
-            } catch {
-                AppError { .. } => DenseCoverage { scored_any: false, complete: false },
-                SqliteError { code, message } => {
-                    if code == SQLITE_CORRUPT || code == SQLITE_NOTADB {
-                        fail SqliteError { code: code, message: message }
-                    }
-                    DenseCoverage { scored_any: false, complete: false }
-                }
+    let full_kw_winner: Option<u64> = .None
+    if complete_vectors && terms.words.len() >= 2 {
+        let checked: u64 = 0
+        for h in kw_hits {
+            if skip.contains(h.id) {
+                continue
             }
-            if cov.scored_any {
-                engine = SearchEngine.Hybrid
-                full_dense = cov.complete
+            if covers_multiword_query(terms, log_get(idx.dir, h.id)?.text) {
+                full_kw_winner = .Some(h.id)
+                break
+            }
+            checked += 1
+            if checked >= 5 {
+                break
             }
         }
     }
 
-    let ranked: Vec<ScoredHit> = Vec.with_capacity(scores.len())
-    for k in scores.keys_view() {
-        if skip.contains(k) {
-            continue
-        }
-        let s = scores.get(k) catch { NotFound { .. } => 0.0 }
-        ranked.push(ScoredHit { id: k, score: s + recency_bonus(k, scope.total) })
-    }
-    ranked.sort_by { a, b => hit_order(a, b) }
-    let kept = if engine == SearchEngine.Hybrid && full_dense {
-        count_above_hybrid_floor(ranked.view_of())
-    } else {
-        ranked.len()
-    }
     let searched = scope.len()
     for id in skip.items_view() {
         if scope.contains(id) {
             searched -= 1
         }
     }
-    let best_score: Option<f64> = if ranked.is_empty() { .None } else { .Some(ranked[0].score) }
+
+    let (missing_nums, all_nums_missing) = unmatched_numbers(terms.idents.view_of(), ident_hits.view_of())
+    let unmatched_sym = unmatched_symbol(terms.code_symbols.view_of(), terms.idents.view_of(), ident_hits.view_of())
+    let unmatched_anchor = has_unmatched_anchor(terms, ident_hits.view_of(), rescued_camel)
+
+    let coverage = DenseCoverage.Unavailable
+    if encoder is .Some(enc) {
+        if vector_table is .Some(table) {
+            coverage = dense_scan(table, enc, terms.cleaned, scope, skip, full_kw_winner, mut scores)
+        }
+        if coverage is .Complete(dense) {
+            if full_kw_winner is .None || unmatched_anchor {
+                let idf_stats = idx.query_idf_stats(idf_words.view_of(), unmatched_ident_words, scope, scores)?
+                if !has_calibrated_evidence(
+                    scores,
+                    idf_stats,
+                    rare_ident_ids,
+                    rare_ident_idf,
+                    exact_phrase_ids,
+                    dense,
+                    skip,
+                    unmatched_anchor,
+                ) {
+                    scores = Map.new()
+                }
+            }
+        }
+    }
+
+    let engine = if coverage is .Unavailable { SearchEngine.Keyword } else { SearchEngine.Hybrid }
+    let full_dense = coverage is .Complete(_)
+    let ranked: Vec<ScoredHit> = Vec.with_capacity(scores.len())
+    for k in scores.keys_view() {
+        if skip.contains(k) {
+            continue
+        }
+        let s = scores.get(k) catch { NotFound { .. } => 0.0 }
+        let score = s + recency_bonus(k, scope.total)
+        if full_dense && !unmatched_anchor && score < HYBRID_FLOOR_SCORE && full_kw_winner == .Some(k) {
+            score = HYBRID_FLOOR_SCORE
+        }
+        ranked.push(ScoredHit { id: k, score: score })
+    }
+    ranked.sort_by { a, b => hit_order(a, b) }
+    let kept = if full_dense {
+        count_above_hybrid_floor(ranked.view_of())
+    } else {
+        ranked.len()
+    }
+    let best_score: Option<f64> = if kept == 0 { .None } else { .Some(ranked[0].score) }
     if full_dense {
         promote_adjacent_newer_ties(mut ranked, kept)
     }
     let take = std.num.min(kept, limit)
-    let (missing_nums, all_nums_missing) = unmatched_numbers(terms.idents.view_of(), ident_hits.view_of())
     SearchResult {
         hits: ranked.slice(0, take),
         engine: engine,
@@ -555,7 +969,7 @@ priv fn run_search_on_index(
         best_score: best_score,
         unmatched_numbers: missing_nums,
         all_numbers_unmatched: all_nums_missing,
-        unmatched_symbol: unmatched_symbol(terms.code_symbols.view_of(), terms.idents.view_of(), ident_hits.view_of()),
+        unmatched_symbol: unmatched_sym,
     }
 }
 

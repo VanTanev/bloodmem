@@ -759,6 +759,138 @@ priv fn fixture_rows(l: Listing, offset: u64) -> Vec<str> {
     ["#$id 2026-12-24 row ${id % 10}" for id in l.ids.slice(offset, l.ids.len())]
 }
 
+test "has_calibrated_evidence rejects sparse noise and keeps strong joint hits" {
+    let scores: Map<u64, f64> = Map.new()
+    scores.insert(1, 0.70)
+    let top_cos: Map<u64, f64> = Map.new()
+    top_cos.insert(1, 0.40)
+    let dense = DenseEvidence { bg_docs: 2000, bg_cos: 0.25, std_deb: 0.05, top_cos: top_cos }
+    let no_rare: Set<u64> = Set.new()
+    let no_extra: Map<u64, f64> = Map.new()
+    let no_phrase: Set<u64> = Set.new()
+    let single_map: Map<u64, DocIdfMatch> = Map.new()
+    single_map.insert(1, DocIdfMatch { idf: 8.0, terms: 1 })
+    let single = QueryIdfStats { total_idf: 10.0, term_count: 2, by_id: single_map }
+    assert(!has_calibrated_evidence(scores, single, no_rare, no_extra, no_phrase, dense, Set.new(), false))
+    let rare_one: Set<u64> = Set.new()
+    let _ = rare_one.insert(1)
+    assert(has_calibrated_evidence(scores, single, rare_one, no_extra, no_phrase, dense, Set.new(), false))
+    let zero_terms = QueryIdfStats { total_idf: 0.0, term_count: 0, by_id: Map.new() }
+    assert(has_calibrated_evidence(scores, zero_terms, rare_one, no_extra, no_phrase, dense, Set.new(), false))
+    let low_cos: Map<u64, f64> = Map.new()
+    low_cos.insert(1, 0.20)
+    let low_dense = DenseEvidence { bg_docs: 2000, bg_cos: 0.20, std_deb: 0.05, top_cos: low_cos }
+    let sha_map: Map<u64, DocIdfMatch> = Map.new()
+    sha_map.insert(1, DocIdfMatch { idf: 4.0, terms: 2 })
+    let sha_stats = QueryIdfStats { total_idf: 20.0, term_count: 4, by_id: sha_map }
+    assert(!has_calibrated_evidence(scores, sha_stats, rare_one, no_extra, no_phrase, low_dense, Set.new(), false))
+    let sha_extra: Map<u64, f64> = Map.new()
+    sha_extra.insert(1, 16.0)
+    assert(has_calibrated_evidence(scores, sha_stats, rare_one, sha_extra, no_phrase, low_dense, Set.new(), false))
+    let phrase_one: Set<u64> = Set.new()
+    let _ = phrase_one.insert(1)
+    assert(has_calibrated_evidence(scores, zero_terms, no_rare, no_extra, phrase_one, dense, Set.new(), false))
+    let strong_map: Map<u64, DocIdfMatch> = Map.new()
+    strong_map.insert(1, DocIdfMatch { idf: 20.0, terms: 2 })
+    let strong = QueryIdfStats { total_idf: 45.0, term_count: 4, by_id: strong_map }
+    assert(has_calibrated_evidence(scores, strong, no_rare, no_extra, no_phrase, dense, Set.new(), false))
+    assert(!has_calibrated_evidence(scores, strong, no_rare, no_extra, no_phrase, dense, Set.new(), true))
+    let out_cos: Map<u64, f64> = Map.new()
+    out_cos.insert(1, 0.48)
+    let out_dense = DenseEvidence { bg_docs: 2000, bg_cos: 0.25, std_deb: 0.05, top_cos: out_cos }
+    let empty_lex = QueryIdfStats { total_idf: 40.0, term_count: 8, by_id: Map.new() }
+    assert(has_calibrated_evidence(scores, empty_lex, no_rare, no_extra, no_phrase, out_dense, Set.new(), false))
+    assert(!has_calibrated_evidence(scores, empty_lex, no_rare, no_extra, no_phrase, out_dense, Set.new(), true))
+    let skip: Set<u64> = Set.new()
+    let _ = skip.insert(1)
+    assert(!has_calibrated_evidence(scores, strong, no_rare, no_extra, no_phrase, dense, skip, false))
+}
+
+test "has_unmatched_anchor handles multi-symbol, calendar years, URLs, and year+symbol" {
+    let year_terms = search_terms("tax filing 2026")
+    assert(!has_unmatched_anchor(year_terms, [[]], Set.new()))
+    let url_terms = search_terms("https://docs.stripe.com/v2/webhooks retry")
+    let url_hits: Vec<Vec<u64>> = [[] for _ in url_terms.idents]
+    assert(!has_unmatched_anchor(url_terms, url_hits.view_of(), Set.new()))
+    let multi_sym = search_terms("migrate fooBar to bazQux")
+    let sym_hits: Vec<Vec<u64>> = [[] for _ in multi_sym.idents]
+    assert(has_unmatched_anchor(multi_sym, sym_hits.view_of(), Set.new()))
+    let rescued: Set<str> = Set.new()
+    let _ = rescued.insert("foobar")
+    assert(!has_unmatched_anchor(multi_sym, sym_hits.view_of(), rescued))
+    let year_sym = search_terms("2026 fake_nonexistent_fn")
+    let ys_hits: Vec<Vec<u64>> = []
+    for ident in year_sym.idents {
+        if ident == "2026" {
+            ys_hits.push([1])
+        } else {
+            ys_hits.push([])
+        }
+    }
+    assert(has_unmatched_anchor(year_sym, ys_hits.view_of(), Set.new()))
+    assert(should_suppress_ident_subwords("nc-471"))
+    assert(should_suppress_ident_subwords("not_found"))
+    assert(should_suppress_ident_subwords("core-platform-cross-ci"))
+    assert(!should_suppress_ident_subwords("rate-limit"))
+    assert(!should_suppress_ident_subwords("held-out"))
+    assert(!should_suppress_ident_subwords("src/search.blood"))
+    assert(!should_suppress_ident_subwords("apis"))
+    assert(!should_suppress_ident_subwords("2026"))
+}
+
+test "build_dense_evidence shrinks hub cosines and lifts anti-hub cosines" {
+    let m: u64 = 24
+    let mat: Vec<i8> = Vec.filled(m * BERT_DIMS, 0i8)
+    let rows: Vec<u64> = []
+    let ids: Vec<u64> = []
+    let cos: Vec<f64> = []
+    let sum_cos: f64 = 0.0
+    for k in 0..m {
+        rows.push(k)
+        ids.push(k)
+        if k == 0 {
+            mat[k * BERT_DIMS] = 127i8
+            cos.push(0.40)
+            sum_cos += 0.40
+        } else if k == 1 {
+            mat[k * BERT_DIMS + 1] = 127i8
+            cos.push(0.40)
+            sum_cos += 0.40
+        } else {
+            mat[k * BERT_DIMS] = 80i8
+            cos.push(0.20)
+            sum_cos += 0.20
+        }
+    }
+    let top_cos: Map<u64, f64> = Map.new()
+    top_cos.insert(0, 0.40)
+    top_cos.insert(1, 0.40)
+    let dense = build_dense_evidence(mat.view_of(), rows.view_of(), ids.view_of(), cos.view_of(), sum_cos, move top_cos)
+    let hub_deb = dense.top_cos.lookup(0) ?? 0.0
+    let anti_deb = dense.top_cos.lookup(1) ?? 0.0
+    assert(dense.bg_docs == m)
+    assert(hub_deb < 0.40)
+    assert(anti_deb > 0.40)
+    assert(dense.std_deb >= HYBRID_STD_FLOOR)
+}
+
+test "WordPiece.contains_token distinguishes known English words from typos" {
+    let raw = "{\"added_tokens\":[],\"model\":{\"vocab\":{\"[UNK]\":100,\"[CLS]\":101,\"[SEP]\":102,\"lunch\":200,\"paris\":201,\"##ing\":202}}}"
+    let wp = WordPiece.from_bytes(std.bytes.of_str(raw).view_of())?
+    assert(wp.contains_token("lunch"))
+    assert(wp.contains_token("paris"))
+    assert(!wp.contains_token("pgbuoncer"))
+    assert(!wp.contains_token("cloudflre"))
+}
+
+test "covers_multiword_query requires at least two distinct query words" {
+    let single = search_terms("uncomfortable")
+    assert(!covers_multiword_query(single, "uncomfortable cost"))
+    let multi = search_terms("sometimes uncomfortable come")
+    assert(covers_multiword_query(multi, "Sometimes active; uncomfortable with the cost; may come up"))
+    assert(!covers_multiword_query(multi, "left Patreon uncomfortable"))
+}
+
 test "only a complete hybrid search below the floor is weak" {
     let cases: [(f64, bool, bool); 6] = [
         (0.0, true, true),
@@ -783,6 +915,19 @@ test "only a complete hybrid search below the floor is weak" {
         }
         assert(res.is_weak() == want)
     }
+    let empty_res = SearchResult {
+        hits: [],
+        engine: SearchEngine.Hybrid,
+        literal_count: 0,
+        eligible_count: 0,
+        searched_count: 9,
+        full_dense: true,
+        best_score: .None,
+        unmatched_numbers: [],
+        all_numbers_unmatched: false,
+        unmatched_symbol: .None,
+    }
+    assert(!empty_res.is_weak())
 }
 
 test "ranked pages count every match and hand over the first unseen rank" {

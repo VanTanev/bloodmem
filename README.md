@@ -270,7 +270,7 @@ A continuation fails, with the command that starts again, when a new memory or a
 Each part of a `wake` is checked against the lines and page breaks that part 1 had, through a digest in `.search/`, and a part that no longer lines up fails with the command that starts again.
 Without that digest, for example in a read-only store, the part is printed with a warning on stderr.
 Two sessions that run the same wake at the same time share one digest, so the later part 1 wins.
-When the query names a number, such as a build or a ticket, and no memory holds it, the header says so and the first page shows 3 related rows.
+When the query names a number, such as a build or a ticket, and no memory holds it, the header says so, and when related rows are returned the first page shows 3 of them.
 The other rows follow on the next page, and `--limit` still sets any size.
 When the best hybrid match is below the score floor, it is labelled as a weak suggestion.
 `recall` treats its argument as a regex when it has regex syntax (`\ ^ $ * + [ ] { } |` or `(?`), or when it has no word of two letters, such as a date or an id.
@@ -291,13 +291,16 @@ Both commands rank memories in one of two ways:
   A cold hybrid `recall` or `wake --for` runs in about 0.1 s on an i7-14700K VM.
 
   Until every memory has a vector, a keyword match without one gets the similarity of the best match found, so it loses no points for the missing vector.
-  Hybrid search drops weak matches once the full store is embedded, always keeping the top hit, so it can print fewer than 20.
+  Once every memory in scope has a vector, hybrid search returns zero matches when no candidate clears calibrated lexical and semantic evidence against the debiased store background.
+  A genuine paraphrase that clears that evidence check below the `0.55` floor still appears as a weak suggestion.
+  When a query has at least two distinct words and a top keyword hit contains all of them without an unmatched numeric or code-symbol anchor, its score reaches at least the `0.55` floor so rare-word lookups stay visible.
 
 In both ways, newer memories receive a cubic recency bonus (up to `0.10`) with newest-first tie breaking.
 Once the full store is embedded, a hit also moves above the hit directly before it in the ranking when it is at most 8 memories newer and scores at least 90% as high, because the later note of a session often corrects the earlier one.
 The move repeats up the list, but it stops at the first hit that is not such a neighbor, so an unrelated hit between a stale note and its correction keeps the two in score order.
 It never changes which hits pass the floor.
 A plain ASCII query word of five or more letters (not a stopword and not part of an identifier) that matches no memory by FTS5 or literal substring is replaced by the most frequent non-stopword in the log within one edit, seen at least twice, whose first letter (or second letter for query words of six or more letters) matches the query word's first letter.
+In hybrid mode, typo replacement skips standalone tokens in the WordPiece vocabulary so off-topic English words are not rewritten into store terms.
 Identifiers stay verbatim across literal, keyword, phrase, and dense matching.
 When no memory in the searched dates matches a camelCase query word such as `checkoutFlow` literally or by stemmed keyword search, keyword search also looks for its parts as the phrase `checkout flow`.
 
