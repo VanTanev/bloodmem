@@ -791,6 +791,19 @@ test "only a complete hybrid search below the floor is weak" {
         }
         assert(res.is_weak() == want)
     }
+    let empty_res = SearchResult {
+        hits: [],
+        engine: SearchEngine.Hybrid,
+        literal_count: 0,
+        eligible_count: 0,
+        searched_count: 9,
+        full_dense: true,
+        best_score: .None,
+        unmatched_numbers: [],
+        all_numbers_unmatched: false,
+        unmatched_symbol: .None,
+    }
+    assert(!empty_res.is_weak())
 }
 
 test "ranked pages count every match and hand over the first unseen rank" {

@@ -248,6 +248,23 @@ priv fn Listing.count_line(l: Listing, offset: u64, take: u64) -> str {
     }
 }
 
+priv fn Listing.missing_number_notice(l: Listing) -> Option<str> {
+    if l.unmatched_numbers.is_empty() || l.searched == 0 {
+        return .None
+    }
+    let named = echo_input(std.text.join(l.unmatched_numbers, ", "))
+    let what = if l.req.is_sensitive() { "a number of the query" } else { named }
+    let where_text = if l.req.since is .Some(date) { "No memory dated $date or later" } else { "No memory" }
+    let note = "$where_text holds $what as written"
+    if l.ids.is_empty() {
+        return .Some("$note.")
+    }
+    if l.all_numbers_unmatched {
+        return .Some("$note. These rows are only related, so they do not answer for it.")
+    }
+    .Some("$note; the rows below match other terms in your query.")
+}
+
 priv fn Listing.missing_symbol_notice(l: Listing) -> Option<str> {
     if l.req.mode != RecallMode.Search || l.searched == 0 {
         return .None
@@ -266,15 +283,7 @@ priv fn Listing.frame_with(l: Listing, offset: u64, take: u64, hints: bool, byte
     let order = if l.req.mode == RecallMode.Regex { "oldest first" } else { "best first" }
     let head: Vec<str> = ["$count. ${l.engine_label()}, $order. Searched ${l.scope()}."]
     let foot: Vec<str> = []
-    if !l.unmatched_numbers.is_empty() {
-        let named = echo_input(std.text.join(l.unmatched_numbers, ", "))
-        let what = if l.req.is_sensitive() { "a number of the query" } else { named }
-        let where_text = if l.req.since is .Some(date) { "No memory dated $date or later" } else { "No memory" }
-        let note = if l.all_numbers_unmatched {
-            "$where_text holds $what as written. These rows are only related, so they do not answer for it."
-        } else {
-            "$where_text holds $what as written; the rows below match other terms in your query."
-        }
+    if l.missing_number_notice() is .Some(note) {
         head.push(note)
     }
     if l.missing_symbol_notice() is .Some(note) {
@@ -317,6 +326,11 @@ priv fn Listing.empty_result_with(l: Listing, bytes_override: Option<u64>) -> st
     let out: Vec<str> = [
         "0 matches in ${plural(l.searched, "memory")} for \"$shown_q\". ${l.engine_label()}, ${l.scope()}.",
     ]
+    if l.engine == SearchEngine.Hybrid {
+        if l.missing_number_notice() is .Some(note) {
+            out.push(note)
+        }
+    }
     if l.missing_symbol_notice() is .Some(note) {
         out.push(note)
     }

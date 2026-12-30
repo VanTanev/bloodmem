@@ -1165,15 +1165,20 @@ if MODELS_ENV:
     dh = tempfile.mkdtemp(prefix="optmem-hybrid-")
     for text in topics:
         run("note", text, store=dh)
-    r = run("recall", "a background task cannot locate the python package manager",
-            store=dh, models=MODELS_ENV)
-    check(r.returncode == 0 and "Hybrid search" in r.stdout and row_ids(r.stdout)[:1] == [2],
-          "real pure-Blood BERT hybrid search failed: " + r.stdout + r.stderr)
-    r = run("recall", "--search", "xylophone quasar marmalade", store=dh, models=MODELS_ENV)
-    check(r.returncode == 0 and len(mem_rows(r.stdout)) == 1
+    paraphrase = "a background task cannot locate the python package manager"
+    r = run("recall", paraphrase, store=dh, models=MODELS_ENV)
+    check(r.returncode == 0 and "Hybrid search" in r.stdout and row_ids(r.stdout) == [2]
           and r.stdout.count("1 weak suggestion, 0 above floor") == 2 and "Weak match." in r.stdout
-          and "recall --regex 'xylophone quasar marmalade'" in r.stdout,
-          "a hit below the floor is not labelled weak:\n" + r.stdout + r.stderr)
+          and "recall --regex '%s'" % paraphrase in r.stdout,
+          "real pure-Blood BERT hybrid search weak suggestion failed:\n" + r.stdout + r.stderr)
+    for absent in ("xylophone quasar marmalade", "quasar marmalade xylophone 135923"):
+        r = run("recall", "--search", absent, store=dh, models=MODELS_ENV)
+        check(r.returncode == 0 and r.stdout.startswith("0 matches in 6 memories") and "Hybrid search" in r.stdout
+              and not row_ids(r.stdout) and "weak suggestion" not in r.stdout and "Next page" not in r.stdout
+              and "recall --regex '%s'" % absent in r.stdout,
+              "noise should produce an empty hybrid result:\n" + r.stdout + r.stderr)
+    check("No memory holds 135923 as written." in r.stdout and "These rows" not in r.stdout,
+          "empty hybrid result lost the number warning:\n" + r.stdout)
     n_vec = sqlite3.connect(os.path.join(dh, ".search", "index.sqlite")).execute(
         "SELECT count(*) FROM vec").fetchone()[0]
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))

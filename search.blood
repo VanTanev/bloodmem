@@ -16,6 +16,7 @@ priv const IDENT_IDF_SMOOTH: f64 = 7.5
 priv const RECENCY_BONUS: f64 = 0.10
 priv const UPDATE_WINDOW: u64 = 8
 priv const UPDATE_NEAR_TIE: f64 = 0.90
+priv const HYBRID_WEAK_SCORE: f64 = 0.41
 priv const HYBRID_FLOOR_SCORE: f64 = 0.55
 priv const HYBRID_FLOOR_OF_BEST: f64 = 0.60
 
@@ -46,7 +47,7 @@ pub struct SearchResult {
 }
 
 pub fn SearchResult.is_weak(res: SearchResult) -> bool {
-    if !res.full_dense {
+    if !res.full_dense || res.hits.is_empty() {
         return false
     }
     if res.best_score is .Some(best) {
@@ -547,11 +548,15 @@ priv fn run_search_on_index(
     }
 
     let ranked: Vec<ScoredHit> = Vec.with_capacity(scores.len())
+    let best_relevance: f64 = 0.0
     for k in scores.keys_view() {
         if skip.contains(k) {
             continue
         }
         let s = scores.get(k) catch { NotFound { .. } => 0.0 }
+        if s > best_relevance {
+            best_relevance = s
+        }
         let score = s + recency_bonus(k, scope.total)
         if full_dense && score < HYBRID_FLOOR_SCORE && full_kw_winner == .Some(k) {
             score = HYBRID_FLOOR_SCORE
@@ -560,7 +565,11 @@ priv fn run_search_on_index(
     }
     ranked.sort_by { a, b => hit_order(a, b) }
     let kept = if engine == SearchEngine.Hybrid && full_dense {
-        count_above_hybrid_floor(ranked.view_of())
+        if full_kw_winner is .None && best_relevance < HYBRID_WEAK_SCORE {
+            0
+        } else {
+            count_above_hybrid_floor(ranked.view_of())
+        }
     } else {
         ranked.len()
     }
@@ -570,7 +579,7 @@ priv fn run_search_on_index(
             searched -= 1
         }
     }
-    let best_score: Option<f64> = if ranked.is_empty() { .None } else { .Some(ranked[0].score) }
+    let best_score: Option<f64> = if kept == 0 { .None } else { .Some(ranked[0].score) }
     if full_dense {
         promote_adjacent_newer_ties(mut ranked, kept)
     }
