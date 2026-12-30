@@ -560,6 +560,14 @@ priv fn run_search_on_index(
             idf_words.push(w.clone())
         }
     }
+    let unmatched_ident_words: Set<str> = Set.new()
+    for i in 0..terms.idents.len() {
+        if ident_hits[i].is_empty() && !replaced_camel.contains(terms.idents[i]) {
+            for tok in move find_words(terms.idents[i]) {
+                let _ = unmatched_ident_words.insert(move tok)
+            }
+        }
+    }
     let kw_hits = idx.keywords(kw_words.view_of(), scope)?
     apply_ranked(kw_hits.view_of(), bm25_weight, 0.15, mut scores)
 
@@ -622,7 +630,24 @@ priv fn run_search_on_index(
             if coverage is .Complete(dense) {
                 if full_kw_winner is .None {
                     let q_idf = idx.query_idf_sum(idf_words.view_of(), scope)?
-                    if !has_calibrated_evidence(scores, kw_hits.view_of(), q_idf, dense, skip, searched) {
+                    let evidence_hits = if unmatched_ident_words.is_empty() {
+                        kw_hits.clone()
+                    } else {
+                        let valid_words: Vec<str> = Vec.with_capacity(idf_words.len())
+                        for w in idf_words {
+                            if !unmatched_ident_words.contains(w) {
+                                valid_words.push(w.clone())
+                            }
+                        }
+                        if valid_words.len() == idf_words.len() {
+                            kw_hits.clone()
+                        } else if valid_words.is_empty() {
+                            []
+                        } else {
+                            idx.keywords(valid_words.view_of(), scope)?
+                        }
+                    }
+                    if !has_calibrated_evidence(scores, evidence_hits.view_of(), q_idf, dense, skip, searched) {
                         scores = Map.new()
                     }
                 }
