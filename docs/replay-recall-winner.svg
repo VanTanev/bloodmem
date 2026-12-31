@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="180" viewBox="0 0 920 180" role="img" aria-label="BloodMem better on 19 of 47 tasks, tie on 9, OptMem better on 19." font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="919" height="179" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+<text x="28" y="36" font-size="18" font-weight="600" fill="#191919" text-anchor="start">Neither tool won the recall comparison</text>
+<text x="28" y="60" font-size="14" font-weight="400" fill="#666666" text-anchor="start">Which tool gave the agent better recall results for the task.</text>
+<rect x="28" y="78" width="11" height="11" rx="2" fill="#257de0"/>
+<text x="45" y="88" font-size="14" font-weight="400" fill="#191919" text-anchor="start">BloodMem better</text>
+<rect x="178.5" y="78" width="11" height="11" rx="2" fill="#c9c9c9"/>
+<text x="195.5" y="88" font-size="14" font-weight="400" fill="#191919" text-anchor="start">Tie</text>
+<rect x="241.4" y="78" width="11" height="11" rx="2" fill="#f47230"/>
+<text x="258.4" y="88" font-size="14" font-weight="400" fill="#191919" text-anchor="start">OptMem better</text>
+<text x="28" y="125" font-size="14" font-weight="400" fill="#191919" text-anchor="start">All 47 tasks</text>
+<rect x="286.0" y="108" width="230.9" height="24" rx="4" fill="#257de0"/>
+<text x="295" y="125" font-size="13" font-weight="600" fill="#ffffff" text-anchor="start">19</text>
+<rect x="518.9" y="108" width="108.3" height="24" rx="4" fill="#c9c9c9"/>
+<text x="527.9" y="125" font-size="13" font-weight="600" fill="#191919" text-anchor="start">9</text>
+<rect x="629.1" y="108" width="230.9" height="24" rx="4" fill="#f47230"/>
+<text x="638.1" y="125" font-size="13" font-weight="600" fill="#191919" text-anchor="start">19</text>
+<text x="28" y="156" font-size="14" font-weight="400" fill="#666666" text-anchor="start">A tool counts as better only when both judging passes picked it.</text>
+</svg>
