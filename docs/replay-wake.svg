@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="180" viewBox="0 0 920 180" role="img" aria-label="wake --for better on 29 of 47 tasks, tie on 17, plain wake better on 1." font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0.5" y="0.5" width="919" height="179" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+<text x="28" y="36" font-size="18" font-weight="600" fill="#191919" text-anchor="start">wake --for beat plain wake on 29 of 47 tasks</text>
+<text x="28" y="60" font-size="14" font-weight="400" fill="#666666" text-anchor="start">Which startup command gave the agent more useful facts for the task.</text>
+<rect x="28" y="78" width="11" height="11" rx="2" fill="#257de0"/>
+<text x="45" y="88" font-size="14" font-weight="400" fill="#191919" text-anchor="start">wake --for better</text>
+<rect x="193.1" y="78" width="11" height="11" rx="2" fill="#c9c9c9"/>
+<text x="210.1" y="88" font-size="14" font-weight="400" fill="#191919" text-anchor="start">Tie</text>
+<rect x="256.0" y="78" width="11" height="11" rx="2" fill="#00b894"/>
+<text x="273.0" y="88" font-size="14" font-weight="400" fill="#191919" text-anchor="start">Plain wake better (1 task)</text>
+<text x="28" y="125" font-size="14" font-weight="400" fill="#191919" text-anchor="start">All 47 tasks</text>
+<rect x="286.0" y="108" width="353.4" height="24" rx="4" fill="#257de0"/>
+<text x="295" y="125" font-size="13" font-weight="600" fill="#ffffff" text-anchor="start">29</text>
+<rect x="641.4" y="108" width="206.3" height="24" rx="4" fill="#c9c9c9"/>
+<text x="650.4" y="125" font-size="13" font-weight="600" fill="#191919" text-anchor="start">17</text>
+<rect x="849.7" y="108" width="10.3" height="24" rx="4" fill="#00b894"/>
+<text x="28" y="156" font-size="14" font-weight="400" fill="#666666" text-anchor="start">wake --for added clearly new facts on 28 tasks. It lost something clearly useful on 4.</text>
+</svg>

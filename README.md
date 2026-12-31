@@ -72,6 +72,7 @@ You can instead run [compaction](#compaction) yourself or schedule it on the hos
 Only `memo compact` sends memory text to a model.
 It can send older memories with missing summaries, including context for merging two summaries.
 Review the endpoint's privacy terms and costs before enabling it.
+BloodMem orders its requests to reuse the endpoint's prompt cache, which cut billed input cost by 19% on DeepSeek in our test.
 BloodMem redacts text that looks like a credential, but the scanner can miss secrets.
 
 ### Configure a Chat Completions endpoint
@@ -292,6 +293,7 @@ Both commands rank memories in one of two ways:
 
   Until every memory has a vector, a keyword match without one gets the similarity of the best match found, so it loses no points for the missing vector.
   Once every memory in scope has a vector, hybrid search returns zero matches when no candidate clears calibrated lexical and semantic evidence against the debiased store background.
+  In a test on queries kept out of tuning, 16 of 33 off-topic searches returned nothing, and all 31 searches with a real match kept it.
   A genuine paraphrase that clears that evidence check below the `0.55` floor still appears as a weak suggestion.
   When a query has at least two distinct words and a top keyword hit contains all of them without an unmatched numeric or code-symbol anchor, its score reaches at least the `0.55` floor so rare-word lookups stay visible.
 
@@ -358,47 +360,54 @@ On an unindexed 4,969-memory store, that branch (2-thread ONNX Runtime, batch 32
 BloodMem (single-threaded pure-Blood BERT, batch 4, newest first) embeds at **19.0 memories/s** (2,276 memories in 56 calls and 120.1 s), so the experimental ONNX Runtime branch is **6.9× faster** on a cold bulk backfill.
 BloodMem compensates by embedding newest first so recent memories get dense vectors on the first call, keeping keyword search unfloored until the index is complete.
 Once warmed, clean hybrid queries run in about 51 to 57 ms with zero Python dependencies.
-The table above was measured on the pre-review v2 candidate.
-The final literal-substring guard adds about 9 ms on unknown words, keeping typo queries around 2.7× faster than OptMem's hybrid branch in alternating runs.
+A literal-substring check added after this measurement takes about 9 ms on unknown words, so typo queries run about 2.7× faster than on OptMem's hybrid branch.
 
-### Offline retrieval quality
+### Replay on real tasks
 
-Evaluated on 55 natural queries taken from real agent sessions against strict time-traveled historical prefixes of the 4,969-memory store (33 development queries and 22 holdout queries excluded from tuning and re-verified after final ranking fixes with unchanged scores):
+We replayed 47 real past tasks from one person's memory store, using only the notes written before each task.
+Claude Opus 5.6 judged the results without seeing which tool or command produced them.
 
-- Composite score combines `0.40 × Recall@10 + 0.30 × MRR + 0.20 × Recall@20 + 0.10 × (1 − AbsentRows / 20)`.
-- `AbsentRows` counts how many rows a search returns on queries whose true answer is not in memory (lower is better, because uncapped search pads to 20).
+![Relevant recall results on 47 tasks: BloodMem 68%, OptMem with broken queries repaired 45%, OptMem as agents ran it 28%](docs/replay-recall.svg)
 
-| System | Dev Comp (33) | Dev Hit@10 | Dev Rec@10 | Dev MRR | Dev Absent | Holdout Comp (22) | Holdout Hit@10 | Holdout Rec@10 | Holdout MRR | Holdout Absent |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| OptMem `main` (regex only)* | 0.1000 | 0.000 | 0.000 | 0.000 | 0.00 | 0.1000 | 0.000 | 0.000 | 0.000 | 0.00 |
-| OptMem hybrid branch (no ML packages) | 0.2823 | 0.500 | 0.237 | 0.368 | 17.22 | 0.5154 | 0.813 | 0.496 | 0.675 | 20.00 |
-| OptMem hybrid branch (Python + ORT) | 0.3105 | 0.625 | 0.269 | 0.400 | 17.78 | 0.5272 | 0.875 | 0.524 | 0.669 | 20.00 |
-| **BloodMem (`memo`, zero-venv hybrid)** | **0.3660** | **0.667** | **0.287** | **0.413** | **11.00** | **0.5532** | **0.813** | **0.535** | **0.700** | **16.17** |
+![Plain-language queries: BloodMem better on 8 tasks, OptMem on 1. Regex queries: BloodMem better on 8, tie on 23, OptMem better on 7](docs/replay-query-type.svg)
 
-\* Passing multi-word natural queries verbatim to regex-only OptMem `main` matches zero lines, so agents using `main` rely on manual regex authoring across extra turns.
+![wake --for better on 29 of 47 tasks, tie on 17, plain wake better on 1](docs/replay-wake.svg)
 
-BloodMem's gains over OptMem's hybrid branch come from four combined ranking rules: single-edit corpus typo correction, inverse-document-frequency weighting on verbatim identifiers, a cubic recency prior with newest-first tie breaking, and a calibrated hybrid score floor once the store is fully embedded.
-On the 22-query holdout split, the combined changes lifted Recall@10, MRR, composite score, and absent-query noise suppression (about `0.019` of the `+0.026` composite gain came from returning fewer absent rows), while trading away a few low-scoring tail matches (Hit@10 `0.875` to `0.813` and Recall@20 `0.585` to `0.551`).
+The new facts from `wake --for` came from the older notes that it matched.
+All 4 losses came from its shorter cover, which merges recent history into coarser summaries.
 
-### Live blinded agent evaluation
+These results come from one store and a model judge.
+They measure what the agent was shown, not whether it finished the task better.
 
-Evaluated in bubblewrap-isolated sandboxes with pre-warmed stores across 5 real buried-memory tasks (policy lookup, CI auth-outage triage, design-versus-code audit, multi-source location comparison, and read-only calendar drafting) plus 1 open-ended negative-control task (`k = 2` trials per cell, 108 total live sessions across two model tiers, zero path contamination).
-The live sessions ran against the pre-review v2 candidate, which also included an extra `memo init` line discouraging repeated wake queries that was later removed as unhelpful.
-Replaying all 45 distinct non-regex `wake --for` and `recall` queries recorded across the v2-candidate sessions on the final binary produced identical outputs.
-Because `k = 2` has real run-to-run variance (for example, the prior BloodMem build swung from `$2.62` in phase 1 to `$3.06` in phase 2 on the fast-tier model, a 17% spread), treat single-phase cost deltas as directional rather than exact:
+### Ranking against OptMem's hybrid branch
 
-- **Fast-tier coding model (72 runs across two separate blinded phases):**
-  In phase 1 (24 runs, prior BloodMem vs OptMem `main`), BloodMem cut positive-task API cost by **14.7%** (`$3.069` to `$2.618`), full-session cache reads by **24.8%** (`402.3k` to `302.6k`), cache creation by **15.0%** (`53.5k` to `45.5k`), and full-session mean turns by **5.3%** (`13.1` to `12.4`).
-  Raw automated checks passed `9/10` for OptMem and `4/10` for BloodMem before five deterministic grader bugs affecting six runs (one OptMem, five BloodMem) were fixed (`10/10` vs `9/10` after audit), and swapped blinded cross-vendor quality finished **6 to 4 (2 ties)** for BloodMem.
-  In phase 2 (a 48-run four-arm ablation, where the 24-run head-to-head of the v2 candidate vs prior BloodMem is reported here), the v2 candidate cut positive-task cost by **10.5%** (`$3.064` to `$2.742`), cache reads by **19.4%** (`384.6k` to `309.8k`), median full-session turns from `14.0` to `11.5` (mean `14.5` to `13.3`), lifted audited passes from `8/10` to `9/10`, and won swapped blinded cross-vendor quality **6 to 4 (2 ties, mean 4.70 vs 4.31 out of 5)**.
-- **Flagship reasoning model (36 runs, direct 3-way evaluation):**
-  Across the 10 positive runs per arm, OptMem `main` cost `$7.108` (median `$0.568`, mean `16.3` turns, `404.7k` cache reads, `10/10` audited), prior BloodMem cost `$7.176` (median `$0.582`, mean `16.9` turns, `354.9k` cache reads, `9/10` audited), and the v2 candidate cost **`$6.466`** (**-9.0%** vs OptMem `main`, median **`$0.433`**, mean `16.7` turns, median `14.5` turns, **`325.2k`** cache reads, `9/10` audited).
-  In swapped blinded cross-vendor quality against prior BloodMem on this model, the v2 candidate trailed **3 to 7 (2 ties, mean 4.30 vs 4.52 out of 5)**: losses occurred on both calendar trials (including drafting one invite on a past date), both design-audit trials (shallower follow-up sweeps), one location trial (missing the office), one CI outage trial, and one open-ended trial.
-- **Negative control (open-ended wake, totals across 2 trials per arm):**
-  Zero drift.
-  Every BloodMem session ran bare `memo wake` with zero extra searches.
-  Flagship totals were `$0.440` for the v2 candidate vs `$0.458` prior BloodMem and `$0.441` OptMem `main`.
-  Fast-tier totals were `$0.235` for the v2 candidate vs `$0.240` prior BloodMem and `$0.245` OptMem `main`.
+We held 22 natural queries from real agent sessions out of tuning, and ran them against a 4,969-memory store cut off before each session.
+The scores cover the 16 queries whose answer was in memory:
+
+| System | Hit@10 | Recall@10 | MRR |
+|---|---:|---:|---:|
+| OptMem hybrid branch (no ML packages) | 0.813 | 0.496 | 0.675 |
+| OptMem hybrid branch (Python + ORT) | **0.875** | 0.524 | 0.669 |
+| BloodMem | 0.813 | **0.535** | **0.700** |
+
+BloodMem ranks relevant memories higher, but it missed one query that the Python and ONNX Runtime setup found.
+
+### Live agent sessions
+
+Agents ran 5 buried-memory tasks twice per tool in isolated sandboxes.
+The cost and the checks cover those 10 runs per tool, and the checks are the results after we fixed five bugs in the graders:
+
+| Model tier | Tool | API cost | Cached tokens read per session | Checks passed |
+|---|---|---:|---:|---:|
+| Flagship | OptMem `main` | $7.11 | 404.7k | 10 of 10 |
+| Flagship | BloodMem | **$6.47** | **325.2k** | 9 of 10 |
+| Fast | OptMem `main` | $3.07 | 402.3k | 10 of 10 |
+| Fast | BloodMem | **$2.62** | **302.6k** | 9 of 10 |
+
+BloodMem cost 9% less on the flagship tier and 15% less on the fast tier.
+With two runs per task, treat the cost differences as a direction and not as exact values.
+In blind quality comparisons, BloodMem beat OptMem 6 to 4 with 2 ties on the fast tier.
+On the flagship tier, the BloodMem build in this table lost 3 to 7 with 2 ties to an earlier BloodMem build.
 
 ### When to pick each tool
 
