@@ -28,6 +28,7 @@ priv const HYBRID_EXACT_IDENT_MAX_DF: u64 = 5
 priv const HYBRID_BG_MIN_DOCS: u64 = 20
 priv const HYBRID_FLOOR_SCORE: f64 = 0.55
 priv const HYBRID_FLOOR_OF_BEST: f64 = 0.60
+priv const WEAK_HITS: u64 = 5
 
 @derive(Copy, std.Eq, std.Show)
 pub enum SearchEngine {
@@ -49,20 +50,10 @@ pub struct SearchResult {
     pub eligible_count: u64,
     pub searched_count: u64,
     pub full_dense: bool,
-    pub best_score: Option<f64>,
+    pub is_weak: bool,
     pub unmatched_numbers: Vec<str>,
     pub all_numbers_unmatched: bool,
     pub unmatched_symbol: Option<str>,
-}
-
-pub fn SearchResult.is_weak(res: SearchResult) -> bool {
-    if !res.full_dense || res.hits.is_empty() {
-        return false
-    }
-    if res.best_score is .Some(best) {
-        return best < HYBRID_FLOOR_SCORE
-    }
-    false
 }
 
 priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
@@ -198,6 +189,21 @@ priv fn count_above_hybrid_floor(ranked: [ScoredHit]) -> u64 {
         n += 1
     }
     n
+}
+
+@derive(Copy)
+priv struct HybridCut {
+    kept: u64,
+    is_weak: bool,
+}
+
+/// Without evidence that any memory answers the query, only the best few stay, as weak suggestions.
+priv fn cut_hybrid(ranked: [ScoredHit], has_evidence: bool) -> HybridCut {
+    let above = count_above_hybrid_floor(ranked)
+    if !has_evidence {
+        return HybridCut { kept: std.num.min(above, WEAK_HITS), is_weak: above > 0 }
+    }
+    HybridCut { kept: above, is_weak: above > 0 && ranked[0].score < HYBRID_FLOOR_SCORE }
 }
 
 priv fn promote_adjacent_newer_ties(mut ranked: Vec<ScoredHit>, count: u64) {
@@ -911,6 +917,7 @@ priv fn run_search_on_index(
     let unmatched_anchor = has_unmatched_anchor(terms, ident_hits.view_of(), rescued_camel)
 
     let coverage = DenseCoverage.Unavailable
+    let has_evidence = true
     if encoder is .Some(enc) {
         if vector_table is .Some(table) {
             coverage = dense_scan(table, enc, terms.cleaned, scope, skip, full_kw_winner, mut scores)
@@ -918,7 +925,7 @@ priv fn run_search_on_index(
         if coverage is .Complete(dense) {
             if full_kw_winner is .None || unmatched_anchor {
                 let idf_stats = idx.query_idf_stats(idf_words.view_of(), unmatched_ident_words, scope, scores)?
-                if !has_calibrated_evidence(
+                has_evidence = has_calibrated_evidence(
                     scores,
                     idf_stats,
                     rare_ident_ids,
@@ -927,9 +934,7 @@ priv fn run_search_on_index(
                     dense,
                     skip,
                     unmatched_anchor,
-                ) {
-                    scores = Map.new()
-                }
+                )
             }
         }
     }
@@ -949,24 +954,20 @@ priv fn run_search_on_index(
         ranked.push(ScoredHit { id: k, score: score })
     }
     ranked.sort_by { a, b => hit_order(a, b) }
-    let kept = if full_dense {
-        count_above_hybrid_floor(ranked.view_of())
-    } else {
-        ranked.len()
-    }
-    let best_score: Option<f64> = if kept == 0 { .None } else { .Some(ranked[0].score) }
+    let cut = HybridCut { kept: ranked.len(), is_weak: false }
     if full_dense {
-        promote_adjacent_newer_ties(mut ranked, kept)
+        cut = cut_hybrid(ranked.view_of(), has_evidence)
+        promote_adjacent_newer_ties(mut ranked, cut.kept)
     }
-    let take = std.num.min(kept, limit)
+    let take = std.num.min(cut.kept, limit)
     SearchResult {
         hits: ranked.slice(0, take),
         engine: engine,
         literal_count: literal_count,
-        eligible_count: kept,
+        eligible_count: cut.kept,
         searched_count: searched,
         full_dense: full_dense,
-        best_score: best_score,
+        is_weak: cut.is_weak,
         unmatched_numbers: missing_nums,
         all_numbers_unmatched: all_nums_missing,
         unmatched_symbol: unmatched_sym,

@@ -98,8 +98,8 @@ priv fn task_lines(
     }
     let ids = [h.id for h in res.hits]
     ids.sort()
-    let count = if res.is_weak() {
-        "1 weak suggestion, 0 above floor. Verify it before using it"
+    let count = if res.is_weak {
+        "${ids.len()} of ${plural(res.eligible_count, "weak suggestion")}, possibly unrelated. Verify the fact before using it"
     } else {
         "${ids.len()} of ${plural(res.eligible_count, "match")} outside the cover"
     }
