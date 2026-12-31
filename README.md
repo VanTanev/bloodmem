@@ -59,13 +59,11 @@ These are the locations for three common agents:
 
 | Agent | Global instructions file | Turn off built-in memory |
 | --- | --- | --- |
-| Claude Code | `~/.claude/CLAUDE.md` | Set `"autoMemoryEnabled": false` in `~/.claude/settings.json`. It is on by default. |
-| Codex | `~/.codex/AGENTS.md` | Set `memories = false` under `[features]` in `~/.codex/config.toml`. It is off by default. |
-| Antigravity | `~/.gemini/AGENTS.md` | The Antigravity docs list no setting for this. |
+| Claude Code | `~/.claude/CLAUDE.md` | Set `"autoMemoryEnabled": false` in `~/.claude/settings.json` (on by default). |
+| Codex | `~/.codex/AGENTS.md` | Set `memories = false` under `[features]` in `~/.codex/config.toml` (off by default). |
+| Antigravity | `~/.gemini/AGENTS.md` | Nothing to turn off, because Antigravity saves lessons only when you approve them through `/learn`. |
 
 For any other agent, look up both in its documentation.
-
-[The prompt](#the-prompt) shows the full block.
 
 ## Commands
 
