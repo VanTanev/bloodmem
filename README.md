@@ -46,9 +46,8 @@ For native Windows, see [WINDOWS.md](WINDOWS.md).
 
 1. Copy the `## Memory` block that `memo init` prints.
    The install script runs `memo init` for you.
-2. Paste the block at the top of the instructions file that your agent loads in every project.
+2. Paste the block at the top of your agent's global instructions file, so that every project shares one memory.
    Claude Code reads `~/.claude/CLAUDE.md`, and Codex reads `~/.codex/AGENTS.md`.
-   To use BloodMem in one project only, paste the block into that project's `CLAUDE.md` or `AGENTS.md` instead.
 3. Turn off your agent's built-in memory.
    BloodMem works with it on, but the agent can then split its notes between two stores, and those can disagree.
    - Claude Code turns auto memory on by default.
