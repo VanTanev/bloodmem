@@ -367,11 +367,13 @@ A literal-substring check added after this measurement takes about 9 ms on unkno
 We replayed 47 real past tasks from one person's memory store, using only the notes written before each task.
 Claude Opus 5.6 judged the results without seeing which tool or command produced them.
 
-![Relevant recall results on 47 tasks: BloodMem 68%, OptMem with broken queries repaired 45%, OptMem as agents ran it 28%](docs/replay-recall.svg)
+![Relevant recall results on 47 tasks: BloodMem 66%, OptMem with broken queries repaired 47%, OptMem as agents ran it 30%](docs/replay-recall.svg)
 
-![Plain-language queries: BloodMem better on 8 tasks, OptMem on 1. Regex queries: BloodMem better on 8, tie on 23, OptMem better on 7](docs/replay-query-type.svg)
+![Plain-language queries: BloodMem better on 7 tasks, tie on 1, OptMem better on 1. Regex queries: BloodMem better on 8, tie on 24, OptMem better on 6](docs/replay-query-type.svg)
 
 ![wake --for better on 29 of 47 tasks, tie on 17, plain wake better on 1](docs/replay-wake.svg)
+
+The check that keeps off-topic searches quiet removed irrelevant `recall` results on 8 tasks, and it also hid useful results on 2.
 
 The new facts from `wake --for` came from the older notes that it matched.
 All 4 losses came from its shorter cover, which merges recent history into coarser summaries.
