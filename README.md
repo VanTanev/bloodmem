@@ -44,18 +44,26 @@ For native Windows, see [WINDOWS.md](WINDOWS.md).
 
 ### Set up your agent
 
+BloodMem works with any agent that loads a global instructions file and can run shell commands.
+Set it up once per agent, for all projects:
+
 1. Copy the `## Memory` block that `memo init` prints.
    The install script runs `memo init` for you.
 2. Paste the block at the top of your agent's global instructions file, so that every project shares one memory.
-   Claude Code reads `~/.claude/CLAUDE.md`, and Codex reads `~/.codex/AGENTS.md`.
-3. Turn off your agent's built-in memory.
-   BloodMem works with it on, but the agent can then split its notes between two stores, and those can disagree.
-   - Claude Code turns auto memory on by default.
-     Set `"autoMemoryEnabled": false` in `~/.claude/settings.json`.
-   - Codex leaves memories off by default.
-     If you turned them on, set `memories = false` under `[features]` in `~/.codex/config.toml`.
+3. Replace your agent's built-in memory with BloodMem by turning the built-in memory off.
+   If both are on, the agent can split its notes between two stores, and those can disagree.
 4. Start a new session.
    The agent runs `memo wake` before other work.
+
+These are the locations for three common agents:
+
+| Agent | Global instructions file | Turn off built-in memory |
+| --- | --- | --- |
+| Claude Code | `~/.claude/CLAUDE.md` | Set `"autoMemoryEnabled": false` in `~/.claude/settings.json`. It is on by default. |
+| Codex | `~/.codex/AGENTS.md` | Set `memories = false` under `[features]` in `~/.codex/config.toml`. It is off by default. |
+| Antigravity | `~/.gemini/AGENTS.md` | The Antigravity docs list no setting for this. |
+
+For any other agent, look up both in its documentation.
 
 [The prompt](#the-prompt) shows the full block.
 
