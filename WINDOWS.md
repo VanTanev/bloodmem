@@ -12,6 +12,9 @@ Download `bloodmem-windows-x86_64.zip` from GitHub Releases, verify its SHA-256 
 %USERPROFILE%\.bloodmem\memo.exe init
 ```
 
+Then follow [Set up your agent](README.md#set-up-your-agent) to paste the `## Memory` block that `memo.exe init` prints and to turn off your agent's built-in memory.
+On Windows, `~` in those paths is `%USERPROFILE%`.
+
 Upgrades from releases that shipped `bmem.exe` do not remove the old binary.
 Replace the `## Memory` block from `memo.exe init`, update `compact.ps1` to call `memo.exe`, and delete `%USERPROFILE%\.bloodmem\bmem.exe`.
 

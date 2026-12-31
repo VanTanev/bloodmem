@@ -34,8 +34,6 @@ memo init
 The prebuilt macOS `arm64` binary has an ad-hoc signature.
 Apple has not notarized it.
 
-`memo init` prints a `## Memory` block.
-Paste that block at the top of your agent's `AGENTS.md` (or `CLAUDE.md`), and you are done.
 Run the install command again to update.
 Upgrades from releases that shipped `bmem` do not remove the old binary.
 Replace the `## Memory` block from `memo init`, point any scheduled compaction job at `~/.bloodmem/memo`, and delete `~/.bloodmem/bmem`.
@@ -43,6 +41,24 @@ Replace the `## Memory` block from `memo init`, point any scheduled compaction j
 The installer puts the binary at `~/.bloodmem/memo`.
 Put `~/.bloodmem` on `PATH` to type `memo`.
 For native Windows, see [WINDOWS.md](WINDOWS.md).
+
+### Set up your agent
+
+1. Copy the `## Memory` block that `memo init` prints.
+   The install script runs `memo init` for you.
+2. Paste the block at the top of the instructions file that your agent loads in every project.
+   Claude Code reads `~/.claude/CLAUDE.md`, and Codex reads `~/.codex/AGENTS.md`.
+   To use BloodMem in one project only, paste the block into that project's `CLAUDE.md` or `AGENTS.md` instead.
+3. Turn off your agent's built-in memory.
+   BloodMem works with it on, but the agent can then split its notes between two stores, and those can disagree.
+   - Claude Code turns auto memory on by default.
+     Set `"autoMemoryEnabled": false` in `~/.claude/settings.json`.
+   - Codex leaves memories off by default.
+     If you turned them on, set `memories = false` under `[features]` in `~/.codex/config.toml`.
+4. Start a new session.
+   The agent runs `memo wake` before other work.
+
+[The prompt](#the-prompt) shows the full block.
 
 ## Commands
 
