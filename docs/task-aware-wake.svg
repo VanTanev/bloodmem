@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1152" height="648" viewBox="0 0 1152 648" role="img"
+     aria-label="Turn 1 with the same log and prompt, “Check Grafana”. Ordinary memo wake summarizes the VPN fix. With memo wake --for “Check Grafana”, the agent sees a shorter snapshot followed by notes 00 and 01, oldest first, including the exact command curl --interface tun0."
+     font-family="'Courier New', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+     font-weight="700" text-anchor="middle">
+  <title>TASK-AWARE WAKE</title>
+  <defs>
+    <radialGradient id="screen" cx="50%" cy="47%" r="62%">
+      <stop stop-color="#24060c"/>
+      <stop offset="1" stop-color="#070305"/>
+    </radialGradient>
+    <pattern id="scan" width="1152" height="20" patternUnits="userSpaceOnUse">
+      <path d="M0 10H1152" stroke="#42131b" stroke-width=".6" opacity=".32"/>
+    </pattern>
+    <text id="heading" font-family="Georgia, 'Times New Roman', serif" font-size="80" font-weight="400">TASK-AWARE WAKE</text>
+    <filter id="glow" x="-25%" y="-100%" width="150%" height="300%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+  </defs>
+
+  <rect x="1" y="1" width="1150" height="646" rx="18" fill="url(#screen)" stroke="#65232a" stroke-width="2"/>
+  <rect x="2" y="2" width="1148" height="644" rx="17" fill="url(#scan)"/>
+  <g transform="translate(576,98) scale(.82,1)" fill="#ff393d" stroke="#ff1225" stroke-linejoin="round">
+    <use xlink:href="#heading" opacity=".25" filter="url(#glow)" stroke-width="5"/>
+    <use xlink:href="#heading" opacity=".06" stroke-width="7.6"/>
+    <use xlink:href="#heading" opacity=".09" stroke-width="4.2"/>
+    <use xlink:href="#heading" opacity=".18" stroke-width="1.6"/>
+    <use xlink:href="#heading" stroke="none"/>
+  </g>
+  <text x="576" y="147" font-size="23" fill="#ce8582">Turn 1  /  Same log  /  "Check Grafana"</text>
+
+  <path d="M576 187V603" stroke="#65232a" stroke-width="2" stroke-dasharray="3 7"/>
+  <g font-size="25" fill="#ffe7dc">
+    <text x="291" y="220">memo wake</text>
+    <text x="861" y="220">memo wake --for <tspan fill="#ff393d">"Check Grafana"</tspan></text>
+  </g>
+  <g transform="translate(43,244)">
+    <g stroke="#ff393d">
+      <path d="M0 0H496" stroke-width="18" opacity=".055"/>
+      <path d="M0 0H496" stroke-width="8" opacity=".12"/>
+      <path d="M0 0H496" stroke-width="2"/>
+    </g>
+  </g>
+  <g transform="translate(613,244)">
+    <g stroke="#ff393d">
+      <path d="M0 0H496" stroke-width="18" opacity=".055"/>
+      <path d="M0 0H496" stroke-width="8" opacity=".12"/>
+      <path d="M0 0H496" stroke-width="2"/>
+    </g>
+  </g>
+
+  <g fill="#ce8582" font-size="19">
+    <text x="291" y="286">ORDINARY SNAPSHOT</text>
+    <text x="861" y="286">SHORTER SNAPSHOT</text>
+    <text x="861" y="426">LOG.txt MATCHES / OLDEST FIRST</text>
+  </g>
+  <g fill="#ffe7dc" font-size="21" text-anchor="start">
+    <g fill="#ce8582">
+      <text x="62" y="327">00-03</text>
+      <text x="145" y="327">Route Grafana via the VPN.</text>
+      <text x="145" y="355">Query alerts in UTC.</text>
+      <text x="62" y="389">04-07</text>
+      <text x="145" y="389">Use Node 22 from .nvmrc.</text>
+      <text x="145" y="417">Run date tests in UTC.</text>
+    </g>
+    <text x="62" y="451" fill="#ce8582">08</text>
+    <text x="145" y="451">CI skips draft PRs</text>
+    <text x="62" y="483" fill="#ce8582">09</text>
+    <text x="145" y="483">Mark ready to trigger CI</text>
+    <text x="62" y="515" fill="#ce8582">10</text>
+    <text x="145" y="515">Stage uses a shared DB</text>
+    <text x="62" y="547" fill="#ce8582">11</text>
+    <text x="145" y="547">Reset only the test tenant</text>
+  </g>
+  <g fill="#ffe7dc" font-size="21" text-anchor="start">
+    <text x="639" y="327" fill="#ce8582">10</text>
+    <text x="698" y="327">Stage uses a shared DB</text>
+    <text x="639" y="359" fill="#ce8582">11</text>
+    <text x="698" y="359">Reset only the test tenant</text>
+    <text x="639" y="469" fill="#ce8582">00</text>
+    <text x="698" y="469">Grafana timed out on the VPN</text>
+    <g fill="#ff393d">
+      <rect x="604" y="483" width="514" height="68" opacity=".085" filter="url(#glow)"/>
+      <rect x="609" y="488" width="504" height="58" opacity=".12"/>
+      <rect x="613" y="492" width="496" height="50"/>
+    </g>
+    <text x="639" y="524" fill="#211a1b">01</text>
+    <text x="698" y="524" fill="#211a1b">Grafana: curl --interface tun0</text>
+  </g>
+
+  <g font-size="24" fill="#ffe7dc">
+    <text x="291" y="599">You are awake.</text>
+    <text x="861" y="599">You are awake.</text>
+  </g>
+  <g fill="#ff393d">
+    <rect x="957" y="572" width="30" height="38" opacity=".085" filter="url(#glow)"/>
+    <rect x="962" y="577" width="20" height="28" opacity=".12"/>
+    <rect x="966" y="581" width="12" height="20"/>
+  </g>
+</svg>
