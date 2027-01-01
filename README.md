@@ -101,8 +101,6 @@ The installer places the binary at `~/.bloodmem/memo`, so add `~/.bloodmem` to `
 Run the install command again to update.
 For native Windows, see [WINDOWS.md](WINDOWS.md).
 
-If you are upgrading from an earlier release that shipped `bmem`, replace the `## Memory` block from `memo init`, point any scheduled compaction job at `~/.bloodmem/memo`, and delete `~/.bloodmem/bmem`.
-
 ### Set up your agent
 
 BloodMem works with any agent that loads a global instructions file and can run shell commands.

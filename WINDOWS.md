@@ -15,9 +15,6 @@ Download `bloodmem-windows-x86_64.zip` from GitHub Releases, verify its SHA-256 
 Then follow [Set up your agent](README.md#set-up-your-agent) to paste the `## Memory` block that `memo.exe init` prints and to turn off your agent's built-in memory.
 On Windows, `~` in those paths is `%USERPROFILE%`.
 
-Upgrades from releases that shipped `bmem.exe` do not remove the old binary.
-Replace the `## Memory` block from `memo.exe init`, update `compact.ps1` to call `memo.exe`, and delete `%USERPROFILE%\.bloodmem\bmem.exe`.
-
 If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe).
 
 Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windows).

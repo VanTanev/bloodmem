@@ -99,8 +99,6 @@ curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
 tar -xzf "$tmp/$archive" -C "$tmp"
 if [ -f "$tmp/memo" ]; then
   bin="$tmp/memo"
-elif [ -f "$tmp/bmem" ]; then
-  bin="$tmp/bmem"
 else
   echo "Archive $archive did not contain memo." >&2
   exit 1
