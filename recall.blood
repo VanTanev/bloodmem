@@ -225,9 +225,6 @@ priv fn Listing.engine_label(l: Listing) -> str {
 
 priv fn Listing.count_line(l: Listing, offset: u64, take: u64) -> str {
     let n = l.ids.len()
-    if l.is_weak {
-        return "1 weak suggestion, 0 above floor"
-    }
     let is_part = take < n
     match l.req.mode {
         .Regex => {
@@ -236,6 +233,9 @@ priv fn Listing.count_line(l: Listing, offset: u64, take: u64) -> str {
         }
         .Search => {
             let range = if is_part { " (ranks ${offset + 1}-${offset + take})" } else { "" }
+            if l.is_weak {
+                return "$take of ${plural(n, "weak suggestion")}$range, possibly unrelated"
+            }
             match l.engine {
                 .Keyword => "$take of ${plural(n, "keyword match")}$range, no score floor",
                 .Hybrid => if l.full_dense {
@@ -290,7 +290,7 @@ priv fn Listing.frame_with(l: Listing, offset: u64, take: u64, hints: bool, byte
         head.push(note)
     }
     if l.is_weak {
-        foot.push("Weak match. The best score is below the hybrid floor. Verify the fact before using it.")
+        foot.push("Weak match. No memory clearly matches the query. Verify the fact before using it.")
         foot.push("Run: ${exact_phrase_command(l.me, l.req.shown_query(), l.req.since, l.req.is_sensitive())}")
     }
     if offset + take < n {
@@ -573,7 +573,7 @@ pub fn run_listing(d: str, me: str, req: RecallRequest) -> Listing needs { std.s
         }
         engine = res.engine
         full_dense = res.full_dense
-        is_weak = res.is_weak()
+        is_weak = res.is_weak
         unmatched_numbers = res.unmatched_numbers.clone()
         all_numbers_unmatched = res.all_numbers_unmatched
         unmatched_symbol = res.unmatched_symbol.clone()

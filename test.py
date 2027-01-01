@@ -1168,17 +1168,17 @@ if MODELS_ENV:
     paraphrase = "a background task cannot locate the python package manager"
     r = run("recall", paraphrase, store=dh, models=MODELS_ENV)
     check(r.returncode == 0 and "Hybrid search" in r.stdout and row_ids(r.stdout) == [2]
-          and r.stdout.count("1 weak suggestion, 0 above floor") == 2 and "Weak match." in r.stdout
+          and r.stdout.count("1 of 1 weak suggestion, possibly unrelated") == 2 and "Weak match." in r.stdout
           and "recall --regex '%s'" % paraphrase in r.stdout,
           "real pure-Blood BERT hybrid search weak suggestion failed:\n" + r.stdout + r.stderr)
     for absent in ("xylophone quasar marmalade", "quasar marmalade xylophone night 135923"):
         r = run("recall", "--search", absent, store=dh, models=MODELS_ENV)
-        check(r.returncode == 0 and r.stdout.startswith("0 matches in 6 memories") and "Hybrid search" in r.stdout
-              and not row_ids(r.stdout) and "weak suggestion" not in r.stdout and "Next page" not in r.stdout
-              and "recall --regex '%s'" % absent in r.stdout,
-              "noise should produce an empty hybrid result:\n" + r.stdout + r.stderr)
-    check("No memory holds 135923 as written." in r.stdout and "These rows" not in r.stdout,
-          "empty hybrid result lost the number warning:\n" + r.stdout)
+        head = re.match(r"(\d) of (\d) weak suggestions?( \(ranks 1-3\))?, possibly unrelated\. Hybrid search, best first\.", r.stdout)
+        check(r.returncode == 0 and head and len(row_ids(r.stdout)) == int(head[1]) and 1 <= int(head[2]) <= 5
+              and "Weak match." in r.stdout and "above floor" not in r.stdout and "recall --regex '%s'" % absent in r.stdout,
+              "noise should produce only labelled weak suggestions:\n" + r.stdout + r.stderr)
+    check("No memory holds 135923 as written. These rows are only related, so they do not answer for it." in r.stdout,
+          "weak hybrid result lost the number warning:\n" + r.stdout)
     n_vec = sqlite3.connect(os.path.join(dh, ".search", "index.sqlite")).execute(
         "SELECT count(*) FROM vec").fetchone()[0]
     check(n_vec == len(topics), "backlog not embedded: %d != %d" % (n_vec, len(topics)))
@@ -1194,8 +1194,8 @@ if MODELS_ENV:
     ):
         run("note", text, store=dt)
     rt_bad = run("recall", "--search", "paris lunch", store=dt, models=MODELS_ENV)
-    check(rt_bad.returncode == 0 and rt_bad.stdout.startswith("0 matches in 5 memories")
-          and "Hybrid search" in rt_bad.stdout and not row_ids(rt_bad.stdout),
+    check(rt_bad.returncode == 0 and re.match(r"\d of \d weak suggestions?, possibly unrelated\. Hybrid search", rt_bad.stdout)
+          and "above floor" not in rt_bad.stdout,
           "hybrid typo guard must not rewrite valid English words:\n" + rt_bad.stdout + rt_bad.stderr)
     rt_ok = run("recall", "--search", "pgbuoncer", store=dt, models=MODELS_ENV)
     check(rt_ok.returncode == 0 and "Hybrid search" in rt_ok.stdout and set(row_ids(rt_ok.stdout)) == {0, 1, 2},

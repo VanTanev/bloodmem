@@ -32,7 +32,7 @@ A query with an `http://` or `https://` URL always runs in search mode unless `-
 URL parsing drops scheme, TLD, and routing boilerplate (`https`, `www`, `user`, `posts`), keeps site names, path slugs, and query values as terms, and keeps normalized `host/path` and `owner/repo` strings as verbatim identifiers.
 
 When a query names a number, such as a build or a ticket, and no memory holds it, the header states that no exact match exists and caps the first page of related rows at 3 (`--limit` still overrides the size).
-When the best hybrid match falls below the score floor, BloodMem labels it as a weak suggestion.
+When no memory clearly matches a hybrid search, `recall` and `wake --for` show at most 5 results and label them as weak suggestions that may be unrelated.
 
 ## Keyword search and hybrid search
 
@@ -46,7 +46,8 @@ Both `wake --for` and `recall` rank memories in one of two ways.
   Each memory stores a 384-dimension int8 vector, and search scans all vectors linearly without an approximate index.
 
 Until every memory has a vector, a keyword match without one receives the similarity of the best match found so it loses no points for the missing vector.
-Once every memory in scope has a vector, hybrid search returns zero matches when no candidate clears calibrated lexical and semantic evidence against the debiased store background.
+Once every memory in scope has a vector, hybrid search checks each candidate for calibrated lexical and semantic evidence against the debiased store background.
+When no candidate clears that check, it keeps at most the best 5 as weak suggestions.
 A genuine paraphrase that clears that evidence check below the `0.55` floor still appears as a weak suggestion.
 When a query has at least two distinct words and a top keyword hit contains all of them without an unmatched numeric or code-symbol anchor, its score reaches at least `0.55` so rare-word lookups stay visible.
 

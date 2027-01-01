@@ -270,7 +270,7 @@ class Recorder:
             else:
                 cursor = []
         notices = [re.match(r"No (?:memory|literal match) .*|Weak match\..*|\d+ memories hold the words as written\.", x) for x in first]
-        return {**cov, "weak": first[0].startswith("1 weak suggestion"), "page_ids": row_ids(first), "all_ids": ranked,
+        return {**cov, "weak": bool(re.match(r"(?:\d+ of )?\d+ weak suggestion", first[0])), "page_ids": row_ids(first), "all_ids": ranked,
                 "notices": [m[0] for m in notices if m]}
 
     def wake(self, case, what):

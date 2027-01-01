@@ -891,43 +891,34 @@ test "covers_multiword_query requires at least two distinct query words" {
     assert(!covers_multiword_query(multi, "left Patreon uncomfortable"))
 }
 
-test "only a complete hybrid search below the floor is weak" {
-    let cases: [(f64, bool, bool); 6] = [
-        (0.0, true, true),
-        (0.5499, true, true),
-        (0.55, true, false),
-        (0.5501, true, false),
-        (0.1, false, false),
-        (0.5, false, false),
+test "a hybrid search without evidence keeps at most five weak hits" {
+    let cases: [(f64, bool, u64, bool); 5] = [
+        (0.5499, true, 1, true),
+        (0.55, true, 7, false),
+        (0.9, true, 7, false),
+        (0.5499, false, 1, true),
+        (0.9, false, 5, true),
     ]
-    for (best, full_dense, want) in cases {
-        let res = SearchResult {
-            hits: [ScoredHit { id: 1, score: best }],
-            engine: SearchEngine.Hybrid,
-            literal_count: 0,
-            eligible_count: 1,
-            searched_count: 9,
-            full_dense: full_dense,
-            best_score: .Some(best),
-            unmatched_numbers: [],
-            all_numbers_unmatched: false,
-            unmatched_symbol: .None,
-        }
-        assert(res.is_weak() == want)
+    for (score, has_evidence, kept, is_weak) in cases {
+        let ranked = [ScoredHit { id: id, score: score } for id in 0..7]
+        let cut = cut_hybrid(ranked.view_of(), has_evidence)
+        assert(cut.kept == kept && cut.is_weak == is_weak)
     }
-    let empty_res = SearchResult {
-        hits: [],
-        engine: SearchEngine.Hybrid,
-        literal_count: 0,
-        eligible_count: 0,
-        searched_count: 9,
-        full_dense: true,
-        best_score: .None,
-        unmatched_numbers: [],
-        all_numbers_unmatched: false,
-        unmatched_symbol: .None,
+    let two = cut_hybrid([ScoredHit { id: 1, score: 0.9 }, ScoredHit { id: 2, score: 0.6 }, ScoredHit { id: 3, score: 0.2 }], false)
+    assert(two.kept == 2 && two.is_weak)
+    for has_evidence in [true, false] {
+        let none = cut_hybrid([], has_evidence)
+        assert(none.kept == 0 && !none.is_weak)
     }
-    assert(!empty_res.is_weak())
+}
+
+test "weak suggestions keep their label on every page" {
+    let l = listing_fixture(RecallMode.Search, 5, .None)
+    l.is_weak = true
+    let budget = PageBudget { body_bytes: 25000, rows: 3, total_output_bytes: .None }
+    let page = l.page(0, fixture_rows(l, 0).view_of(), budget)?
+    assert(page.starts_with("3 of 5 weak suggestions (ranks 1-3), possibly unrelated. Hybrid search, best first."))
+    assert(page.contains("Next page. Run: ") && page.contains("Weak match."))
 }
 
 test "ranked pages count every match and hand over the first unseen rank" {
@@ -1142,7 +1133,7 @@ test "a date scope limits candidates, counts, and frequencies" {
         assert(res.eligible_count == 1 && res.searched_count == 1 && res.literal_count == 1 && !res.full_dense)
         let all = search_memories(d, "proxy", IdScope.all(251), 5, Set.new(), false)?
         assert(all.hits.len() == 5 && all.eligible_count == 251 && all.searched_count == 251 && all.literal_count == 251)
-        assert(all.best_score == .Some(all.hits[0].score))
+        assert(!all.is_weak)
         let skip: Set<u64> = Set.new()
         skip.insert(0)
         assert(search_memories(d, "proxy", IdScope.all(251), 5, skip, false)?.searched_count == 250)
