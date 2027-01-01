@@ -12,6 +12,9 @@ Download `bloodmem-windows-x86_64.zip` from GitHub Releases, verify its SHA-256 
 %USERPROFILE%\.bloodmem\memo.exe init
 ```
 
+Then follow [Set up your agent](README.md#set-up-your-agent) to paste the `## Memory` block that `memo.exe init` prints and to turn off your agent's built-in memory.
+On Windows, `~` in those paths is `%USERPROFILE%`.
+
 Upgrades from releases that shipped `bmem.exe` do not remove the old binary.
 Replace the `## Memory` block from `memo.exe init`, update `compact.ps1` to call `memo.exe`, and delete `%USERPROFILE%\.bloodmem\bmem.exe`.
 
@@ -19,7 +22,7 @@ If Windows reports a missing `VCRUNTIME140.dll`, install the [Microsoft Visual C
 
 Cross-process locking uses Blood's `std.sys.Fs.with_lock` (`LockFileEx` on Windows).
 The SQLite FTS5 cache and pure-Blood BERT encoder are compiled into `memo.exe`.
-[Compaction](README.md#compaction) uses `%SystemRoot%\System32\curl.exe`, which Windows 10 and 11 include.
+[Compaction](docs/compaction.md) uses `%SystemRoot%\System32\curl.exe`, which Windows 10 and 11 include.
 
 ## Schedule compaction
 
@@ -36,7 +39,7 @@ model = "deepseek-flash"
 
 For an OpenAI-compatible service, use its API base such as `https://api.openai.com/v1` and a model available to your account.
 For a local server, use its model name and a URL such as `http://127.0.0.1:8080/v1`.
-See [endpoint settings](README.md#configure-a-chat-completions-endpoint) for URL rules.
+See [endpoint settings](docs/compaction.md#configure-a-chat-completions-endpoint) for URL rules.
 
 For HTTPS, save the API key in `%USERPROFILE%\.bloodmem\compact.key` as one printable ASCII token without spaces.
 For keyless loopback HTTP, remove the file.

@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1152" height="648" viewBox="0 0 1152 648" role="img"
+     aria-label="LOG.txt keeps all 12 original notes. In this six-line wake, summaries cover 00-03 and 04-07. Notes 08 through 11 appear verbatim. The command curl --interface tun0 remains in note 01."
+     font-family="'Courier New', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+     font-weight="700" text-anchor="middle">
+  <title>From LOG.txt to a six-line wake</title>
+  <defs>
+    <path id="strip" d="M-231,-17 -211.8,-17.9 -192.5,-16.3 -173.2,-16.7 -154,-18 -134.8,-16.5 -115.5,-16.4 -96.2,-18 -77,-16.8 -57.8,-16.2
+              -38.5,-17.8 -19.2,-17.2 0,-16 19.2,-17.6 38.5,-17.5 57.8,-16 77,-17.3 96.2,-17.7 115.5,-16.1 134.8,-17
+              154,-17.9 173.2,-16.3 192.5,-16.7 211.8,-18 231,-16.5 228,-15.3 231,-13.6 228,-11.9 231,-10.2 228,-8.5
+              231,-6.8 228,-5.1 231,-3.4 228,-1.7 231,0 228,1.7 231,3.4 228,5.1 231,6.8 228,8.5
+              231,10.2 228,11.9 231,13.6 228,15.3 231,17 211.8,17.4 192.5,16.2 173.2,18 154,16 134.8,17.8
+              115.5,16.5 96.2,17.1 77,17.4 57.8,16.3 38.5,18 19.2,16 0,17.8 -19.2,16.5 -38.5,17.1 -57.8,17.3
+              -77,16.3 -96.2,17.9 -115.5,16 -134.8,17.9 -154,16.4 -173.2,17.2 -192.5,17.3 -211.8,16.3 -231,17.9 -228,15.3
+              -231,13.6 -228,11.9 -231,10.2 -228,8.5 -231,6.8 -228,5.1 -231,3.4 -228,1.7 -231,0 -228,-1.7
+              -231,-3.4 -228,-5.1 -231,-6.8 -228,-8.5 -231,-10.2 -228,-11.9 -231,-13.6 -228,-15.3Z"/>
+    <path id="sheet" d="M-258,-33 -236.5,-33.9 -215,-32.3 -193.5,-32.7 -172,-34 -150.5,-32.5 -129,-32.4 -107.5,-34 -86,-32.8 -64.5,-32.2
+              -43,-33.8 -21.5,-33.2 0,-32 21.5,-33.6 43,-33.5 64.5,-32 86,-33.3 107.5,-33.7 129,-32.1 150.5,-33
+              172,-33.9 193.5,-32.3 215,-32.7 236.5,-34 258,-32.5 255,-29.7 258,-26.4 255,-23.1 258,-19.8 255,-16.5
+              258,-13.2 255,-9.9 258,-6.6 255,-3.3 258,0 255,3.3 258,6.6 255,9.9 258,13.2 255,16.5
+              258,19.8 255,23.1 258,26.4 255,29.7 258,33 236.5,33.4 215,32.2 193.5,34 172,32 150.5,33.8
+              129,32.5 107.5,33.1 86,33.4 64.5,32.3 43,34 21.5,32 0,33.8 -21.5,32.5 -43,33.1 -64.5,33.3
+              -86,32.3 -107.5,33.9 -129,32 -150.5,33.9 -172,32.4 -193.5,33.2 -215,33.3 -236.5,32.3 -258,33.9 -255,29.7
+              -258,26.4 -255,23.1 -258,19.8 -255,16.5 -258,13.2 -255,9.9 -258,6.6 -255,3.3 -258,0 -255,-3.3
+              -258,-6.6 -255,-9.9 -258,-13.2 -255,-16.5 -258,-19.8 -255,-23.1 -258,-26.4 -255,-29.7Z"/>
+    <g id="note">
+      <use xlink:href="#strip" x="4" y="6" fill="#090609" opacity=".55"/>
+      <use xlink:href="#strip" fill="#d5c3a6"/>
+    </g>
+    <g id="summary">
+      <use xlink:href="#sheet" x="7" y="14" fill="#090609" opacity=".55"/>
+      <use xlink:href="#sheet" x="4" y="9" fill="#211a1b"/>
+      <use xlink:href="#sheet" x="2" y="6" fill="#c7ac82"/>
+      <use xlink:href="#sheet" x="1" y="3" fill="#211a1b"/>
+      <use xlink:href="#sheet" fill="#e7a24f"/>
+    </g>
+    <g id="recent">
+      <use xlink:href="#sheet" x="5" y="8" fill="#090609" opacity=".55"/>
+      <use xlink:href="#sheet" fill="#d5c3a6"/>
+    </g>
+  </defs>
+
+  <rect x="1" y="1" width="1150" height="646" rx="18" fill="#252222" stroke="#574940" stroke-width="2"/>
+  <path d="M551 34V614" stroke="#84725f" stroke-dasharray="3 7" stroke-width="2"/>
+  <g font-size="27" fill="#ffe7bc">
+    <text x="276" y="51">APPEND-ONLY LOG</text>
+    <text x="852" y="51">memo wake  /  6 LINES</text>
+  </g>
+  <g font-size="19" fill="#d5c3a6">
+    <text x="276" y="80">LOG.txt keeps all 12 notes</text>
+    <text x="852" y="80">Older notes become summaries</text>
+  </g>
+
+  <g fill="#211a1b" font-size="19">
+    <g transform="translate(276,118) rotate(0.0)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">00</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Grafana timed out on the VPN</text>
+    </g>
+    <g transform="translate(280,164) rotate(-.82)">
+      <use xlink:href="#strip" transform="translate(4,7) scale(1.075,1.15)" fill="#090609" opacity=".65"/>
+      <use xlink:href="#strip" transform="translate(0,2.5) scale(1.075,1.15)" fill="#c82617"/>
+      <use xlink:href="#strip" transform="scale(1.075,1.15)" fill="#ffe7bc"/>
+      <text x="-213" y="7" fill="#c82617" font-size="21">01</text>
+      <text x="23" y="7" font-size="22">Grafana: curl --interface tun0</text>
+    </g>
+    <g transform="translate(276,210) rotate(-0.16)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">02</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Alert times were off by 2h</text>
+    </g>
+    <g transform="translate(276,253) rotate(-0.64)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">03</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Query Grafana alerts in UTC</text>
+    </g>
+    <g transform="translate(276,296) rotate(0.5)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">04</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Build fails on Node 18</text>
+    </g>
+    <g transform="translate(276,339) rotate(-0.22)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">05</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Use Node 22 from .nvmrc</text>
+    </g>
+    <g transform="translate(276,382) rotate(-0.13)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">06</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Date tests fail in Sofia</text>
+    </g>
+    <g transform="translate(276,425) rotate(0.44)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">07</text>
+      <text x="23" y="7" font-size="20">TZ=UTC pnpm test passes</text>
+    </g>
+    <g transform="translate(276,468) rotate(-0.62)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">08</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">CI skips draft PRs</text>
+    </g>
+    <g transform="translate(276,511) rotate(0.61)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">09</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Mark ready to trigger CI</text>
+    </g>
+    <g transform="translate(276,554) rotate(-0.41)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">10</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Stage uses a shared DB</text>
+    </g>
+    <g transform="translate(276,597) rotate(0.09)">
+      <use xlink:href="#note"/>
+      <text x="-199" y="6">11</text>
+      <text x="23" y="7" font-family="Georgia, 'Times New Roman', serif" font-size="22">Reset only the test tenant</text>
+    </g>
+  </g>
+
+  <g fill="#211a1b" font-size="21">
+    <g transform="translate(852,134) rotate(0.72)">
+      <use xlink:href="#summary"/>
+      <text x="-201" y="7">00-03</text>
+      <text x="42" y="-6" font-family="Georgia, 'Times New Roman', serif" font-size="24">Route Grafana via the VPN.</text>
+      <text x="42" y="21" font-family="Georgia, 'Times New Roman', serif" font-size="24">Query alerts in UTC.</text>
+    </g>
+    <g transform="translate(852,226) rotate(-0.84)">
+      <use xlink:href="#summary"/>
+      <text x="-201" y="7">04-07</text>
+      <text x="42" y="-6" font-family="Georgia, 'Times New Roman', serif" font-size="24">Use Node 22 from .nvmrc.</text>
+      <text x="42" y="21" font-family="Georgia, 'Times New Roman', serif" font-size="24">Run date tests in UTC.</text>
+    </g>
+    <g transform="translate(852,320) rotate(0.43)">
+      <use xlink:href="#recent"/>
+      <text x="-201" y="7">08</text>
+      <text x="42" y="8" font-family="Georgia, 'Times New Roman', serif" font-size="25">CI skips draft PRs</text>
+    </g>
+    <g transform="translate(852,407) rotate(0.77)">
+      <use xlink:href="#recent"/>
+      <text x="-201" y="7">09</text>
+      <text x="42" y="8" font-family="Georgia, 'Times New Roman', serif" font-size="25">Mark ready to trigger CI</text>
+    </g>
+    <g transform="translate(852,494) rotate(0.85)">
+      <use xlink:href="#recent"/>
+      <text x="-201" y="7">10</text>
+      <text x="42" y="8" font-family="Georgia, 'Times New Roman', serif" font-size="25">Stage uses a shared DB</text>
+    </g>
+    <g transform="translate(852,581) rotate(0.66)">
+      <use xlink:href="#recent"/>
+      <text x="-201" y="7">11</text>
+      <text x="42" y="8" font-family="Georgia, 'Times New Roman', serif" font-size="25">Reset only the test tenant</text>
+    </g>
+  </g>
+</svg>
