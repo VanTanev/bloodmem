@@ -3,6 +3,8 @@
 Permanent local memory for AI coding agents in one native binary (`memo`).
 BloodMem is written in [Blood](https://github.com/anomalyco/blood), runs without Python or ONNX Runtime, and keeps byte-for-byte compatibility with [VictorTaelin/OptMem](https://github.com/VictorTaelin/OptMem).
 
+[![Watch the BloodMem walkthrough on YouTube (3:03)](docs/video-thumbnail.jpg)](https://youtu.be/AAJPfL5MA44)
+
 ## Why BloodMem
 
 Built-in agent memory often hurts performance as a workspace ages.
@@ -190,6 +192,7 @@ The scanner rules come from [betterleaks](https://github.com/betterleaks/betterl
 
 ## Documentation
 
+- [Video walkthrough](https://youtu.be/AAJPfL5MA44): three-minute tour of the log, summary tree, task-aware wake, and local search.
 - [Compaction](docs/compaction.md): configure `memo compact`, store the API key, and schedule background runs on Linux or macOS.
 - [Search](docs/search.md): `wake --for`, `recall` pagination, keyword and hybrid ranking rules, and `.search/index.sqlite`.
 - [Evaluation](docs/evaluation.md): replay results, wake-budget study, CLI latency measurements, and live session notes.
